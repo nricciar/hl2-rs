@@ -197,14 +197,16 @@ fn taper(ndd: usize, range: &mut [Complex<f32>]) {
 
 /// Decode one candidate in the `CTX` (the full `js8dec`). Returns the
 /// decoded frame, the tone sequence (for [`subtract`]), the measured start
-/// offset (s) and SNR (dB), or `None` — port of `js8dec` (without the
+/// offset (s), SNR (dB) and the refined tone-0 frequency (Hz: the coarse
+/// `cand.freq` plus the fine-sync `delfbest`, the reference's
+/// `f1 += delfbest`), or `None` — port of `js8dec` (without the
 /// multi-pass subtraction; that is the caller's job across the three
 /// passes, see the slot loop in [`super::decoder`]).
 pub fn decode_candidate(
     mut ctx: Ctx,
     cand: &Sync,
     sp: &Spectra,
-) -> Option<(DecodedFrame, [u8; 79], f32, f32)> {
+) -> Option<(DecodedFrame, [u8; 79], f32, f32, f32)> {
     let mode = ctx.mode;
     // FR = 12000 / mode.nfft1 (e.g. 3.125 Hz for Mode A);
     // FS2 = 12000 / mode.ndown (200 Hz for A, 240 for B, 400 for C/E ...);
@@ -450,7 +452,12 @@ pub fn decode_candidate(
                         xsig, xbase, tones
                     );
                 }
-                return Some((frame, tones, xdt2, snr));
+                // Improved DF estimate: `cd0` was de-rotated by `delfbest`,
+                // so the signal actually sits at `cand.freq + delfbest`.
+                // Reporting / subtracting at the coarse `cand.freq` leaves up
+                // to ±NFSRCH/2 Hz of error in the cancellation reference.
+                let f1 = cand.freq + delfbest;
+                return Some((frame, tones, xdt2, snr, f1));
             }
         }
     }

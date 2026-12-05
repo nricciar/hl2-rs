@@ -1,41 +1,28 @@
 //! Per-slot EP6 baseband fan-out.
 //!
 //! The EP6 baseband stream is a *single* interleaved I/Q payload in which each
-//! record carries **N** 24-bit I/Q pairs — one per active receiver, in
-//! ascending slot order — followed by a mic sample. The de-interleaver (see
-//! [`crate::protocol::data::parse_baseband_chunk`]) splits one frame into
-//! `N` per-receiver streams (`BasebandChunk::per_rx`), where `per_rx[p]` is the
-//! stream of the *p-th active slot in ascending order*.
+//! record carries **N** 24-bit I/Q pairs followed by a mic sample. `N` is the
+//! C4[5:3] receiver-count field the host writes, and — as in every openHPSDR
+//! protocol-1 gateware — it enables the **contiguous** DDCs RX1…RXN. There is
+//! no notion of a sparse active set on the wire: with RX1 and RX3 tuned, the
+//! host must ask for `N = 3` and the stream carries RX1, RX2, RX3 (RX2 is
+//! simply not consumed).
 //!
-//! A single shared [`BasebandRing`] can only hold one of those streams. To
-//! demodulate several receivers at once we need one ring **per active slot**,
-//! keyed by the slot the user tuned to:
+//! So the de-interleaver's output (`BasebandChunk::per_rx`) is indexed by
+//! **wire position `p` = slot − 1**, and this module:
+//!
+//! * tracks the set of *consumed* slots (the slots a client tuned), owning one
+//!   [`BasebandRing`] per consumed slot, and
+//! * derives the stream width `N = max(consumed slot)` ([`BasebandFanout::stream_width`]),
+//!   which is what goes in C4 and what the pump de-interleaves against.
 //!
 //! ```text
-//! pump (sole writer)               VirtualReceiver / demod thread (readers)
-//!   │                                 ┌────► ring(slot 1)  ──► demod RX1 → audio
-//! parse frame ─► per_rx[0] ──────────►┼────► ring(slot 2)  ──► demod RX2 → audio
-//!               per_rx[p] ──────────►└────► ring(slot p)  ──► demod RXp → audio
+//! pump (sole writer)                      VirtualReceiver / demod (readers)
+//!   │
+//! parse frame (N = max slot) ─► per_rx[0] ──► ring(slot 1) ──► demod RX1
+//!                               per_rx[1] ──► (slot 2 not consumed: dropped)
+//!                               per_rx[2] ──► ring(slot 3) ──► demod RX3
 //! ```
-//!
-//! This module is the seam between the two: it tracks the set of active slots,
-//! owns one [`BasebandRing`] per slot, and exposes a **position-indexed** view
-//! so the pump can push `per_rx[p]` into the ring of the p-th active slot, while
-//! the demod side fetches the ring by **slot number** (what the user thinks in).
-//!
-//! ## Position ↔ slot
-//!
-//! Interleaving order is the p-th non-NULL receiver in ascending slot index
-//! (same order the reference uses). We therefore map
-//!
-//!   * position `p`  ═  p-th smallest active slot
-//!   * slot `s`      ═  its rank among the active slots (0-based) = position
-//!
-//! The slot→ring map is an `alloc` `BTreeMap<u8, Cell>` keyed by slot number, so
-//! iteration is always in ascending slot order — the canonical position order.
-//! Registering / unregistering a slot just adds or removes an entry; the data
-//! already in a surviving slot's ring is preserved, and the position order is
-//! implicit in key order.
 //!
 //! ## `std` vs `no_std`
 //!
@@ -44,20 +31,12 @@
 //! * **`std`** — `Cell = Arc<Mutex<BasebandRing>>`. The fan-out is `Sync`, so
 //!   an `Arc<BasebandFanout>` can be shared across the pump task and any number
 //!   of demod threads, each cloning the `Arc` for its slot and locking only for
-//!   a memcpy-sized `push`/`peek`. `register_slot` / `unregister_slot` /
-//!   `rx_count` / `slots` take `&self` (interior mutability via the `Mutex`).
+//!   a memcpy-sized `push`/`peek`.
 //! * **`no_std`** — `Cell = BasebandRing` (owned). A single-threaded consumer
-//!   (e.g. the Teensy RTIC radio task) holds `&mut self` and reaches the p-th /
-//!   slot's ring by reference; interior mutability is a `core::cell::RefCell` on
-//!   the map so the register / count / slot methods keep their `&self` shape.
+//!   holds `&mut self`; interior mutability is a `core::cell::RefCell` on the
+//!   map so the register / count / slot methods keep their `&self` shape.
 //!
-//! The `std` public API (`ring_for_slot`, `rings_in_order`, `snapshot` returning
-//! owned `Arc<Mutex<BasebandRing>>` handles) is byte-identical to the historical
-//! one, so the `hl2::hl2` pump, `hl2-api`, and the `hl2` bin compile unchanged.
-//! The `no_std` surface adds two `&mut self` operations for a single-owner
-//! consumer: `push_frame` (pump side — fan a position-ordered `per_rx` into the
-//! matching slot rings) and `peek_slot` (reader side — non-destructive peek one
-//! active slot).
+//! See PROTOCOL.md §16.1.
 
 #[cfg(feature = "std")]
 use std::sync::{Arc, Mutex};
@@ -83,9 +62,9 @@ type MapCell<T> = Mutex<T>;
 #[cfg(not(feature = "std"))]
 type MapCell<T> = core::cell::RefCell<T>;
 
-/// A per-slot fan-out of EP6 baseband. One [`BasebandRing`] per active slot,
-/// addressed by slot number for readers and by interleaved position for the
-/// pump (sole writer).
+/// A per-slot fan-out of EP6 baseband. One [`BasebandRing`] per consumed slot,
+/// addressed by slot number for readers; the pump (sole writer) maps wire
+/// position `p` to slot `p + 1`.
 #[derive(Debug)]
 pub struct BasebandFanout {
     /// The authoritative active-slot → ring map, in ascending slot order.
@@ -145,14 +124,24 @@ impl BasebandFanout {
         self.guard().remove(&slot);
     }
 
-    /// Number of currently active slots. This is the `N` that the pump passes
-    /// to the de-interleaver and that goes into the C4 receiver-count field of
-    /// the baseline chunk. Always ≥ 1 (slot 1 is seeded at construction).
-    pub fn rx_count(&self) -> usize {
+    /// Number of consumed (tuned) slots. Not the wire `N` — see
+    /// [`Self::stream_width`].
+    pub fn active_count(&self) -> usize {
         self.guard().len()
     }
 
-    /// The active slots in ascending order (position order).
+    /// The EP6 stream width `N`: the highest consumed slot, because the
+    /// gateware enables RX1…RXN contiguously. This is what goes in the C4
+    /// receiver-count field and what the pump de-interleaves against. `1` when
+    /// no slot is consumed (the gateware needs `N >= 1`).
+    pub fn stream_width(&self) -> usize {
+        self.guard()
+            .keys()
+            .next_back()
+            .map_or(1, |&s| usize::from(s.max(1)))
+    }
+
+    /// The consumed slots in ascending order.
     pub fn slots(&self) -> Vec<u8> {
         self.guard().keys().copied().collect()
     }
@@ -170,50 +159,47 @@ impl BasebandFanout {
         self.guard().get(&slot).cloned()
     }
 
-    /// All active rings in position order (ascending slot). The pump iterates
-    /// this with `per_rx` (which has the same length) one-to-one.
+    /// All consumed rings in ascending slot order.
     pub fn rings_in_order(&self) -> Vec<Arc<Mutex<BasebandRing>>> {
         self.guard().values().cloned().collect()
     }
 
-    /// A consistent snapshot for one pump frame: (active-count, position-ordered
-    /// rings). The pump uses the active-count as the de-interleave N and the rings
-    /// as the `per_rx` push targets, so both are bound to the same active set and
-    /// a `tune()` mid-frame cannot desynchronise them.
+    /// A consistent snapshot for one pump frame: (stream width `N`,
+    /// wire-position-indexed rings). `rings[p]` is slot `p + 1`'s ring, or
+    /// `None` when that slot is streamed (it is below the highest consumed
+    /// slot) but nobody consumes it. Binding both to one lock means a `tune()`
+    /// mid-frame cannot desynchronise them.
     ///
-    /// Always returns `n >= 1` and `rings.len() == n` because slot 1 is seeded
-    /// at [`Self::new`].
-    pub fn snapshot(&self) -> (usize, Vec<Arc<Mutex<BasebandRing>>>) {
+    /// Always returns `n >= 1` and `rings.len() == n`.
+    pub fn snapshot(&self) -> (usize, Vec<Option<Arc<Mutex<BasebandRing>>>>) {
         let g = self.guard();
-        let rings: Vec<_> = g.values().cloned().collect();
-        (rings.len(), rings)
+        let n = g.keys().next_back().map_or(1, |&s| usize::from(s.max(1)));
+        let rings = (1..=n).map(|slot| g.get(&(slot as u8)).cloned()).collect();
+        (n, rings)
     }
 }
 
 // ── `no_std`: single-owner pump/read operations (RefCell interior mutability) ─
 #[cfg(not(feature = "std"))]
 impl BasebandFanout {
-    /// Fan one EP6 chunk's de-interleaved `per_rx` streams (p-th active slot,
-    /// ascending) into the matching slot rings, in place. Sole-writer: a
-    /// single-threaded pump (e.g. the Teensy RTIC radio task) calls this once
-    /// per parsed chunk.
+    /// Fan one EP6 chunk's de-interleaved `per_rx` streams into the consumed
+    /// slot rings, in place. Sole-writer: a single-threaded pump calls this
+    /// once per parsed chunk.
     ///
-    /// `per_rx[p]` is the p-th active slot's stream (the same order
-    /// [`super::super::protocol::data::parse_baseband_chunk`] used: ascending
-    /// slot). `per_rx.len()` should equal the active-slot count (`n_recv`);
-    /// trailing active slots with no `per_rx` entry are left untouched and extra
-    /// `per_rx` entries beyond the active set are ignored — mirroring the `std`
-    /// pump's position-ordered `snapshot()` + `rings[p].push(&per_rx[p])` fan-out.
+    /// `per_rx[p]` is wire position `p`, i.e. slot `p + 1` (the gateware
+    /// streams RX1…RXN contiguously). Positions whose slot is not consumed are
+    /// dropped — mirroring the `std` pump's `snapshot()` fan-out.
     ///
     /// Accepts `&[&[Complex<f32>>]` (the borrow of `BasebandChunk::per_rx`) so
     /// the pump needs no per-slot `Arc`/lock. Returns the number of slot rings
     /// actually filled.
     pub fn push_frame(&mut self, per_rx: &[&[num_complex::Complex<f32>]]) -> usize {
         let mut filled = 0usize;
+        let mut g = self.guard();
         for (p, samples) in per_rx.iter().enumerate() {
-            // Position `p` ⇔ p-th active slot in ascending order (the
-            // `BTreeMap` iterates in ascending slot order).
-            if let Some(ring) = self.guard().values_mut().nth(p) {
+            // Position `p` ⇔ slot `p + 1`.
+            let Ok(slot) = u8::try_from(p + 1) else { break };
+            if let Some(ring) = g.get_mut(&slot) {
                 ring.push(samples);
                 filled += 1;
             }
@@ -272,7 +258,8 @@ mod tests {
     #[test]
     fn seed_slot1_is_active() {
         let f = BasebandFanout::new();
-        assert_eq!(f.rx_count(), 1);
+        assert_eq!(f.active_count(), 1);
+        assert_eq!(f.stream_width(), 1);
         assert_eq!(f.slots(), vec![1u8]);
     }
 
@@ -284,7 +271,22 @@ mod tests {
         assert_eq!(f.slots(), vec![1u8, 2, 3]);
         f.unregister_slot(2);
         assert_eq!(f.slots(), vec![1u8, 3]);
-        assert_eq!(f.rx_count(), 2);
+        assert_eq!(f.active_count(), 2);
+        // The gateware streams RX1..RXN contiguously: slot 3 needs N = 3.
+        assert_eq!(f.stream_width(), 3);
+        f.unregister_slot(3);
+        assert_eq!(f.stream_width(), 1);
+    }
+
+    #[test]
+    fn stream_width_is_highest_slot_even_without_slot1() {
+        let f = BasebandFanout::new();
+        f.register_slot(4);
+        f.unregister_slot(1);
+        assert_eq!(f.slots(), vec![4u8]);
+        assert_eq!(f.stream_width(), 4);
+        f.unregister_slot(4);
+        assert_eq!(f.stream_width(), 1, "empty set still streams one receiver");
     }
 
     // ── `no_std`: single-owner `push_frame` / `peek_slot` / `ring_bounds` ──────
@@ -337,6 +339,20 @@ mod tests {
             assert_eq!(f.peek_slot(9, 0, &mut out, 10), 0);
             assert!(out.is_empty());
             assert!(f.ring_bounds(9).is_none());
+        }
+
+        #[test]
+        fn push_frame_sparse_slots_use_wire_position() {
+            let mut f = BasebandFanout::new(); // slot 1
+            f.register_slot(3);
+            // N = 3 on the wire: RX1, RX2 (unconsumed), RX3.
+            let per_rx: Vec<Vec<Complex<f32>>> =
+                vec![vec![c(1.0, 0.0)], vec![c(2.0, 0.0)], vec![c(3.0, 0.0)]];
+            let borrows: Vec<&[Complex<f32>]> = per_rx.iter().map(Vec::as_slice).collect();
+            assert_eq!(f.push_frame(&borrows), 2);
+            let mut out = Vec::new();
+            assert_eq!(f.peek_slot(3, 0, &mut out, 10), 1);
+            assert_eq!(out, vec![c(3.0, 0.0)], "slot 3 must get wire position 2");
         }
 
         #[test]
@@ -410,12 +426,28 @@ mod tests {
         }
 
         #[test]
-        fn snapshot_matches_rx_count() {
+        fn snapshot_matches_stream_width() {
             let f = BasebandFanout::new();
             f.register_slot(2);
             let (n, rings) = f.snapshot();
             assert_eq!(n, 2);
             assert_eq!(rings.len(), 2);
+            assert!(rings.iter().all(Option::is_some));
+        }
+
+        #[test]
+        fn snapshot_sparse_slots_index_by_wire_position() {
+            let f = BasebandFanout::new();
+            f.register_slot(3);
+            let r3 = f.ring_for_slot(3).unwrap();
+            let (n, rings) = f.snapshot();
+            assert_eq!(n, 3);
+            assert!(rings[0].is_some(), "RX1");
+            assert!(rings[1].is_none(), "RX2 streamed but not consumed");
+            assert!(
+                Arc::ptr_eq(rings[2].as_ref().unwrap(), &r3),
+                "RX3 at position 2"
+            );
         }
     }
 }

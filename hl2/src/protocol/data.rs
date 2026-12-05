@@ -338,16 +338,51 @@ pub fn build_keepalive_packet(
     n_recv: u8,
 ) -> [u8; DATA_PACKET_SIZE] {
     let chunk = build_baseline_chunk(c1_speed_bits, oc_bits, n_recv);
+    build_cc_frame(seq, &chunk, &chunk)
+}
 
+/// Assemble a 1032-byte EP2 C&C frame from two 512-byte chunks:
+/// `[EF FE 01 02][seq BE][chunk 1][chunk 2]`.
+pub fn build_cc_frame(
+    seq: u32,
+    chunk1: &[u8; CHUNK_SIZE],
+    chunk2: &[u8; CHUNK_SIZE],
+) -> [u8; DATA_PACKET_SIZE] {
     let mut buf = [0u8; DATA_PACKET_SIZE];
     buf[0] = 0xEF;
     buf[1] = 0xFE;
     buf[2] = 0x01; // frame type = data
     buf[3] = ENDPOINT_CONTROL;
     buf[4..8].copy_from_slice(&seq.to_be_bytes());
-    buf[8..8 + CHUNK_SIZE].copy_from_slice(&chunk);
-    buf[8 + CHUNK_SIZE..8 + CHUNK_SIZE * 2].copy_from_slice(&chunk);
+    buf[8..8 + CHUNK_SIZE].copy_from_slice(chunk1);
+    buf[8 + CHUNK_SIZE..8 + CHUNK_SIZE * 2].copy_from_slice(chunk2);
     buf
+}
+
+/// The 512-byte register-write chunk for an RX NCO: `C0 = (0x01 + slot) << 1`,
+/// `C1..C4` = frequency (Hz, big-endian). See [`build_nco_packet`].
+pub fn build_nco_chunk(slot: u8, freq_hz: u32) -> [u8; CHUNK_SIZE] {
+    let freq_bytes = freq_hz.to_be_bytes();
+    let mut chunk = [0u8; CHUNK_SIZE];
+    chunk[0] = C_SYNC;
+    chunk[1] = C_SYNC;
+    chunk[2] = C_SYNC;
+    chunk[3] = (0x01 + slot) << 1;
+    chunk[4..8].copy_from_slice(&freq_bytes);
+    chunk
+}
+
+/// The 512-byte register-write chunk for the RX LNA gain (address `0x0a`,
+/// "Set" mode). See [`build_lna_gain_frame`].
+pub fn build_lna_chunk(gain_db: i8) -> [u8; CHUNK_SIZE] {
+    use crate::protocol::{LNA_ADDR, LNA_MODE_SET};
+    let mut chunk = [0u8; CHUNK_SIZE];
+    chunk[0] = C_SYNC;
+    chunk[1] = C_SYNC;
+    chunk[2] = C_SYNC;
+    chunk[3] = LNA_ADDR << 1; // 0x14, MOX=0
+    chunk[7] = LNA_MODE_SET | (((gain_db as u8).wrapping_add(12)) & 0x3F);
+    chunk
 }
 
 /// Build the 64-byte host→radio start/stop command frame.
@@ -412,32 +447,10 @@ pub fn build_nco_packet(
     oc_bits: u8,
     n_recv: u8,
 ) -> [u8; DATA_PACKET_SIZE] {
-    let c0 = (0x01 + slot) << 1;
-    let freq_bytes = freq_hz.to_be_bytes();
-
-    let mut chunk = [0u8; CHUNK_SIZE];
-    chunk[0] = C_SYNC;
-    chunk[1] = C_SYNC;
-    chunk[2] = C_SYNC;
-    chunk[3] = c0;
-    chunk[4] = freq_bytes[0];
-    chunk[5] = freq_bytes[1];
-    chunk[6] = freq_bytes[2];
-    chunk[7] = freq_bytes[3];
-
-    let baseline = build_baseline_chunk(c1_speed_bits, oc_bits, n_recv);
-
-    let mut buf = [0u8; DATA_PACKET_SIZE];
-    buf[0] = 0xEF;
-    buf[1] = 0xFE;
-    buf[2] = 0x01;
-    buf[3] = ENDPOINT_CONTROL;
-    buf[4..8].copy_from_slice(&seq.to_be_bytes());
     // First chunk: baseline (C0=0x00, CONFIG_BOTH, …) — the commit handshake.
-    buf[8..8 + CHUNK_SIZE].copy_from_slice(&baseline);
     // Second chunk: the NCO register write.
-    buf[8 + CHUNK_SIZE..8 + CHUNK_SIZE * 2].copy_from_slice(&chunk);
-    buf
+    let baseline = build_baseline_chunk(c1_speed_bits, oc_bits, n_recv);
+    build_cc_frame(seq, &baseline, &build_nco_chunk(slot, freq_hz))
 }
 
 /// Build a 1032-byte C&C frame that sets the RX low-noise-amplifier gain.
@@ -460,32 +473,9 @@ pub fn build_lna_gain_frame(
     oc_bits: u8,
     n_recv: u8,
 ) -> [u8; DATA_PACKET_SIZE] {
-    use crate::protocol::{LNA_ADDR, LNA_MODE_SET};
-    let c0 = LNA_ADDR << 1; // 0x14, MOX=0
-    let c4 = LNA_MODE_SET | (((gain_db as u8).wrapping_add(12)) & 0x3F);
-
-    let mut chunk = [0u8; CHUNK_SIZE];
-    chunk[0] = C_SYNC;
-    chunk[1] = C_SYNC;
-    chunk[2] = C_SYNC;
-    chunk[3] = c0;
-    chunk[4] = 0x00; // C1
-    chunk[5] = 0x00; // C2
-    chunk[6] = 0x00; // C3
-    chunk[7] = c4;
-
-    let baseline = build_baseline_chunk(c1_speed_bits, oc_bits, n_recv);
-
-    let mut buf = [0u8; DATA_PACKET_SIZE];
-    buf[0] = 0xEF;
-    buf[1] = 0xFE;
-    buf[2] = 0x01;
-    buf[3] = ENDPOINT_CONTROL;
-    buf[4..8].copy_from_slice(&seq.to_be_bytes());
     // First chunk: baseline (commit handshake). Second: the LNA register write.
-    buf[8..8 + CHUNK_SIZE].copy_from_slice(&baseline);
-    buf[8 + CHUNK_SIZE..8 + CHUNK_SIZE * 2].copy_from_slice(&chunk);
-    buf
+    let baseline = build_baseline_chunk(c1_speed_bits, oc_bits, n_recv);
+    build_cc_frame(seq, &baseline, &build_lna_chunk(gain_db))
 }
 
 /// A block of `IQ_PAIRS_PER_BLOCK` samples from the EP4 wideband stream.

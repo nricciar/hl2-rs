@@ -46,6 +46,13 @@ pub const RX5_ADDR: u8 = 0x05;
 pub const RX6_ADDR: u8 = 0x06;
 pub const RX7_ADDR: u8 = 0x07;
 
+/// Highest RX slot the C4 receiver-count field can express (3 bits, N−1).
+const MAX_RX_SLOTS: u8 = 8;
+
+/// How long the radio may be silent while started before the pump treats the
+/// link as lost and re-sends START (also the retry interval).
+const LINK_SILENCE: time::Duration = time::Duration::from_secs(1);
+
 /// Information returned from a successful start.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StartInfo {
@@ -446,15 +453,23 @@ impl Hl2 {
         slot: u8,
         freq_hz: u32,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // The gateware streams RX1..RXN contiguously and C4 carries N-1 in
+        // three bits, so a slot beyond the board's DDC count (or beyond 8)
+        // can never be streamed.
+        let max_slot = match *self.inner.rx_count.lock().await {
+            0 => MAX_RX_SLOTS,
+            n => n.min(MAX_RX_SLOTS),
+        };
+        if slot == 0 || slot > max_slot {
+            return Err(format!("RX slot {slot} out of range 1..={max_slot}").into());
+        }
         let _guard = self.inner.write_lock.lock().await;
         let closing = freq_hz == 0;
         if closing {
             self.inner.fanout.unregister_slot(slot);
-            // Keep the "at least one active receiver" invariant: the gateware
-            // and the C4 receiver-count field (N-1) assume N >= 1, and the
-            // slot-1 NCO is the system's anchor receiver. If closing leaves
-            // the set empty, re-anchor on slot 1 so N stays >= 1.
-            if self.inner.fanout.rx_count() == 0 {
+            // Keep slot 1 as the anchor receiver when the consumed set
+            // empties (N = 1 either way; this keeps `baseband_ring(1)` live).
+            if self.inner.fanout.active_count() == 0 {
                 self.inner.fanout.register_slot(RX1_ADDR);
             }
         } else {
@@ -467,12 +482,10 @@ impl Hl2 {
                 self.inner.fanout.slots()
             );
         }
-        // Compute the *prospective* receiver set (after this tune commits) so
-        // the baseline chunk's C4 receiver-count field matches what the
-        // gateware will see once this tune lands. Mirrors the reference
-        // (`nreceivers = radio->receivers`, which already includes the
-        // receiver being tuned).
-        let n_recv = self.inner.fanout.rx_count() as u8;
+        // The *prospective* stream width (after this tune commits) so the
+        // baseline chunk's C4 receiver-count field matches what the gateware
+        // will stream once this tune lands: N = highest consumed slot.
+        let n_recv = self.inner.fanout.stream_width() as u8;
         let pkt = {
             let mut s = self.inner.session.lock().await;
             s.tune_frame(slot, freq_hz, n_recv)
@@ -527,12 +540,11 @@ impl Hl2 {
         self.inner.fanout.ring_for_slot(slot).is_some()
     }
 
-    /// The number of active receiver slots (the N that goes in C4[6:3] of the
-    /// baseline chunk and that the de-interleaver partitions the EP6 payload
-    /// into). Always ≥ 1 because slot 1 is seeded at construction and a
-    /// `tune(slot, 0)` that empties the set re-seeds slot 1 on the next tune.
+    /// The EP6 stream width N (the value in C4[5:3] + 1 and what the
+    /// de-interleaver partitions the EP6 payload into): the highest active
+    /// slot, since the gateware streams RX1..RXN contiguously. Always ≥ 1.
     pub fn rx_count_active(&self) -> usize {
-        self.inner.fanout.rx_count()
+        self.inner.fanout.stream_width()
     }
 
     /// Set the RX low-noise-amplifier gain.
@@ -547,7 +559,7 @@ impl Hl2 {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let clamped = gain_db.clamp(-12, 48);
         let _guard = self.inner.write_lock.lock().await;
-        let n_recv = self.inner.fanout.rx_count() as u8;
+        let n_recv = self.inner.fanout.stream_width() as u8;
         let pkt = {
             let mut s = self.inner.session.lock().await;
             s.lna_frame(clamped, n_recv)
@@ -816,8 +828,20 @@ async fn run_loop(hl2: Hl2, tx: mpsc::UnboundedSender<Hl2Event>) {
     let mut status_diag = StatusDiag::default();
     let delivered = &hl2.inner.delivered;
     let fanout = &hl2.inner.fanout;
+    let peer = SocketAddr::new(hl2.inner.hl2_peer, HL2_PORT);
 
-    loop {
+    // Link supervision. A UDP socket surfaces ICMP errors from earlier sends
+    // (e.g. `ECONNREFUSED` while the HL2 reboots) on a later `recv_from`; those
+    // are transient and must not end the pump. If the radio goes quiet while
+    // we are started (power cycle, watchdog reset to "waiting"), re-send
+    // START once a second; the keep-alive's register refresh then restores
+    // the NCOs and LNA.
+    let mut last_rx = time::Instant::now();
+    let mut last_restart = time::Instant::now();
+    let mut link_lost = false;
+    let mut last_err_log: Option<time::Instant> = None;
+
+    'pump: loop {
         tokio::select! {
             biased;
 
@@ -832,12 +856,28 @@ async fn run_loop(hl2: Hl2, tx: mpsc::UnboundedSender<Hl2Event>) {
             _ = tx.closed() => break,
 
             _ = keepalive.tick() => {
-                let n_recv = fanout.rx_count() as u8;
+                let n_recv = fanout.stream_width() as u8;
                 let pkt = {
                     let mut s = hl2.inner.session.lock().await;
                     s.keepalive_frame(n_recv)
                 };
-                let _ = socket.send_to(&pkt, SocketAddr::new(hl2.inner.hl2_peer, HL2_PORT)).await;
+                let _ = socket.send_to(&pkt, peer).await;
+
+                let silent = last_rx.elapsed();
+                if silent >= LINK_SILENCE && *hl2.inner.started.lock().await {
+                    if !link_lost {
+                        link_lost = true;
+                        eprintln!(
+                            "[pump] no data from {peer} for {:.1}s; re-sending START",
+                            silent.as_secs_f32()
+                        );
+                    }
+                    if last_restart.elapsed() >= LINK_SILENCE {
+                        last_restart = time::Instant::now();
+                        let start = hl2.inner.session.lock().await.start_frame();
+                        let _ = socket.send_to(&start, peer).await;
+                    }
+                }
 
                 // 1 Hz delivery-rate diagnostic.
                 if dbg {
@@ -848,7 +888,7 @@ async fn run_loop(hl2: Hl2, tx: mpsc::UnboundedSender<Hl2Event>) {
                         eprintln!(
                             "[pump] pair_rate={:.0}/s (all slots, {} active, {:.1}s)",
                             n as f64 / dt,
-                            fanout.rx_count(),
+                            fanout.stream_width(),
                             dt,
                         );
                         status_diag.report_and_reset();
@@ -858,9 +898,14 @@ async fn run_loop(hl2: Hl2, tx: mpsc::UnboundedSender<Hl2Event>) {
             }
 
             recv_res = socket.recv_from(&mut buf) => match recv_res {
-                Ok((len, _)) => {
-                    if len != DATA_PACKET_SIZE {
+                Ok((len, src)) => {
+                    if len != DATA_PACKET_SIZE || src.ip() != hl2.inner.hl2_peer {
                         continue;
+                    }
+                    last_rx = time::Instant::now();
+                    if link_lost {
+                        link_lost = false;
+                        eprintln!("[pump] data from {peer} resumed");
                     }
                     // Bind the de-interleave N and the destination rings to
                     // one consistent snapshot so a tune() arriving mid-frame
@@ -906,26 +951,33 @@ async fn run_loop(hl2: Hl2, tx: mpsc::UnboundedSender<Hl2Event>) {
 
                     for chunk in parsed.baseband.iter() {
                         // Fan every per_rx stream into its slot's ring.
-                        // `rings` is in position order (= ascending slot
-                        // order), which is the same order the de-interleaver
-                        // produced `per_rx`. `per_rx.len()` is `n_recv` (=
-                        // `rings.len()`), so index one-to-one.
-                        for (p, samples) in chunk.per_rx.iter().enumerate() {
-                            if p < rings.len() {
+                        // `per_rx[p]` is wire position p = slot p+1 (the
+                        // gateware streams RX1..RXN contiguously); `rings[p]`
+                        // is that slot's ring, or `None` if no one consumes it.
+                        for (samples, ring) in chunk.per_rx.iter().zip(&rings) {
+                            if let Some(ring) = ring {
                                 // Keep reception running if a reader poisoned the lock.
-                                rings[p]
-                                    .lock()
+                                ring.lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .push(samples);
                                 delivered.fetch_add(samples.len(), Ordering::Relaxed);
                             }
                         }
                         if tx.send(Hl2Event::Baseband(chunk.clone())).is_err() {
-                            break;
+                            break 'pump;
                         }
                     }
                 }
-                Err(_) => break,
+                Err(e) => {
+                    // Transient on UDP (ICMP-reported refusals, interrupted
+                    // calls, buffer pressure). Log at most once a second and
+                    // back off briefly so a persistent error cannot spin.
+                    if last_err_log.is_none_or(|t| t.elapsed() >= time::Duration::from_secs(1)) {
+                        last_err_log = Some(time::Instant::now());
+                        eprintln!("[pump] recv error (continuing): {e}");
+                    }
+                    time::sleep(time::Duration::from_millis(10)).await;
+                }
             }
         }
     }

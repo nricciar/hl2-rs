@@ -534,7 +534,7 @@ fn decode_window(window: &[f32], mode: &crate::receiver::js8::params::Mode) -> V
                 cd0: Vec::new(),
             };
 
-            let Some((frame, tones, xdt, snr)) = decode_candidate(ctx, &cand, &sp) else {
+            let Some((frame, tones, xdt, snr, f1)) = decode_candidate(ctx, &cand, &sp) else {
                 continue;
             };
 
@@ -548,22 +548,22 @@ fn decode_window(window: &[f32], mode: &crate::receiver::js8::params::Mode) -> V
 
             // Subtract on passes 1–2 so the next pass can find weaker
             // signals underneath. Use the refined `xdt` and the corrected
-            // frequency.
+            // frequency `f1` (coarse + fine-sync `delfbest`).
             if do_subtract {
-                subtract(mode, &mut dd, &tones, cand.freq, xdt);
+                subtract(mode, &mut dd, &tones, f1, xdt);
             }
 
             // Merge: a repeat frame keeps the best SNR; a new frame is added.
             if let Some(existing) = hits.iter_mut().find(|h| h.frame == frame) {
                 if snr > existing.snr {
                     existing.snr = snr;
-                    existing.freq = cand.freq;
+                    existing.freq = f1;
                     existing.dt = dt;
                 }
             } else {
                 hits.push(Hit {
                     frame,
-                    freq: cand.freq,
+                    freq: f1,
                     dt,
                     snr,
                 });
@@ -840,6 +840,64 @@ mod tests {
         );
     }
 
+    /// A signal between coarse sync bins (Mode A coarse grid = 3.125 Hz)
+    /// must be reported at the fine-sync frequency (`cand.freq +
+    /// delfbest`), not the coarse bin — and the subtraction step must use
+    /// that same refined frequency so the cancellation reference lines up.
+    #[test]
+    fn off_grid_signal_reports_refined_freq_and_subtracts() {
+        use crate::receiver::js8::decode::subtract;
+        use crate::receiver::js8::frame::encode_tones;
+        use crate::receiver::js8::msg::{pack_compound_frame, pack_grid};
+        use crate::receiver::js8::params::MODE_A;
+
+        let grid = pack_grid("FN42");
+        let words =
+            pack_compound_frame("N1MM", crate::receiver::js8::msg::FRAME_HEARTBEAT, grid, 0)
+                .expect("pack");
+        let tones_vec = encode_tones(words, 0, &MODE_A);
+        let mut tones = [0u8; 79];
+        tones.copy_from_slice(&tones_vec);
+        let nmax = MODE_A.nmax;
+        // 1.5 Hz off the 1500.0 Hz coarse bin: halfway-ish to the next one.
+        let f0 = 1_501.5f32;
+        let mut sig = vec![0.0f32; nmax];
+        let off = (MODE_A.astart * SAMPLE_RATE).round() as usize;
+        let mut phi = 0.0f32;
+        let bfpi = std::f32::consts::TAU * f0 / SAMPLE_RATE;
+        for (i, t) in tones_vec.iter().enumerate() {
+            let dphi = bfpi + std::f32::consts::TAU * (*t as f32) / MODE_A.nsps as f32;
+            for s in 0..MODE_A.nsps {
+                sig[off + i * MODE_A.nsps + s] = 0.5 * phi.cos();
+                phi = (phi + dphi).rem_euclid(std::f32::consts::TAU);
+            }
+        }
+
+        let hits = decode_window(&sig, &MODE_A);
+        let h = hits
+            .iter()
+            .find(|h| h.frame.callsign == "N1MM")
+            .expect("decode off-grid signal");
+        assert!(
+            (h.freq - f0).abs() <= 0.5,
+            "reported {} Hz, true {f0} Hz (refined DF not applied?)",
+            h.freq
+        );
+
+        // Residual after subtraction must be much smaller at the refined
+        // frequency than at the coarse 1500.0 Hz bin.
+        let energy = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>();
+        let mut at_refined = sig.clone();
+        subtract(&MODE_A, &mut at_refined, &tones, h.freq, h.dt);
+        let mut at_coarse = sig.clone();
+        subtract(&MODE_A, &mut at_coarse, &tones, 1_500.0, h.dt);
+        let (e0, er, ec) = (energy(&sig), energy(&at_refined), energy(&at_coarse));
+        assert!(
+            er < ec,
+            "refined-freq residual {er} should beat coarse residual {ec} (orig {e0})"
+        );
+    }
+
     /// The reported JS8 SNR must track the *true* injected SNR
     /// (monotonic, correct order, sane magnitude) — pinning the
     /// `xsig`(cd0/s2) versus `xbase`(fit_baseline) relative scale.
@@ -893,7 +951,7 @@ mod tests {
             let msgs = js8_step(&d, (nmax / 12_000) as u64 * 1000).expect("step");
             let m = msgs
                 .iter()
-                .find(|m| m.freq_hz == f0 && m.submode == "JS8A")
+                .find(|m| (m.freq_hz - f0).abs() < 1.0 && m.submode == "JS8A")
                 .expect("decode");
             reported.push((snr_in_db, m.snr_db));
         }
