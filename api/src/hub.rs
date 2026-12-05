@@ -76,6 +76,65 @@ pub enum WsEvent {
     Log(DecodeLog),
 }
 
+/// The hub → WebSocket fan-out, split into two broadcast lanes so bulk media
+/// cannot crowd out state:
+///
+/// * **control** — [`WsEvent::Json`] responses / state snapshots and
+///   [`WsEvent::Log`] decode batches. Low volume and deep, so a subscriber
+///   practically never lags; if one does, `ws.rs` re-sends it a fresh state
+///   snapshot rather than leaving its UI desynchronised.
+/// * **stream** — [`WsEvent::Wideband`] and [`WsEvent::Audio`]. High volume
+///   and lossy by design: a slow client skips frames.
+///
+/// [`Fanout::send`] routes by variant, so producers don't pick a lane.
+#[derive(Debug)]
+pub struct Fanout {
+    control: tokio::sync::broadcast::Sender<WsEvent>,
+    stream: tokio::sync::broadcast::Sender<WsEvent>,
+}
+
+/// One subscriber's receivers for both [`Fanout`] lanes.
+pub struct Subscription {
+    pub control: tokio::sync::broadcast::Receiver<WsEvent>,
+    pub stream: tokio::sync::broadcast::Receiver<WsEvent>,
+}
+
+impl Fanout {
+    const CONTROL_CAP: usize = 1024;
+    const STREAM_CAP: usize = 256;
+
+    pub fn new() -> Self {
+        Self {
+            control: tokio::sync::broadcast::channel(Self::CONTROL_CAP).0,
+            stream: tokio::sync::broadcast::channel(Self::STREAM_CAP).0,
+        }
+    }
+
+    /// Broadcast `ev` on its lane. Errors only when no one is subscribed.
+    pub fn send(
+        &self,
+        ev: WsEvent,
+    ) -> Result<usize, tokio::sync::broadcast::error::SendError<WsEvent>> {
+        match ev {
+            WsEvent::Json(_) | WsEvent::Log(_) => self.control.send(ev),
+            WsEvent::Wideband { .. } | WsEvent::Audio { .. } => self.stream.send(ev),
+        }
+    }
+
+    pub fn subscribe(&self) -> Subscription {
+        Subscription {
+            control: self.control.subscribe(),
+            stream: self.stream.subscribe(),
+        }
+    }
+}
+
+impl Default for Fanout {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Tunable knobs for the spectrum pipeline.
 #[derive(Debug, Clone, Copy)]
 pub struct HubConfig {
@@ -309,6 +368,12 @@ impl VrxTask {
     /// hot path. `Drop` is a backstop for the unexpected.
     fn stop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        // Stop forwarding audio first, so a slot whose pipeline is being
+        // replaced never streams old and new audio together while the
+        // decoder joins below run.
+        if let Some(t) = self.fanout.take() {
+            t.abort();
+        }
         if let Some(mut t) = self.ft8.take() {
             t.stop();
         }
@@ -318,13 +383,23 @@ impl VrxTask {
         if let Some(mut t) = self.ft4.take() {
             t.stop();
         }
-        if let Some(t) = self.fanout.take() {
-            t.abort();
-        }
         if let Some(t) = self.demod.take() {
             let _ = t.join();
         }
     }
+}
+
+/// Tear pipelines down on the blocking pool, without awaiting.
+///
+/// Dropping an [`AutoTask`] / [`VrxTask`] stops it, which **joins** its
+/// decode threads — up to several seconds if one is mid-burst (longer with
+/// many decoders competing for CPU). Doing that inline in an `async` command
+/// handler blocks a runtime worker and delays every later command, so
+/// handlers hand the drained pipelines here instead. Each pipeline's demod
+/// thread exits within one block once its stop flag is set, so a replacement
+/// built immediately afterwards does not overlap it for long.
+fn retire<T: Send + 'static>(pipelines: T) {
+    tokio::task::spawn_blocking(move || drop(pipelines));
 }
 
 impl std::ops::Drop for VrxTask {
@@ -412,7 +487,7 @@ pub struct RadioHub {
     /// Last discovery result; always present, independent of whether a
     /// session is live.
     last_devices: std::sync::Arc<Mutex<Vec<DiscoveryInfo>>>,
-    fanout: std::sync::Arc<tokio::sync::broadcast::Sender<WsEvent>>,
+    fanout: std::sync::Arc<Fanout>,
     task: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     /// Monotonic revision, bumped once per applied command. Stamped into
     /// `SharedState::state_at` so UI clients can discard out-of-order
@@ -466,7 +541,7 @@ impl RadioHub {
         hint: Option<IpAddr>,
         pskrep: crate::pskrep_hook::SharedPsk,
     ) -> Self {
-        let (fanout, _) = tokio::sync::broadcast::channel(256);
+        let fanout = Fanout::new();
         Self {
             cfg,
             hint,
@@ -490,7 +565,7 @@ impl RadioHub {
         }
     }
 
-    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<WsEvent> {
+    pub fn subscribe(&self) -> Subscription {
         self.fanout.subscribe()
     }
 
@@ -502,6 +577,14 @@ impl RadioHub {
     /// relying on the spectrum stream implying "started". Also usable on
     /// reconnect after a network blip.
     pub async fn push_welcome(&self) {
+        let resp = self.welcome_response().await;
+        let _ = self.fanout.send(WsEvent::Json(resp));
+    }
+
+    /// The current authoritative state as a `ServerResponse::welcome`
+    /// (state + devices), without broadcasting it. `ws.rs` sends this to a
+    /// single client whose control lane lagged.
+    pub async fn welcome_response(&self) -> ServerResponse {
         let (st, _) = self.snapshot().await;
         let mut devices = self.last_devices.lock().await.clone();
         // Guarantee the in-service radio is listed even if the last
@@ -517,7 +600,7 @@ impl RadioHub {
                 st.started, st.lna_gain_db, st.state_at
             );
         }
-        let _ = self.fanout.send(WsEvent::Json(resp));
+        resp
     }
 
     /// Apply a command and broadcast the JSON response to all subscribers.
@@ -532,6 +615,7 @@ impl RadioHub {
         let _prev_rev = self
             .state_rev
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let t0 = std::time::Instant::now();
         let resp = match cmd {
             ClientCmd::Discover => self.discover_cmd(id).await,
             ClientCmd::Start { initial_tuning } => self.start_cmd(id, initial_tuning).await,
@@ -549,6 +633,13 @@ impl RadioHub {
                 self.auto_decode_cmd(id, *slot, *enabled).await
             }
         };
+        let took = t0.elapsed();
+        if took >= std::time::Duration::from_secs(1) {
+            eprintln!(
+                "[HUB] slow command id={id} ({:.1}s): {cmd:?}",
+                took.as_secs_f32()
+            );
+        }
 
         let _ = self.fanout.send(WsEvent::Json(resp));
     }
@@ -881,14 +972,7 @@ impl RadioHub {
             // (each stops its decode threads + demod thread) and then each
             // auto pipeline. Order is vrx-first then auto — purely cosmetic,
             // each pipeline is independent.
-            for v in vrx_drained.iter_mut() {
-                v.stop();
-            }
-            for vec in auto_drained.iter_mut() {
-                for t in vec.iter_mut() {
-                    t.stop();
-                }
-            }
+            retire((vrx_drained, auto_drained));
 
             if vrx_torn > 0 && std::env::var("HL2_DEBUG").is_ok() {
                 eprintln!("[HUB] {vrx_torn} vrx pipeline(s) torn down (Stop)");
@@ -958,9 +1042,7 @@ impl RadioHub {
                         }
                     }
                     let torn = auto_drained.len();
-                    for t in auto_drained.iter_mut() {
-                        t.stop();
-                    }
+                    retire(auto_drained);
                     if torn > 0 && std::env::var("HL2_DEBUG").is_ok() {
                         eprintln!("[HUB] {torn} auto pipeline(s) torn down (Tune slot={slot})");
                     }
@@ -1068,9 +1150,7 @@ impl RadioHub {
                     }
                 }
                 let torn = vrx_drained.len();
-                for v in vrx_drained.iter_mut() {
-                    v.stop();
-                }
+                retire(vrx_drained);
                 if std::env::var("HL2_DEBUG").is_ok() {
                     eprintln!("[HUB] vrx off — {torn} slot(s) torn down");
                 }
@@ -1160,8 +1240,8 @@ impl RadioHub {
                         old_vrx = s.vrx.remove(&c.slot);
                     }
                 }
-                if let Some(mut v) = old_vrx {
-                    v.stop();
+                if let Some(v) = old_vrx {
+                    retire(v);
                 }
                 // Fetch the per-slot ring for the receiver we are about to
                 // demodulate.
@@ -1242,8 +1322,8 @@ impl RadioHub {
                 old_vrx = s.vrx.remove(&slot);
             }
         }
-        if let Some(mut v) = old_vrx {
-            v.stop();
+        if let Some(v) = old_vrx {
+            retire(v);
             if std::env::var("HL2_DEBUG").is_ok() {
                 eprintln!("[HUB] vrx {slot} torn down (off)");
             }
@@ -1324,8 +1404,8 @@ impl RadioHub {
         };
         // Stop the old pipeline off the lock. `muted` has already been
         // captured; the new vrx will be set back to it after `spawn_vrx`.
-        if let Some(mut v) = old_vrx {
-            v.stop();
+        if let Some(v) = old_vrx {
+            retire(v);
         }
         // Resolve the slot's *current* ring. Now that the tune has run (and
         // this is only called on activation transitions), this is the
@@ -1407,9 +1487,7 @@ impl RadioHub {
                 }
             }
             let torn = auto_drained.len();
-            for t in auto_drained.iter_mut() {
-                t.stop();
-            }
+            retire(auto_drained);
             if std::env::var("HL2_DEBUG").is_ok() {
                 eprintln!("[HUB] auto slot={slot}: {torn} pipeline(s) torn down");
             }
@@ -1444,9 +1522,7 @@ impl RadioHub {
                 auto_drained = s.auto.remove(&slot).unwrap_or_default();
             }
         }
-        for t in auto_drained.iter_mut() {
-            t.stop();
-        }
+        retire(auto_drained);
 
         let ring = {
             let guard = self.session.lock().await;
@@ -1589,11 +1665,7 @@ impl RadioHub {
             );
         }
         if !removed.is_empty() {
-            tokio::task::spawn_blocking(move || {
-                for mut t in removed {
-                    t.stop();
-                }
-            });
+            retire(removed);
         }
 
         // Spawn the missing ones, then insert unless the slot's auto was
@@ -1642,11 +1714,7 @@ impl RadioHub {
             }
         }
         if !stale.is_empty() {
-            tokio::task::spawn_blocking(move || {
-                for mut t in stale {
-                    t.stop();
-                }
-            });
+            retire(stale);
         }
     }
 }
@@ -1773,7 +1841,7 @@ const VRX_FT8_RATE_HZ: u32 = hl2::receiver::FT8_SAMPLE_RATE_HZ;
 /// onto a fresh [`BufSink`]
 async fn spawn_vrx(
     ring: std::sync::Arc<std::sync::Mutex<hl2::receiver::baseband_ring::BasebandRing>>,
-    fanout: std::sync::Arc<tokio::sync::broadcast::Sender<WsEvent>>,
+    fanout: std::sync::Arc<Fanout>,
     cfg: &VrxCfg,
     session: std::sync::Arc<Mutex<Option<Session>>>,
     pskrep: crate::pskrep_hook::SharedPsk,
@@ -2024,7 +2092,7 @@ async fn spawn_vrx(
 /// keeping it at 0 is honest.
 async fn spawn_auto(
     ring: std::sync::Arc<std::sync::Mutex<hl2::receiver::baseband_ring::BasebandRing>>,
-    fanout: std::sync::Arc<tokio::sync::broadcast::Sender<WsEvent>>,
+    fanout: std::sync::Arc<Fanout>,
     session: std::sync::Arc<Mutex<Option<Session>>>,
     slot: u8,
     nco_hz: u32,
@@ -2232,7 +2300,7 @@ fn synthetic_vrx_state(slot: u8, nco_hz: u32, freq_hz: u32, auto_mode: AutoMode)
 /// bounded), so no runtime is needed on this thread.
 fn spawn_ft8_decode(
     shared: hl2::receiver::SharedDecoder,
-    fanout: std::sync::Arc<tokio::sync::broadcast::Sender<WsEvent>>,
+    fanout: std::sync::Arc<Fanout>,
     session: std::sync::Arc<Mutex<Option<Session>>>,
     vrx_slot: u8,
     vrx: VrxState,
@@ -2391,7 +2459,7 @@ fn decode_row<T: hl2_common::DecodedMessage>(m: &T, vrx: VrxState) -> hl2_common
 /// `thread::join` on `VrxTask::stop`.
 fn spawn_ft4_decode(
     shared: hl2::receiver::Ft4SharedDecoder,
-    fanout: std::sync::Arc<tokio::sync::broadcast::Sender<WsEvent>>,
+    fanout: std::sync::Arc<Fanout>,
     session: std::sync::Arc<Mutex<Option<Session>>>,
     vrx_slot: u8,
     vrx: VrxState,
@@ -2486,7 +2554,7 @@ fn spawn_ft4_decode(
 /// (non-blocking / bounded), so no runtime is needed.
 fn spawn_js8_decode(
     shared: Js8SharedDecoder,
-    fanout: std::sync::Arc<tokio::sync::broadcast::Sender<WsEvent>>,
+    fanout: std::sync::Arc<Fanout>,
     session: std::sync::Arc<Mutex<Option<Session>>>,
     vrx_slot: u8,
     vrx: VrxState,
@@ -2569,7 +2637,7 @@ const BROADCAST_INTERVAL_MS: u64 = 33; // ~30 fps
 async fn run_spectral(
     cfg: HubConfig,
     mut ev_rx: mpsc::UnboundedReceiver<Hl2Event>,
-    fanout: std::sync::Arc<tokio::sync::broadcast::Sender<WsEvent>>,
+    fanout: std::sync::Arc<Fanout>,
     spectrum_source: std::sync::Arc<std::sync::Mutex<SpectrumSource>>,
     spectrum_rev: std::sync::Arc<std::sync::atomic::AtomicU64>,
     meter: std::sync::Arc<crate::meter::MeterState>,

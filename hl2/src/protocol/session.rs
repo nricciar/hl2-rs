@@ -42,7 +42,8 @@
 //! `super::discovery` and the constants in [`super`]. No `alloc`, no `std`.
 
 use super::data::{
-    build_keepalive_packet, build_lna_gain_frame, build_nco_packet, build_start_stop_frame,
+    build_baseline_chunk, build_cc_frame, build_keepalive_packet, build_lna_chunk,
+    build_lna_gain_frame, build_nco_chunk, build_nco_packet, build_start_stop_frame,
 };
 use super::discovery::{DiscoveryInfo, parse_discovery_response};
 use super::{
@@ -66,6 +67,10 @@ pub enum DatagramKind {
     /// Anything else (wrong size, wrong marker, unknown endpoint).
     Other,
 }
+
+/// RX NCO registers the session remembers and refreshes (C4 encodes up to 8
+/// receivers).
+pub const SESSION_RX_SLOTS: usize = 8;
 
 /// One driven HL2 session: the persistent C&C config **plus** the 32-bit
 /// send-sequence counter. `Copy` by design for the single-threaded `no_std`
@@ -92,6 +97,13 @@ pub struct Session {
     /// / [`lna_frame`] / [`tune_frame`] / [`keepalive_frame`] stamps it and
     /// increments it, exactly as the two transports did independently.
     seq: u32,
+    /// Last NCO frequency written per RX slot (index = slot − 1; `0` = never
+    /// written / retired). Refreshed round-robin by [`Session::keepalive_frame`].
+    rx_freq: [u32; SESSION_RX_SLOTS],
+    /// Last LNA gain written (dB), refreshed like `rx_freq`.
+    lna_db: Option<i8>,
+    /// Round-robin cursor over the refreshable registers.
+    refresh_cursor: u8,
 }
 
 impl Session {
@@ -102,7 +114,43 @@ impl Session {
             c1_speed: c1_speed_bits,
             oc_bits,
             seq: 0,
+            rx_freq: [0; SESSION_RX_SLOTS],
+            lna_db: None,
+            refresh_cursor: 0,
         }
+    }
+
+    /// The NCO frequency last written for `slot` (1-based), if any.
+    pub fn rx_freq(&self, slot: u8) -> Option<u32> {
+        let f = *self.rx_freq.get(usize::from(slot).checked_sub(1)?)?;
+        (f != 0).then_some(f)
+    }
+
+    /// The LNA gain last written, if any.
+    pub const fn lna_db(&self) -> Option<i8> {
+        self.lna_db
+    }
+
+    /// The register-write chunk the next keep-alive should refresh, advancing
+    /// the round-robin cursor. Registers: index 0 = LNA, 1..=8 = RX1..RX8 NCO;
+    /// unset ones are skipped. `None` when nothing has been written yet.
+    fn next_refresh_chunk(&mut self) -> Option<[u8; super::CHUNK_SIZE]> {
+        const REGS: u8 = 1 + SESSION_RX_SLOTS as u8;
+        for _ in 0..REGS {
+            let r = self.refresh_cursor;
+            self.refresh_cursor = (r + 1) % REGS;
+            if r == 0 {
+                if let Some(g) = self.lna_db {
+                    return Some(build_lna_chunk(g));
+                }
+            } else {
+                let f = self.rx_freq[usize::from(r - 1)];
+                if f != 0 {
+                    return Some(build_nco_chunk(r, f));
+                }
+            }
+        }
+        None
     }
 
     /// The C1 SPEED bits this session drives frames with.
@@ -158,6 +206,7 @@ impl Session {
     /// (−12…+48). `n_recv` is the receiver count to assert in the baseline
     /// C4. Stamps the next sequence.
     pub fn lna_frame(&mut self, gain_db: i8, n_recv: u8) -> [u8; DATA_PACKET_SIZE] {
+        self.lna_db = Some(gain_db);
         build_lna_gain_frame(
             self.next_seq(),
             gain_db,
@@ -172,6 +221,12 @@ impl Session {
     /// as the *post-tune* active set, cf. `hl2::hl2::Hl2::tune`). Stamps the
     /// next sequence.
     pub fn tune_frame(&mut self, slot: u8, hz: u32, n_recv: u8) -> [u8; DATA_PACKET_SIZE] {
+        if let Some(f) = usize::from(slot)
+            .checked_sub(1)
+            .and_then(|i| self.rx_freq.get_mut(i))
+        {
+            *f = hz;
+        }
         build_nco_packet(
             self.next_seq(),
             slot,
@@ -184,8 +239,22 @@ impl Session {
 
     /// Build the 1032-byte **keep-alive** C&C frame re-asserting `n_recv`.
     /// Stamps the next sequence.
+    ///
+    /// Register writes ride over UDP and are otherwise sent once, so a lost
+    /// tune/LNA packet or a gateware reset would leave the radio silently
+    /// wrong. Once any register has been written, the keep-alive's second
+    /// chunk carries one of them (LNA, RX1…RX8 NCO), cycling round-robin — the
+    /// same continuous refresh the reference hosts do. With no registers
+    /// written yet both chunks are the baseline, as before.
     pub fn keepalive_frame(&mut self, n_recv: u8) -> [u8; DATA_PACKET_SIZE] {
-        build_keepalive_packet(self.next_seq(), self.c1_speed, self.oc_bits, n_recv)
+        let seq = self.next_seq();
+        match self.next_refresh_chunk() {
+            Some(reg) => {
+                let baseline = build_baseline_chunk(self.c1_speed, self.oc_bits, n_recv);
+                build_cc_frame(seq, &baseline, &reg)
+            }
+            None => build_keepalive_packet(seq, self.c1_speed, self.oc_bits, n_recv),
+        }
     }
 
     /// Classify a received datagram into a [`DatagramKind`].
@@ -320,6 +389,50 @@ mod tests {
         assert_eq!(one, build_keepalive_packet(0, C1_SPEED_96K, 0x40, 1));
         assert_eq!(two, build_keepalive_packet(1, C1_SPEED_96K, 0x40, 2));
         assert_ne!(one, two, "n_recv must reach the C4 baseline byte");
+    }
+
+    #[test]
+    fn keepalive_refreshes_written_registers_round_robin() {
+        let mut s = Session::new(SPEED, OC);
+        let _ = s.tune_frame(1, 7_074_000, 3);
+        let _ = s.tune_frame(3, 14_074_000, 3);
+        let _ = s.lna_frame(20, 3);
+        assert_eq!(s.rx_freq(1), Some(7_074_000));
+        assert_eq!(s.rx_freq(2), None);
+        assert_eq!(s.lna_db(), Some(20));
+
+        // Three registers set → the keep-alive cycles LNA, RX1, RX3, LNA, …
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            let seq = s.seq;
+            let f = s.keepalive_frame(3);
+            let baseline = build_baseline_chunk(SPEED, OC, 3);
+            assert_eq!(&f[8..8 + 512], &baseline[..], "chunk 1 stays the baseline");
+            assert_eq!(f[4..8], seq.to_be_bytes());
+            seen.push(f[8 + 512 + 3]);
+        }
+        assert_eq!(seen, vec![0x14, 0x04, 0x08, 0x14, 0x04, 0x08]);
+
+        // The NCO chunk carries the remembered frequency.
+        let f = loop {
+            let f = s.keepalive_frame(3);
+            if f[8 + 512 + 3] == 0x08 {
+                break f;
+            }
+        };
+        assert_eq!(f[8 + 512 + 4..8 + 512 + 8], 14_074_000u32.to_be_bytes());
+    }
+
+    #[test]
+    fn retired_slot_is_not_refreshed() {
+        let mut s = Session::new(SPEED, OC);
+        let _ = s.tune_frame(2, 3_573_000, 2);
+        let _ = s.tune_frame(2, 0, 1);
+        assert_eq!(s.rx_freq(2), None);
+        assert_eq!(
+            s.keepalive_frame(1),
+            build_keepalive_packet(2, SPEED, OC, 1)
+        );
     }
 
     fn dgram(status: u8, endpoint: u8, len: usize) -> Vec<u8> {
