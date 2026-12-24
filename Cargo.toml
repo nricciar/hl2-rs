@@ -4,7 +4,8 @@ members = [
     "common",
     "api",
     "ui",
-    "pskrep"
+    "pskrep",
+    "deepcw"
 ]
 # The Teensy firmware is a standalone `no_std` crate that compiles for
 # `thumbv7em-none-eabihf`, so it stays out of the x86 workspace.
@@ -34,3 +35,34 @@ features = ["derive"]
 [workspace.dependencies.tokio]
 version = "1"
 features = ["full"]
+
+# AGPL-3.0-only neural CW decoder; reachable only via the opt-in `cw` feature.
+[workspace.dependencies.hl2-deepcw]
+path = "deepcw"
+
+# The DeepCW model (cw feature) runs a Conformer through `rten`; unoptimized,
+# one decode takes seconds instead of tens of ms, which stalls a dev-built CW
+# skimmer and times out the deepcw tests under a plain `cargo test`. Build just
+# the model stack optimized in dev/test; everything else keeps the default.
+[profile.dev.package.hl2-deepcw]
+opt-level = 3
+[profile.dev.package.rustfft]
+opt-level = 3
+[profile.dev.package.rten]
+opt-level = 3
+[profile.dev.package.rten-base]
+opt-level = 3
+[profile.dev.package.rten-gemm]
+opt-level = 3
+[profile.dev.package.rten-onnx]
+opt-level = 3
+[profile.dev.package.rten-parallel]
+opt-level = 3
+[profile.dev.package.rten-shape-inference]
+opt-level = 3
+[profile.dev.package.rten-simd]
+opt-level = 3
+[profile.dev.package.rten-tensor]
+opt-level = 3
+[profile.dev.package.rten-vecmath]
+opt-level = 3

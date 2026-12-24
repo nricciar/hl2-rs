@@ -1,0 +1,20 @@
+[package]
+name = "hl2-deepcw"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+description = "Neural CW decoder (vendored DeepCW port + model) for the hl2-rs CW skimmer"
+
+# AGPL, deliberately so — this crate carries a port of DeepCW
+# (https://github.com/e04/deepcw-engine), vendored from sdroxide's
+# `sdroxide-deepcw` (https://github.com/dividebysandwich/sdroxide, a37ec42c),
+# together with its trained model, both of which are AGPL-3.0-only. Nothing
+# else in the workspace is AGPL. It is only linked via the opt-in `cw`
+# feature of `hl2` / `hl2-api`; anything built with it that is offered over a
+# network must offer its source to those users (AGPL §13).
+
+[dependencies]
+rustfft = "6"
+crossbeam-channel = "0.5"
+rten = { version = "0.26", default-features = false, features = ["onnx_format"] }
+rten-tensor = "0.26"

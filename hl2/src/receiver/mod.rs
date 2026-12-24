@@ -39,6 +39,10 @@ pub mod auto;
 /// fan-out hands out.
 #[cfg(feature = "dsp")]
 pub mod baseband_ring;
+/// Wideband CW skimmer (STFT detector + DeepCW neural decoder). `cw` feature
+/// (opt-in; links the AGPL-3.0-only `hl2-deepcw`).
+#[cfg(feature = "cw")]
+pub mod cw;
 pub mod demod;
 /// Per-slot EP6 baseband fan-out. `no_std`-capable (owned core); the
 /// `Arc<Mutex<..>>` multi-reader view is an additive `std`-only layer.

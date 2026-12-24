@@ -967,6 +967,57 @@ input[type=number]:disabled {
     color: var(--fg);
 }
 
+/* CW skimmer table — shares the decode-log table styling. */
+.cw-log h4 {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+}
+.cw-filter {
+    font-size: 0.75rem;
+    padding: 0.05rem 0.3rem;
+    background: #10151f;
+    color: var(--fg);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+}
+.cw-table .cw-call {
+    font-weight: 600;
+    color: #ffd166;
+}
+.cw-table .cw-keying .cw-call::before {
+    content: "● ";
+    color: #4cd77d;
+}
+.cw-table .cw-gone {
+    opacity: 0.5;
+}
+.cw-table td.cw-conf {
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+}
+.cw-table td.cw-spotted {
+    color: var(--ok);
+}
+.cw-table td.cw-spotted::after {
+    content: " ✓";
+}
+.cw-table td.cw-text {
+    white-space: nowrap;
+    overflow: hidden;
+    max-width: 28rem;
+    /* Show the newest characters: clip from the left. */
+    direction: rtl;
+    text-overflow: ellipsis;
+}
+.cw-table td.cw-text span {
+    direction: ltr;
+    unicode-bidi: bidi-override;
+}
+footer.hint p.source a {
+    color: var(--muted);
+}
+
 /* ---- Pin chips as buttons (filter table) ---- */
 button.ochip {
     font-family: inherit;

@@ -28,6 +28,7 @@ use rustfft::FftPlanner;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 
+use crate::cw_skim::CwSkimTask;
 use crate::spectrum::display_mags_into;
 
 use hl2::protocol::{ADC_CLOCK_HZ, IQ_PAIRS_PER_BLOCK};
@@ -107,6 +108,11 @@ pub enum WsEvent {
         owner: Option<ClientId>,
         log: DecodeLog,
     },
+    /// One slot's CW skimmer spot snapshot (server → client JSON text frame
+    /// `{"cmd":"cwspots","data":{"slot":…,"spots":[…]}}`), ~1/s per skimming
+    /// slot. Shared like auto-decode rows: everyone viewing the radio gets it.
+    #[cfg_attr(not(feature = "cw"), allow(dead_code))]
+    CwSpots { batch: hl2_common::CwSpotBatch },
 }
 
 /// The hub → WebSocket fan-out, split into two broadcast lanes so bulk media
@@ -149,7 +155,9 @@ impl Fanout {
         ev: WsEvent,
     ) -> Result<usize, tokio::sync::broadcast::error::SendError<WsEvent>> {
         match ev {
-            WsEvent::Changed | WsEvent::Log { .. } => self.control.send(ev),
+            WsEvent::Changed | WsEvent::Log { .. } | WsEvent::CwSpots { .. } => {
+                self.control.send(ev)
+            }
             WsEvent::Wideband { .. } | WsEvent::Audio { .. } => self.stream.send(ev),
         }
     }
@@ -208,6 +216,11 @@ struct Session {
     /// (the UI locks the NCO while auto is on, but a stray Tune still
     /// tears it down — the UI re-enables), or `Stop`.
     auto: std::collections::BTreeMap<u8, Vec<AutoTask>>,
+    /// Per-slot CW skimmers — part of auto decode: started alongside a
+    /// slot's [`AutoTask`]s when its window overlaps a CW sub-band, torn down
+    /// with them. Always empty without the `cw` feature (see
+    /// [`crate::cw_skim`]). Unlike auto targets they never pin the NCO.
+    cw: std::collections::BTreeMap<u8, CwSkimTask>,
 }
 
 /// A running virtual-receiver pipeline, demodulating one RX slot (optionally
@@ -534,6 +547,15 @@ impl Session {
                             })
                             .collect::<Vec<_>>(),
                     )
+                })
+                .collect(),
+            cw_skimmers: self
+                .cw
+                .keys()
+                .filter_map(|&slot| {
+                    let nco = self.tuning.get(&slot).copied()?;
+                    let cov = crate::cw_skim::coverage(nco, speed_hz);
+                    (!cov.is_empty()).then_some((slot, cov))
                 })
                 .collect(),
         }
@@ -1057,6 +1079,7 @@ impl Radio {
                     device,
                     vrx: std::collections::BTreeMap::new(),
                     auto: std::collections::BTreeMap::new(),
+                    cw: std::collections::BTreeMap::new(),
                 };
 
                 if let Some(t) = initial_tuning {
@@ -1124,12 +1147,14 @@ impl Radio {
             // handles so a double-stop is harmless).
             let mut vrx_drained: Vec<VrxTask> = Vec::new();
             let mut auto_drained: Vec<Vec<AutoTask>> = Vec::new();
+            let mut cw_drained: Vec<CwSkimTask> = Vec::new();
             {
                 let mut guard = self.session.lock().await;
                 if let Some(s) = guard.as_mut() {
                     s.started = false;
                     vrx_drained = std::mem::take(&mut s.vrx).into_values().collect();
                     auto_drained = std::mem::take(&mut s.auto).into_values().collect();
+                    cw_drained = std::mem::take(&mut s.cw).into_values().collect();
                 }
             }
             let vrx_torn = vrx_drained.len();
@@ -1151,7 +1176,7 @@ impl Radio {
             // (each stops its decode threads + demod thread) and then each
             // auto pipeline. Order is vrx-first then auto — purely cosmetic,
             // each pipeline is independent.
-            retire((vrx_drained, auto_drained));
+            retire((vrx_drained, auto_drained, cw_drained));
 
             if vrx_torn > 0 && std::env::var("HL2_DEBUG").is_ok() {
                 eprintln!("[HUB] {vrx_torn} vrx pipeline(s) torn down (Stop)");
@@ -1698,14 +1723,16 @@ impl Radio {
             // outside it. See `VrxTask::stop` / `AutoTask::stop` for why the
             // join must not run under the session lock.
             let mut auto_drained: Vec<AutoTask> = Vec::new();
+            let mut cw_drained: Option<CwSkimTask> = None;
             {
                 let mut guard = self.session.lock().await;
                 if let Some(s) = guard.as_mut() {
                     auto_drained = s.auto.remove(&slot).unwrap_or_default();
+                    cw_drained = s.cw.remove(&slot);
                 }
             }
-            let torn = auto_drained.len();
-            retire(auto_drained);
+            let torn = auto_drained.len() + usize::from(cw_drained.is_some());
+            retire((auto_drained, cw_drained));
             if std::env::var("HL2_DEBUG").is_ok() {
                 eprintln!("[HUB] auto slot={slot}: {torn} pipeline(s) torn down");
             }
@@ -1734,13 +1761,15 @@ impl Radio {
         // a decode-thread join of up to one burst, so don't hold the session
         // lock through it.
         let mut auto_drained: Vec<AutoTask> = Vec::new();
+        let mut cw_drained: Option<CwSkimTask> = None;
         {
             let mut guard = self.session.lock().await;
             if let Some(s) = guard.as_mut() {
                 auto_drained = s.auto.remove(&slot).unwrap_or_default();
+                cw_drained = s.cw.remove(&slot);
             }
         }
-        retire(auto_drained);
+        retire((auto_drained, cw_drained));
 
         let ring = {
             let guard = self.session.lock().await;
@@ -1792,10 +1821,24 @@ impl Radio {
             }
         }
 
+        // The CW skimmer covers whatever CW sub-band the window holds (none →
+        // no skimmer; always none without the `cw` feature).
+        let cw = CwSkimTask::spawn(
+            ring.clone(),
+            self.fanout.clone(),
+            slot,
+            nco_hz,
+            self.speed_hz.clone(),
+            self.pskrep.clone(),
+        );
+
         {
             let mut guard = self.session.lock().await;
             if let Some(s) = guard.as_mut() {
                 s.auto.insert(slot, spawned);
+                if let Some(cw) = cw {
+                    s.cw.insert(slot, cw);
+                }
             }
         }
         let (state, _) = self.snapshot().await;

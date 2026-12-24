@@ -113,6 +113,26 @@ impl Pskrep {
     }
 }
 
+impl Pskrep {
+    /// Queue an already-built spot (the CW skimmer's: it has no
+    /// [`DecodedMessage`] to go through). Honours `enabled` and the
+    /// reporter's dedup / cap, and never spots our own call.
+    #[cfg_attr(not(feature = "cw"), allow(dead_code))]
+    pub fn spot_raw(&mut self, spot: Spot) -> bool {
+        if !self.enabled || spot.caller.eq_ignore_ascii_case(&self.station.callsign) {
+            return false;
+        }
+        let caller = spot.caller.clone();
+        let ok = self.reporter.add(spot);
+        if !ok {
+            dbg_log(&format!(
+                "spot dropped by reporter dedup/cap (caller={caller:?})"
+            ));
+        }
+        ok
+    }
+}
+
 impl SpotSink for Pskrep {
     fn spot(&mut self, m: &dyn DecodedMessage, rf_hz: u32) -> bool {
         if !self.enabled {

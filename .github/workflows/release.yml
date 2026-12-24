@@ -42,8 +42,10 @@ jobs:
         working-directory: ui
         run: trunk build --release
 
-      - name: Build hl2-api (with embedded UI)
-        run: cargo build --release --target $TARGET -p hl2-api --features embed-ui
+      # `cw` links the AGPL-3.0-only DeepCW model (deepcw/): the released
+      # binary is AGPL-covered and the UI footer offers its source.
+      - name: Build hl2-api (with embedded UI + CW skimmer)
+        run: cargo build --release --target $TARGET -p hl2-api --features embed-ui,cw
 
       - name: Assemble release tarball
         run: |
@@ -61,6 +63,8 @@ jobs:
           mkdir -p "$staging"
           cp "$bin" "$staging/hl2-api"
           cp README.md "$staging/"
+          cp LICENSE "$staging/LICENSE"
+          cp deepcw/LICENSE "$staging/LICENSE-deepcw-AGPL-3.0"
           tar czf "hl2-api-${version}-${arch}.tar.gz" -C dist "$(basename "$staging")"
           ls -lh "hl2-api-${version}-${arch}.tar.gz"
           tar tzf "hl2-api-${version}-${arch}.tar.gz"

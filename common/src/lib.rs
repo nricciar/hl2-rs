@@ -130,6 +130,14 @@ pub struct SharedState {
     /// with a simple `contains_key`.
     #[serde(default)]
     pub auto_monitors: BTreeMap<u8, Vec<AutoMonitor>>,
+    /// CW skimmers running (headless, per slot, part of Auto Decode): the
+    /// stretches of CW sub-band each slot's skimmer is covering — the
+    /// intersection of [`CW_SEGMENTS`] with the slot's EP6 window. A missing
+    /// slot = no skimmer there (auto decode off, the window holds no CW
+    /// sub-band, or the server was built without the `cw` feature). Spots
+    /// arrive separately as [`CwSpotBatch`]es.
+    #[serde(default)]
+    pub cw_skimmers: BTreeMap<u8, Vec<CwRange>>,
     /// Per-slot signal level, in **dB relative to the band spectrum's full
     /// scale** (the same reference as `vrx_floors`). Computed server-side
     /// from the *displayed slot's* band spectrum (the FFT we already run for
@@ -205,6 +213,7 @@ impl SharedState {
             vrx: BTreeMap::new(),
             other_vrx: BTreeMap::new(),
             auto_monitors: BTreeMap::new(),
+            cw_skimmers: BTreeMap::new(),
             vrx_levels: BTreeMap::new(),
             vrx_floors: BTreeMap::new(),
             temperature_c: None,
@@ -338,6 +347,133 @@ pub struct DecodeRow {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DecodeLog {
     pub decodes: Vec<DecodeRow>,
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// CW skimmer: band plan + spot snapshots (see PROTOCOL.md "CW skimmer").
+
+/// A stretch of RF, `lo_hz ..= hi_hz` (absolute Hz).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CwRange {
+    pub lo_hz: u32,
+    pub hi_hz: u32,
+}
+
+/// The CW sub-bands the skimmer watches, lowest first (IARU Region 2 band
+/// plan's CW-only / narrow-band segments). A skimmer reports nothing outside
+/// these: everywhere else a keyed carrier is far more likely to be a birdie,
+/// a digimode tone or a beacon than an operator.
+pub const CW_SEGMENTS: &[CwRange] = &[
+    CwRange {
+        lo_hz: 1_800_000,
+        hi_hz: 1_840_000,
+    }, // 160 m
+    CwRange {
+        lo_hz: 3_500_000,
+        hi_hz: 3_600_000,
+    }, // 80 m
+    CwRange {
+        lo_hz: 7_000_000,
+        hi_hz: 7_060_000,
+    }, // 40 m
+    CwRange {
+        lo_hz: 10_100_000,
+        hi_hz: 10_130_000,
+    }, // 30 m
+    CwRange {
+        lo_hz: 14_000_000,
+        hi_hz: 14_070_000,
+    }, // 20 m
+    CwRange {
+        lo_hz: 18_068_000,
+        hi_hz: 18_095_000,
+    }, // 17 m
+    CwRange {
+        lo_hz: 21_000_000,
+        hi_hz: 21_070_000,
+    }, // 15 m
+    CwRange {
+        lo_hz: 24_890_000,
+        hi_hz: 24_915_000,
+    }, // 12 m
+    CwRange {
+        lo_hz: 28_000_000,
+        hi_hz: 28_070_000,
+    }, // 10 m
+];
+
+/// True if `hz` falls in one of the [`CW_SEGMENTS`].
+pub fn is_cw_segment(hz: f64) -> bool {
+    CW_SEGMENTS
+        .iter()
+        .any(|r| hz >= r.lo_hz as f64 && hz <= r.hi_hz as f64)
+}
+
+/// The parts of [`CW_SEGMENTS`] inside a window `center_hz ± half_span_hz`,
+/// clipped to the window — what a skimmer on that window can cover. Empty if
+/// the window holds no CW sub-band.
+pub fn cw_coverage(center_hz: u32, half_span_hz: u32) -> alloc::vec::Vec<CwRange> {
+    let lo = center_hz.saturating_sub(half_span_hz);
+    let hi = center_hz.saturating_add(half_span_hz);
+    CW_SEGMENTS
+        .iter()
+        .filter(|r| r.hi_hz >= lo && r.lo_hz <= hi)
+        .map(|r| CwRange {
+            lo_hz: r.lo_hz.max(lo),
+            hi_hz: r.hi_hz.min(hi),
+        })
+        .collect()
+}
+
+/// One station the CW skimmer is tracking.
+///
+/// `text` is the decoder's *current reading* of the station's last several
+/// seconds, not an append-only transcript: the neural decoder re-reads a
+/// rolling window and may revise what it said last time, so each batch
+/// replaces the previous text outright.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CwSpot {
+    /// Stable per-track id, unique across every slot and skimmer rebuild for
+    /// the life of the server process, so a client can update a row / label
+    /// in place even as the decoder's reading of the callsign changes.
+    pub id: u64,
+    /// The RX slot whose skimmer found it.
+    pub slot: u8,
+    /// Absolute RF frequency of the carrier (Hz).
+    pub freq_hz: u32,
+    /// Best-supported callsign across the track's decodes (a decaying vote,
+    /// sender after `DE` weighted double), if any. More stable than `text`,
+    /// which is only the latest read.
+    #[serde(default)]
+    pub callsign: Option<String>,
+    /// Rolling tail of decoded text (most recent characters).
+    pub text: String,
+    /// Signal-to-noise estimate, dB over the local noise floor.
+    pub snr_db: i16,
+    /// Estimated sending speed (words per minute).
+    pub wpm: u16,
+    /// True while the station is currently keying.
+    pub active: bool,
+    /// How sure the skimmer is of `callsign`, 0–100: independent sightings,
+    /// the model's per-character confidence, and whether the context shows it
+    /// is the station transmitting.
+    #[serde(default)]
+    pub confidence: u8,
+    /// The skimmer would post this as a spot: the call was heard cleanly at
+    /// least twice, as the sender, with no close variant competing, on a
+    /// steady carrier.
+    #[serde(default)]
+    pub spottable: bool,
+}
+
+/// A snapshot of every spot one slot's CW skimmer is reporting, pushed over
+/// the WebSocket as `{"cmd":"cwspots","data":{"slot":…,"spots":[…]}}` about
+/// once a second. It **replaces** that slot's previous set: a station absent
+/// from the batch is gone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CwSpotBatch {
+    pub slot: u8,
+    pub spots: alloc::vec::Vec<CwSpot>,
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -890,6 +1026,66 @@ impl fmt::Display for Hl2Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cw_coverage_clips_segments_to_the_window() {
+        // 20 m at 192 kHz centred on 14.035: the whole 14.000–14.070 segment.
+        assert_eq!(
+            cw_coverage(14_035_000, 96_000),
+            vec![CwRange {
+                lo_hz: 14_000_000,
+                hi_hz: 14_070_000
+            }]
+        );
+        // 48 kHz centred on 14.060 clips the bottom of the segment off.
+        assert_eq!(
+            cw_coverage(14_060_000, 24_000),
+            vec![CwRange {
+                lo_hz: 14_036_000,
+                hi_hz: 14_070_000
+            }]
+        );
+        // FT8 on 20 m at 48 kHz: 14.050–14.098 still catches the top 20 kHz.
+        assert_eq!(cw_coverage(14_074_000, 24_000)[0].hi_hz, 14_070_000);
+        // Broadcast: no CW anywhere.
+        assert!(cw_coverage(9_600_000, 192_000).is_empty());
+        assert!(is_cw_segment(7_025_000.0));
+        assert!(!is_cw_segment(7_074_000.0));
+    }
+
+    #[test]
+    fn cw_spot_batch_round_trips() {
+        let b = CwSpotBatch {
+            slot: 2,
+            spots: vec![CwSpot {
+                id: 9,
+                slot: 2,
+                freq_hz: 7_025_310,
+                callsign: Some("K6XX".into()),
+                text: "CQ CQ DE K6XX".into(),
+                snr_db: 18,
+                wpm: 24,
+                active: true,
+                confidence: 82,
+                spottable: true,
+            }],
+        };
+        let j = serde_json::to_string(&b).unwrap();
+        assert_eq!(serde_json::from_str::<CwSpotBatch>(&j).unwrap(), b);
+        // A spot from a server without the confidence fields still parses.
+        let old = j.replace(",\"confidence\":82,\"spottable\":true", "");
+        assert_ne!(old, j);
+        let parsed: CwSpotBatch = serde_json::from_str(&old).unwrap();
+        assert!(!parsed.spots[0].spottable);
+        // Older servers omit `cw_skimmers`; it must default.
+        let st: SharedState = serde_json::from_str(
+            &serde_json::to_string(&SharedState::new(4))
+                .unwrap()
+                .replace(",\"cw_skimmers\":{}", ""),
+        )
+        .unwrap();
+        assert!(st.cw_skimmers.is_empty());
+    }
 
     #[test]
     fn round_trip_server_response() {

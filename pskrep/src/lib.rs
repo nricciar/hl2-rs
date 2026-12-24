@@ -78,7 +78,7 @@ impl Clock {
 /// Only HF distinctions matter for dedup (anything ≥ 49 MHz is exempt from
 /// dedup entirely, wsjtx `PSKReporter.cpp:382`), but the buckets cover the
 /// whole range so the key is well-defined everywhere.
-fn band_of(freq_hz: u32) -> u32 {
+pub fn band_of(freq_hz: u32) -> u32 {
     match freq_hz {
         f if f < 3_500_000 => 0,    // 160 m
         f if f < 5_000_000 => 1,    // 80 m

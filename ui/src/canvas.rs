@@ -504,6 +504,122 @@ pub fn draw_auto_passbands(
     }
 }
 
+/// One CW skimmer spot to label on the panadapter.
+pub struct CwLabel {
+    /// Absolute RF frequency (Hz).
+    pub freq_hz: u32,
+    /// Callsign, or the tail of the decoded text when there is none yet.
+    pub text: String,
+    /// Currently keying (drawn bright; otherwise dimmed).
+    pub active: bool,
+}
+
+/// Pixel column of absolute `hz` on a `w`-wide canvas: `centre ± span/2` for
+/// an EP6 slot, `0 … span` for the folded EP4 view. `None` off-screen.
+fn cw_x(hz: f64, w: usize, center_hz: Option<u32>, span_hz: u32, folded: bool) -> Option<f64> {
+    let span = span_hz as f64;
+    if span <= 0.0 || w == 0 {
+        return None;
+    }
+    let left = if folded {
+        0.0
+    } else {
+        center_hz? as f64 - span / 2.0
+    };
+    let t = (hz - left) / span;
+    (0.0..=1.0)
+        .contains(&t)
+        .then(|| (t * w as f64).floor().min(w as f64 - 1.0))
+}
+
+/// Faintly shade the CW sub-band stretches a slot's skimmer is covering,
+/// with an amber strip along the top edge so the coverage reads even where
+/// the band is busy.
+pub fn draw_cw_coverage(
+    ctx: &CanvasRenderingContext2d,
+    ranges: &[hl2_common::CwRange],
+    w: usize,
+    h: usize,
+    center_hz: Option<u32>,
+    span_hz: u32,
+) {
+    let Some(center) = center_hz else { return };
+    let span = span_hz as f64;
+    if w == 0 || h == 0 || span <= 0.0 {
+        return;
+    }
+    let left = center as f64 - span / 2.0;
+    let xf = |hz: f64| (((hz - left) / span).clamp(0.0, 1.0) * w as f64).floor();
+    for r in ranges {
+        let (x0, x1) = (xf(r.lo_hz as f64), xf(r.hi_hz as f64));
+        if x1 <= x0 {
+            continue;
+        }
+        ctx.set_fill_style_str("rgba(255, 209, 102, 0.05)");
+        ctx.fill_rect(x0, 0.0, x1 - x0, h as f64);
+        ctx.set_fill_style_str("rgba(255, 209, 102, 0.35)");
+        ctx.fill_rect(x0, 0.0, x1 - x0, 2.0);
+    }
+}
+
+/// Label each CW spot: a short tick down from the top edge at its carrier and
+/// the callsign beside it. Labels are packed onto up to four rows so close
+/// stations don't overprint; a label with no room on any row keeps only its
+/// tick.
+pub fn draw_cw_spots(
+    ctx: &CanvasRenderingContext2d,
+    spots: &[CwLabel],
+    w: usize,
+    h: usize,
+    center_hz: Option<u32>,
+    span_hz: u32,
+    folded: bool,
+) {
+    const ROWS: usize = 4;
+    const ROW_H: f64 = 13.0;
+    const TOP: f64 = 14.0;
+    const CHAR_W: f64 = 6.6; // 11px monospace
+    if h == 0 {
+        return;
+    }
+    let mut placed: Vec<(f64, &CwLabel)> = spots
+        .iter()
+        .filter_map(|s| Some((cw_x(s.freq_hz as f64, w, center_hz, span_hz, folded)?, s)))
+        .collect();
+    placed.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Right edge of the last label on each row.
+    let mut row_end = [f64::NEG_INFINITY; ROWS];
+    ctx.set_font("11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace");
+    ctx.set_line_width(1.0);
+    for (x, s) in placed {
+        let (tick, fill) = if s.active {
+            ("rgba(255, 209, 102, 0.9)", "rgba(255, 209, 102, 1.0)")
+        } else {
+            ("rgba(255, 209, 102, 0.35)", "rgba(255, 209, 102, 0.5)")
+        };
+        let text_w = s.text.chars().count() as f64 * CHAR_W;
+        let row = row_end.iter().position(|&end| x + 3.0 > end + 4.0);
+        let tick_to = TOP + row.unwrap_or(0) as f64 * ROW_H;
+        ctx.set_stroke_style_str(tick);
+        ctx.begin_path();
+        ctx.move_to(x + 0.5, 0.0);
+        ctx.line_to(x + 0.5, tick_to.min(h as f64));
+        let _ = ctx.stroke();
+        if let Some(row) = row {
+            let y = TOP + row as f64 * ROW_H;
+            if y < h as f64 {
+                // Keep the label on-canvas near the right edge.
+                let tx = (x + 3.0).min(w as f64 - text_w - 1.0).max(0.0);
+                ctx.set_fill_style_str("rgba(0, 0, 0, 0.55)");
+                ctx.fill_rect(tx - 1.0, y - 10.0, text_w + 2.0, 12.0);
+                ctx.set_fill_style_str(fill);
+                let _ = ctx.fill_text(&s.text, tx, y);
+                row_end[row] = tx + text_w;
+            }
+        }
+    }
+}
+
 /// Clear a canvas region to black.
 #[allow(dead_code)]
 #[inline]
