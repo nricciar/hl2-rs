@@ -207,7 +207,7 @@ impl Decoder {
 
         let out_frames = log_probs.size(1);
         debug_assert_eq!(log_probs.size(2), CLASSES);
-        Ok(ctc::greedy(&log_probs.to_vec(), out_frames))
+        Ok(ctc::beam_search(&log_probs.to_vec(), out_frames, 10))
     }
 
     /// Seconds of audio one frame of the decoded spans covers.

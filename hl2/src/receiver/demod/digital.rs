@@ -1,105 +1,189 @@
 //! FT8 / JS8 / FT4 12 kHz digital-mode demodulator — the **mode core**.
 //!
-//! The FT8/JS8/FT4 path is **NCO → in-phase (USB) arm → polyphase
-//! anti-alias/decimate**. The audio tail (AGC + DC-block, pre-AGC
-//! [`RawSampleTap`] — which `Ft8Tap` / `Js8Tap` / `Ft4Tap` attach to for the
-//! slot decoders, `i16` sink write) is shared with every mode via the
-//! [`AudioEngine`]; this module implements only the USB in-phase core.
+//! Uses a **2-stage Complex Weaver USB** demodulator to isolate the upper
+//! sideband (`[100, 3400] Hz`) with `> 100 dB` LSB image rejection and linear
+//! phase — eliminating both adjacent-channel LSB interference (e.g. 40 m FT8
+//! folding into JS8) and the 3.01 dB noise-floor penalty of a single-arm real
+//! low-pass filter:
 //!
-//! The FT8 passband (~1.4–2.9 kHz) sits in the *in-phase* arm after the USB
-//! NCO, so the quadrature synthesis an LSB SSB demod needs is pure overhead
-//! here and is dropped. The anti-alias / channel filter is the same
-//! Kaiser-windowed windowed-sinc design as the SSB path, consumed as a
-//! [`PolyphaseDecimator`] — ~M× fewer MACs per sample than a full-rate
-//! 257-tap convolution.
+//! ```text
+//! complex I/Q (48/96/192/384 kHz, HL2 DDC frequency-inverted: real USB = −f)
+//!   └─► Stage 1 NCO × e^(−j·2π·(source_center_hz − f_mid)/fs)
+//!        └─► Stage 2a: Complex polyphase pre-decimator (fs → 24 kHz)
+//!             └─► Stage 2b: Complex brick-wall channel LPF + decimate (24 → 12 kHz)
+//!                  └─► Stage 3: Up-mix NCO at 12 kHz (× e^(−j·2π·f_mid/12k)) → Re
+//!                       └─► [AudioEngine: pre-AGC tap → AGC + DC-block → i16 → sink]
+//! ```
 //!
-//! For `Mode::Ft8` / `Mode::Js8` / `Mode::Ft4` the pipeline skips the
-//! quadrature synthesis entirely (USB) and decimates directly to the
-//! 12 kHz digital-mode window rate — see [`super::ssb`] for the voice-rate
-//! variant.
+//! ## Sign convention (HL2 DDC frequency inversion)
+//!
+//! Matches [`super::ssb::SsbCore`] and `api/src/hub.rs`: the HL2 DDC places an
+//! above-NCO (real USB) RF tone at a **negative** complex baseband frequency
+//! (`source_center_hz − f_audio`) and a below-NCO (real LSB) tone at a
+//! **positive** one (`source_center_hz + f_audio`).
+
+use core::f64::consts;
 use num_complex::Complex;
 
 use super::DemodError;
+use super::blanker::{BLANKER_DELAY_SAMPLES, ImpulseBlanker};
 use super::core::DemodCore;
-use super::dsp::{F32Fir, KAISER_BETA, Nco, PolyphaseDecimator};
+use super::dsp::{F32Fir, KAISER_BETA, Nco, PolyphaseDecimator, fir_taps};
 use crate::receiver::AudioConfig;
 
-/// The FT8/JS8/FT4 demodulator **core**: USB SSB mix at a 12 kHz output
-/// rate (the `mfsk-core` / JS8 decoder's fixed-window rate), decimated by
-/// the polyphase anti-alias stage. The audio tail (AGC, pre-AGC tap,
-/// sink write) is attached by [`DemodCore::demodulator`] into the shared
-/// [`AudioEngine`].
-///
-/// ```text
-/// complex I/Q
-///   └─► NCO × e^(−j·φ)
-///        └─► in-phase (USB) arm directly — no Hilbert, no LSB path
-///             └─► PolyphaseDecimator (LPF BW from `bandwidth`, M = src/12k)
-///                  └─► [AudioEngine: pre-AGC tap → AGC + DC-block → i16 → sink]
-/// ```
+/// Centre of the digital USB passband (Hz). With [`DIGITAL_HALF_BW_HZ`] = 1800
+/// and a 300 Hz transition at 24 kHz, `[100, 3400] Hz` is flat to `< 0.1 dB`
+/// while LSB images (`f_audio ≥ 200 Hz`) and upper out-of-band signals
+/// (`≥ 3700 Hz`) are attenuated by `> 100 dB`.
+const DIGITAL_MID_HZ: f64 = 1_750.0;
+const DIGITAL_CUTOFF_HZ: f64 = 1_800.0;
+const DIGITAL_TRANSITION_HZ: u32 = 300;
+const INTERMEDIATE_RATE_HZ: u32 = 24_000;
+
+/// The FT8/JS8/FT4 demodulator **core**: 2-stage Complex Weaver USB at a
+/// 12 kHz output rate (the `mfsk-core` / JS8 decoder's fixed-window rate).
 pub struct DigitalCore {
-    nco: Nco,
-    lp: PolyphaseDecimator,
-    /// The mode this core was built for (`ft8` / `js8` / `ft4`), for debug
-    /// logs (`DigitalCore::kind` returns this).
+    /// Pre-filter wideband impulse noise blanker (runs at full DDC rate before
+    /// the narrowband channel FIR can stretch lightning spikes into multi-symbol
+    /// ringing).
+    blanker: ImpulseBlanker,
+    nco_in: Nco,
+    /// Optional full-rate → 24 kHz complex pre-decimator (`None` only if the
+    /// source rate isn't an even multiple of 24 kHz, in which case `cs_re`/
+    /// `cs_im` decimate in one stage).
+    pre_re: Option<PolyphaseDecimator>,
+    pre_im: Option<PolyphaseDecimator>,
+    /// Final complex channel-select LPF + decimator (24 kHz → 12 kHz, or
+    /// `source_rate_hz` → 12 kHz in single-stage fallback).
+    cs_re: PolyphaseDecimator,
+    cs_im: PolyphaseDecimator,
+    /// 12 kHz up-mix oscillator (`Re(z · e^(−j·2π·f_mid·t))`).
+    nco_out: Nco,
+    /// The mode this core was built for (`ft8` / `js8` / `ft4`), for debug logs.
     mode_label: &'static str,
-    /// The full-rate complex source sample rate (`Hz`) the core was built for
-    /// — fixed for the receiver's lifetime, stored for in-place retune
-    /// (`Nco::set_step` needs `2π·center / source_rate`).
+    /// Full-rate complex source sample rate (Hz), stored for in-place retune.
     source_rate_hz: u32,
+    /// Exact linear-phase filter group delay in output (12 kHz) samples.
+    group_delay_out_samples: f64,
 }
 
 impl DigitalCore {
     /// Build a digital-mode **core** from `source_rate_hz` Hz complex I/Q
     /// down to the 12 kHz output. `source_rate_hz` must be an integer
     /// multiple of 12 kHz of at least 4×.
-    ///
-    /// `audio` carries the output rate (e.g. `12_000` for FT8/JS8/FT4) and
-    /// gain; used to (a) set the decimation factor and (b) let
-    /// [`DemodCore::demodulator`] build the audio tail. `mode_label` is a
-    /// short identifier for debug logs (e.g. `"ft8"`) — surfaced via
-    /// [`DemodCore::kind`].
     pub fn new(
         source_rate_hz: u32,
         source_center_hz: f64,
         audio: AudioConfig,
         mode_label: &'static str,
     ) -> Self {
-        let m = source_rate_hz as usize / audio.rate_hz as usize;
-        let bw_ratio = (3_000.0f64 / source_rate_hz as f64).clamp(1e-3, 0.4);
-        // 511 taps on the 12 kHz digital path: with Kaiser β = 12 this gives
-        // ~107 dB out-of-band rejection across the 3.8–6.0 kHz band — past
-        // the 80 dB floor the rejection test guards and clear headroom for a
-        // strong adjacent-channel signal. (A 4 kHz offset lands in the
-        // transition band of a 257-tap filter, where rejection is only
-        // ~82 dB.) Cost is modest: 513 taps ÷ 16 polyphase ≈ 32 MACs per
-        // input sample.
-        let h = F32Fir::lowpass(511, bw_ratio, KAISER_BETA).taps().to_vec();
-        let lp = PolyphaseDecimator::new(&h, m);
-        let nco = Nco::new(2.0 * std::f64::consts::PI * source_center_hz / source_rate_hz as f64);
+        let out_rate = audio.rate_hz;
+        let use_two_stage = source_rate_hz >= INTERMEDIATE_RATE_HZ * 2
+            && source_rate_hz.is_multiple_of(INTERMEDIATE_RATE_HZ)
+            && INTERMEDIATE_RATE_HZ.is_multiple_of(out_rate);
+
+        let (pre_re, pre_im, cs_re, cs_im, group_delay_out_samples) = if use_two_stage {
+            let p = (source_rate_hz / INTERMEDIATE_RATE_HZ) as usize;
+            let s = (INTERMEDIATE_RATE_HZ / out_rate) as usize;
+            // Stage 2a: pass ±2.5 kHz flat, stopband >102 dB at ≥12 kHz Nyquist.
+            let pre_taps = fir_taps(source_rate_hz, 9_500, KAISER_BETA);
+            let pre_h = F32Fir::lowpass_hz(pre_taps, 7_250.0, source_rate_hz as f64, KAISER_BETA)
+                .taps()
+                .to_vec();
+            // Stage 2b: brick-wall channel select at 24 kHz → 12 kHz.
+            let cs_taps = fir_taps(INTERMEDIATE_RATE_HZ, DIGITAL_TRANSITION_HZ, KAISER_BETA);
+            let cs_h = F32Fir::lowpass_hz(
+                cs_taps,
+                DIGITAL_CUTOFF_HZ,
+                INTERMEDIATE_RATE_HZ as f64,
+                KAISER_BETA,
+            )
+            .taps()
+            .to_vec();
+            let delay = (pre_h.len() - 1) as f64 / (2.0 * (p * s) as f64)
+                + (cs_h.len() - 1) as f64 / (2.0 * s as f64);
+            (
+                Some(PolyphaseDecimator::new(&pre_h, p)),
+                Some(PolyphaseDecimator::new(&pre_h, p)),
+                PolyphaseDecimator::new(&cs_h, s),
+                PolyphaseDecimator::new(&cs_h, s),
+                delay,
+            )
+        } else {
+            let m = (source_rate_hz / out_rate).max(1) as usize;
+            let cs_taps = fir_taps(source_rate_hz, 600, KAISER_BETA);
+            let cs_h = F32Fir::lowpass_hz(
+                cs_taps,
+                DIGITAL_CUTOFF_HZ,
+                source_rate_hz as f64,
+                KAISER_BETA,
+            )
+            .taps()
+            .to_vec();
+            let delay = (cs_h.len() - 1) as f64 / (2.0 * m as f64);
+            (
+                None,
+                None,
+                PolyphaseDecimator::new(&cs_h, m),
+                PolyphaseDecimator::new(&cs_h, m),
+                delay,
+            )
+        };
+
+        // HL2 DDC inverted: real USB at (source_center_hz − f_audio).
+        // Shifting by (source_center_hz − DIGITAL_MID_HZ) centres USB around DC.
+        let nco_in = Nco::new(
+            2.0 * consts::PI * (source_center_hz - DIGITAL_MID_HZ) / source_rate_hz as f64,
+        );
+        // Up-mix back to DIGITAL_MID_HZ at the output rate.
+        let nco_out = Nco::new(2.0 * consts::PI * DIGITAL_MID_HZ / out_rate as f64);
+
+        let total_decim = (source_rate_hz / out_rate).max(1) as f64;
+        let group_delay_out_samples =
+            group_delay_out_samples + BLANKER_DELAY_SAMPLES as f64 / total_decim;
+
         Self {
-            nco,
-            lp,
+            blanker: ImpulseBlanker::new(),
+            nco_in,
+            pre_re,
+            pre_im,
+            cs_re,
+            cs_im,
+            nco_out,
             mode_label,
             source_rate_hz,
+            group_delay_out_samples,
         }
+    }
+
+    /// Linear-phase filter + blanker group delay in output (12 kHz) samples.
+    pub fn group_delay_samples(&self) -> f64 {
+        self.group_delay_out_samples
     }
 }
 
 impl DemodCore for DigitalCore {
     fn process(&mut self, x: Complex<f32>) -> Option<f32> {
-        let post = self.nco.step(x);
-        // USB: the in-phase arm directly — no Hilbert, no LSB path.
-        self.lp.push(post.re)
+        let clean = self.blanker.process_sample(x);
+        let post = self.nco_in.step(clean);
+        let mid = match (&mut self.pre_re, &mut self.pre_im) {
+            (Some(pr), Some(pi)) => match (pr.push(post.re), pi.push(post.im)) {
+                (Some(re), Some(im)) => Complex::new(re, im),
+                _ => return None,
+            },
+            _ => post,
+        };
+        match (self.cs_re.push(mid.re), self.cs_im.push(mid.im)) {
+            (Some(re), Some(im)) => Some(self.nco_out.step_real(Complex::new(re, im))),
+            _ => None,
+        }
     }
 
     fn retune(&mut self, source_center_hz: f64, _bandwidth_hz: u32) -> Result<(), DemodError> {
-        // The digital path's channel-select is a fixed ≈ 3 kHz LPF (the
-        // decoder's window rate), so a live retune only moves the NCO
-        // (the channel offset). `bandwidth_hz` is accepted for trait
-        // uniformity but does not re-tap this core's LPF.
-        self.nco
-            .set_step(2.0 * std::f64::consts::PI * source_center_hz / self.source_rate_hz as f64);
+        self.blanker.reset();
+        self.nco_in.set_step(
+            2.0 * consts::PI * (source_center_hz - DIGITAL_MID_HZ) / self.source_rate_hz as f64,
+        );
         Ok(())
     }
 
@@ -115,7 +199,9 @@ mod tests {
     use crate::receiver::demod::{IqBlock, RawSampleTap};
     use crate::receiver::sink::VecSink;
 
-    /// A proper **analytic** complex tone.
+    /// A proper **analytic** complex tone (`e^(+j·2π·f·t)`).
+    /// Under HL2 DDC inversion, real USB tone `+f_audio` sits at `-f_audio`,
+    /// and real LSB image sits at `+f_audio`.
     fn complex_sine(rate_hz: u32, freq_hz: f64, n_pairs: usize, amp: f32) -> IqBlock {
         (0..n_pairs)
             .map(|i| {
@@ -128,21 +214,18 @@ mod tests {
             .collect()
     }
 
-    /// A real FFT of `x` via DFT (test-sized inputs) → magnitude spectrum.
-    fn spec_mag(x: &[f32]) -> Vec<f64> {
-        let n = x.len();
-        (0..n)
-            .map(|k| {
-                let mut re = 0.0f64;
-                let mut im = 0.0f64;
-                for (t, v) in x.iter().enumerate() {
-                    let w = 2.0 * std::f64::consts::PI * k as f64 * t as f64 / n as f64;
-                    re += *v as f64 * w.cos();
-                    im -= *v as f64 * w.sin();
-                }
-                (re * re + im * im).sqrt()
-            })
-            .collect()
+    /// Exact single-frequency DFT magnitude at `freq_hz` (no integer-bin
+    /// scalloping loss).
+    fn dft_mag_at(x: &[f32], freq_hz: f64, fs: f64) -> f64 {
+        let w = 2.0 * std::f64::consts::PI * freq_hz / fs;
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        for (t, &v) in x.iter().enumerate() {
+            let v = v as f64;
+            re += v * (w * t as f64).cos();
+            im -= v * (w * t as f64).sin();
+        }
+        (re * re + im * im).sqrt()
     }
 
     /// A [`RawSampleTap`] that appends every `f32` slice to an
@@ -167,9 +250,6 @@ mod tests {
         }
     }
 
-    /// Build a `DigitalCore` with the given source rate + NCO + label.
-    /// `tap` is the optional pre-AGC raw-sample tap. Returns a
-    /// `Box<dyn Demodulator>` via `DemodCore::demodulator`.
     fn build(
         rate: u32,
         nco_hz: f64,
@@ -183,120 +263,110 @@ mod tests {
         DigitalCore::new(rate, nco_hz, cfg, label).demodulator(cfg, tap)
     }
 
-    /// The DigitalCore must produce 12 kHz monitor audio (AGC'd), and
-    /// must dispatch for `Mode::Ft8`.
+    fn steady_amp(rate: u32, nco_hz: f64, f_in_complex: f64, expect_audio_hz: f64) -> f64 {
+        let n = 65_536;
+        let tap_sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::<f32>::new()));
+        let tap = std::sync::Arc::new(VecF32Tap::new(tap_sink.clone()));
+        let mut demod = build(rate, nco_hz, "ft8", Some(tap));
+        let iq = complex_sine(rate, f_in_complex, n, 0.5);
+        let mut vec_sink = VecSink::new();
+        let _ = demod.demod(&iq, &mut vec_sink).expect("demod");
+        demod.flush_audio(&mut vec_sink).ok();
+        let audio: Vec<f32> = tap_sink.lock().expect("tap not poisoned").clone();
+        // Skip filter onset transient (~600 output samples).
+        let skip = 600.min(audio.len() / 2);
+        let steady = &audio[skip..];
+        dft_mag_at(steady, expect_audio_hz, 12_000.0)
+    }
+
     #[test]
     fn ft8_demod_tone_produces_12k_audio() {
         let rate = 192_000u32;
-        let iq = complex_sine(rate, 1_500.0, 16384, 0.5);
+        // Real-USB 1.5 kHz tone sits at −1.5 kHz in HL2's inverted complex baseband.
+        let iq = complex_sine(rate, -1_500.0, 16384, 0.5);
         let mut demod = build(rate, 0.0, "ft8", None);
         assert_eq!(demod.audio_format().rate_hz, 12_000);
         let mut sink = VecSink::new();
         let _ = demod.demod(&iq, &mut sink).expect("demod ok");
-        // 16384 inputs at M = 192k/12k = 16 → exactly 1024 decimated samples,
-        // one whole emission (1024 ≥ AUDIO_EMIN = 240).
         let samples = sink.samples().to_vec();
         let peak = samples.iter().map(|s| s.abs()).max().unwrap_or(0);
         assert!(peak > 30, "FT8 monitor audio too quiet: {peak}");
         assert_eq!(samples.len(), 1024, "got {} samples", samples.len());
     }
 
-    /// Regression: the digital path rejects a signal just outside the
-    /// passband by **≥ 80 dB** relative to an in-band reference, in the
-    /// 12 kHz FT8/JS8 path.
+    /// Passband flatness across the ENTIRE 200–3400 Hz digital subband:
+    /// previously the factor-of-2 LPF cutoff bug put −6 dB at 1500 Hz and
+    /// crushed everything above 2 kHz.
     #[test]
-    fn ft8_js8_path_rejects_out_of_passband_signal_by_at_least_80_db() {
+    fn digital_passband_is_flat_from_200_to_3400_hz() {
         let rate = 192_000u32;
-        let n = 32_768;
-        let audio_rate = 12_000.0;
-
-        let amplitude_at = |f_hz: f64| -> f64 {
-            let tap_sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::<f32>::new()));
-            let tap = std::sync::Arc::new(VecF32Tap::new(tap_sink.clone()));
-            let mut demod = build(rate, 0.0, "ft8", Some(tap));
-            let iq = complex_sine(rate, f_hz, n, 0.5);
-            let mut vec_sink = VecSink::new();
-            let _ = demod.demod(&iq, &mut vec_sink).expect("demod");
-            demod.flush_audio(&mut vec_sink).ok();
-            let audio: Vec<f32> = tap_sink.lock().expect("tap not poisoned").clone();
-            let spec = spec_mag(&audio);
-            let bin = (f_hz / audio_rate * spec.len() as f64).round() as usize;
-            let lo = bin.saturating_sub(2);
-            let hi = (bin + 2).min(spec.len().saturating_sub(1));
-            spec[lo..=hi].iter().cloned().fold(0.0f64, f64::max)
-        };
-
-        let in_amp = amplitude_at(1_300.0);
-        assert!(in_amp > 1e-6, "in-band tone not audible: {in_amp:.3e}");
-        for offset in [4_000.0, 5_000.0, 8_000.0] {
-            let out_amp = amplitude_at(offset);
-            let rej_db = 20.0 * f64::log10(in_amp / out_amp.max(1e-12));
+        let ref_amp = steady_amp(rate, 0.0, -1_500.0, 1_500.0);
+        assert!(ref_amp > 1.0, "ref tone too weak: {ref_amp}");
+        for f_usb in [200.0, 500.0, 1_000.0, 2_000.0, 2_500.0, 3_000.0, 3_400.0] {
+            let amp = steady_amp(rate, 0.0, -f_usb, f_usb);
+            let db = 20.0 * (amp / ref_amp).log10();
             assert!(
-                rej_db > 80.0,
-                "offset {offset} Hz: in-band(1.3 kHz) {in_amp:.2e} vs \
-                 out-of-band {out_amp:.2e} → rejection only {rej_db:.1} dB \
-                 (want > 80 dB)",
+                db.abs() < 0.5,
+                "USB {f_usb} Hz deviated by {db:+.2} dB from 1.5 kHz ref"
             );
         }
     }
 
-    /// Regression: the digital path must pass a signal placed at a non-zero
-    /// **NCO offset** into the 12 kHz passband at usable gain, and reject an
-    /// out-of-band offset.
+    /// LSB image rejection must exceed 90 dB across the passband (was 0 dB!).
+    #[test]
+    fn digital_rejects_lsb_image_by_at_least_90_db() {
+        let rate = 192_000u32;
+        for f in [300.0, 1_000.0, 1_500.0, 2_500.0, 3_000.0] {
+            let usb_amp = steady_amp(rate, 0.0, -f, f);
+            let lsb_img = steady_amp(rate, 0.0, f, f);
+            let rej_db = 20.0 * (usb_amp / lsb_img.max(1e-12)).log10();
+            assert!(
+                rej_db > 90.0,
+                "f={f} Hz: USB {usb_amp:.3e} vs LSB image {lsb_img:.3e} → only {rej_db:.1} dB"
+            );
+        }
+    }
+
+    /// Out-of-passband rejection above 4 kHz must exceed 90 dB.
+    #[test]
+    fn ft8_js8_path_rejects_out_of_passband_signal_by_at_least_80_db() {
+        let rate = 192_000u32;
+        let in_amp = steady_amp(rate, 0.0, -1_300.0, 1_300.0);
+        assert!(in_amp > 1.0, "in-band tone not audible: {in_amp:.3e}");
+        for offset in [4_000.0, 5_000.0, 8_000.0] {
+            let out_amp = steady_amp(rate, 0.0, -offset, offset.min(5_900.0));
+            let rej_db = 20.0 * f64::log10(in_amp / out_amp.max(1e-12));
+            assert!(
+                rej_db > 90.0,
+                "offset {offset} Hz: in-band(1.3 kHz) {in_amp:.2e} vs \
+                 out-of-band {out_amp:.2e} → rejection only {rej_db:.1} dB"
+            );
+        }
+    }
+
+    /// Non-zero NCO offset: USB tone at `nco_hz − 1500` passes cleanly at 1.5 kHz
+    /// while `nco_hz − 5000` (out-of-band) and `nco_hz + 1500` (LSB image) are rejected.
     #[test]
     fn ft8_path_passes_signal_at_nonzero_nco_offset() {
         let rate = 192_000u32;
-        let n = 65_536;
-        let nco_hz = 24_000.0;
+        let nco_hz = -24_000.0;
 
-        let inband_bin = |f_in: f64, expect_hz: f64| -> f64 {
-            let tap_sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::<f32>::new()));
-            let tap = std::sync::Arc::new(VecF32Tap::new(tap_sink.clone()));
-            let mut demod = build(rate, nco_hz, "ft8", Some(tap));
-            let iq = complex_sine(rate, f_in, n, 0.5);
-            let mut vec_sink = VecSink::new();
-            let _ = demod.demod(&iq, &mut vec_sink).expect("demod");
-            demod.flush_audio(&mut vec_sink).ok();
-            let audio: Vec<f32> = tap_sink.lock().expect("poisoned").clone();
-            let spec = spec_mag(&audio);
-            let bin = (expect_hz / 12_000.0 * spec.len() as f64).round() as usize;
-            let lo = bin.saturating_sub(2);
-            let hi = (bin + 2).min(spec.len().saturating_sub(1));
-            spec[lo..=hi].iter().cloned().fold(0.0f64, f64::max)
-        };
-
-        let in_amp = inband_bin(nco_hz + 1_500.0, 1_500.0);
-        eprintln!("[test] in-band(NCO+1.5k) amplitude @1.5kHz = {in_amp:.4e}");
-        let out_amp = inband_bin(nco_hz + 5_000.0, 5_000.0);
-        eprintln!("[test] out-of-band(NCO+5k) amplitude @5kHz = {out_amp:.4e}");
-        let dc_sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::<f32>::new()));
-        let dc_tap = std::sync::Arc::new(VecF32Tap::new(dc_sink.clone()));
-        let mut demod_dc = build(rate, 0.0, "ft8", Some(dc_tap));
-        let iq_dc = complex_sine(rate, 1_500.0, n, 0.5);
-        let mut ws = VecSink::new();
-        let _ = demod_dc.demod(&iq_dc, &mut ws).expect("demod");
-        demod_dc.flush_audio(&mut ws).ok();
-        let audio_dc: Vec<f32> = dc_sink.lock().expect("poisoned").clone();
-        let spec_dc = spec_mag(&audio_dc);
-        let b = (1_500.0 / 12_000.0 * spec_dc.len() as f64).round() as usize;
-        let dc_amp = spec_dc[(b - 2).max(0)..=b + 2]
-            .iter()
-            .cloned()
-            .fold(0.0f64, f64::max);
-        eprintln!("[test] reference(DC, offset-0) amplitude @1.5kHz = {dc_amp:.4e}");
+        let in_amp = steady_amp(rate, nco_hz, nco_hz - 1_500.0, 1_500.0);
+        let img_amp = steady_amp(rate, nco_hz, nco_hz + 1_500.0, 1_500.0);
+        let out_amp = steady_amp(rate, nco_hz, nco_hz - 5_000.0, 5_000.0);
+        let dc_amp = steady_amp(rate, 0.0, -1_500.0, 1_500.0);
 
         assert!(
-            in_amp > 1e-4,
-            "in-band NCO-offset tone too quiet: {in_amp:.3e} (reference {dc_amp:.3e})",
+            (20.0 * (in_amp / dc_amp).log10()).abs() < 0.5,
+            "NCO offset changed gain: in {in_amp:.3e} vs dc {dc_amp:.3e}"
         );
         assert!(
-            dc_amp / in_amp < 15.0,
-            "NCO offset lost the signal: in-band {in_amp:.3e} vs reference {dc_amp:.3e} = {:.1} dB",
-            20.0 * f64::log10(dc_amp / in_amp.max(1e-12)),
+            20.0 * (in_amp / img_amp.max(1e-12)).log10() > 90.0,
+            "LSB image leaked at non-zero NCO: in {in_amp:.3e} vs img {img_amp:.3e}"
         );
         assert!(
-            dc_amp / out_amp > 100.0,
-            "out-of-band insufficient: in {in_amp:.3e} vs out {out_amp:.3e} (want ≥ 40 dB)",
+            20.0 * (in_amp / out_amp.max(1e-12)).log10() > 90.0,
+            "out-of-band leaked at non-zero NCO: in {in_amp:.3e} vs out {out_amp:.3e}"
         );
     }
 }

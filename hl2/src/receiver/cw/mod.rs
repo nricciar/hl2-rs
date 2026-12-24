@@ -67,18 +67,28 @@ const TARGET_BIN_HZ: f64 = 47.0;
 const EDGE_FRAC: f64 = 0.45;
 /// Frames of noise-floor priming before detection starts.
 const WARMUP: u32 = 40;
-/// Detection threshold above the per-bin noise floor (power ratio; ~10 dB).
-/// This only decides where the *signals* are; the model decides what was
-/// sent.
+/// Detection threshold above the per-bin noise floor (power ratio; ~10 dB) for
+/// a single 21 ms STFT frame.
 const ON_RATIO: f32 = 10.0;
+/// Number of independent non-overlapping frames integrated by the matched-dit
+/// CFAR detector. Because the STFT runs at 75 % overlap (`hop = N/4`), frames
+/// spaced by `INT_STRIDE = 4` hops are non-overlapping (`4 × 21 ms ≈ 85 ms`),
+/// giving a true Erlang-4 noise tail (`P(mean > 5.0) ≈ 3e-6`) with zero false
+/// noise tracks while detecting weak −9…−11 dB CW carriers.
+const INT_TAPS: usize = 4;
+const INT_STRIDE: usize = 4;
+const INT_HIST: usize = INT_TAPS * INT_STRIDE; // 16 hops ring buffer
+/// Detection threshold on the 4-window independent average (~7.0 dB).
+const INT_ON_RATIO: f32 = 5.0;
 /// Bins per region for the median noise-floor estimate (~3 kHz).
 const REGION_BINS: usize = 64;
 /// Frames between noise-floor updates: one full window of fresh samples (at
 /// 75 % overlap), with [`noisefloor::stride_alpha`] keeping the time constant.
 const FLOOR_EVERY: u32 = 4;
-/// A peak must be the strongest bin within ±this many bins (~±380 Hz): a
-/// minimum signal spacing that also rejects a strong signal's own sidelobes.
-const PEAK_SPACING: i64 = 8;
+/// A peak must be the strongest bin within ±this many bins (~±188 Hz): allows
+/// adjacent contest CW stations 200+ Hz apart to track independently while
+/// still rejecting a carrier's own Hann mainlobe (±2 bins).
+const PEAK_SPACING: i64 = 4;
 /// Bins within this of a track's centre are "the same signal".
 const TRACK_TOL: i64 = 3;
 /// Guard band around the DDC's DC spike (the NCO), in bins.
@@ -193,6 +203,9 @@ struct Track {
     inflight: Option<(f64, f64)>,
     wpm: u16,
     last_on_ms: f64,
+    /// Smoothed key-down SNR (fast attack, slow decay) so single key-up edge
+    /// frames cannot crash a strong station's SNR and trigger false ghosting.
+    snr_est: f32,
     snr_db: i16,
     /// Frames this track has been keyed.
     hits: u32,
@@ -207,6 +220,17 @@ struct Track {
     f_n: u32,
     f_mean: f64,
     f_m2: f64,
+    /// Rolling 64-frame instantaneous key-down bitmask (`p > floor * ON_RATIO`,
+    /// LSB = most recent frame). Used to distinguish true key-click splatter
+    /// (which keys in lockstep with a stronger neighbor) from an independent
+    /// station nearby.
+    key_bits: u64,
+    /// Instantaneous key-down frames evaluated against stronger neighbors.
+    inst_hits: u32,
+    /// Subset of `inst_hits` where no stronger neighbor within `GHOST_BINS`
+    /// was keyed within ±2 frames (±10.6 ms). Zero for key-click splatter;
+    /// ~40–60% for an independent contest station.
+    solo_hits: u32,
 }
 
 /// Call evidence for one frequency, kept apart from the [`Track`] so it
@@ -245,12 +269,37 @@ impl Track {
         (self.f_m2 / (self.f_n - 1) as f64).sqrt()
     }
 
+    /// Best sub-bin carrier offset (in coarse detector bins) for centering
+    /// [`DeepFront`]. Falls back to the integer bin until enough keyed frames
+    /// have accumulated.
+    fn freq_bins(&self) -> f64 {
+        if self.f_n >= 4 {
+            self.f_mean
+        } else {
+            self.bin as f64
+        }
+    }
+
     /// Whether `self` is probably `other`'s key-click splatter rather than a
-    /// station of its own.
+    /// station of its own. Hann-mainlobe neighbors (`<= 3` bins) are always
+    /// suppressed; farther neighbors (`4..=GHOST_BINS`) are suppressed unless
+    /// `self` has repeatedly keyed while no stronger neighbor was keyed.
     fn ghost_of(&self, other: &Track) -> bool {
-        other.id != self.id
-            && (other.bin - self.bin).abs() <= GHOST_BINS
-            && other.snr_db - self.snr_db >= GHOST_DB
+        if other.id == self.id
+            || (other.bin - self.bin).abs() > GHOST_BINS
+            || (other.snr_est - self.snr_est) < GHOST_DB as f32
+        {
+            return false;
+        }
+        if (other.bin - self.bin).abs() <= 3 {
+            return true;
+        }
+        // Independent stations key on their own schedule (typically 20-50% solo
+        // frames during a powerhouse neighbor's spaces), whereas key-click
+        // splatter only fires while its parent carrier is keyed (~0% solo).
+        let proven_independent =
+            self.solo_hits >= 8 && self.solo_hits.saturating_mul(10) >= self.inst_hits;
+        !proven_independent
     }
 
     fn keying(&self) -> bool {
@@ -276,6 +325,11 @@ pub struct CwSkimmer {
     scratch: Vec<C32>,
     conj: Vec<C32>,
     power: Vec<f32>,
+    /// Ring buffer of the last [`INT_FRAMES`] power spectra (`[INT_FRAMES][fft_size]`).
+    power_hist: Vec<f32>,
+    /// Running mean power over the last [`INT_FRAMES`] frames (matched-dit CFAR).
+    int_power: Vec<f32>,
+    hist_pos: usize,
     noise: Vec<f32>,
     med_scratch: Vec<u32>,
     cands: Vec<(f32, i64)>,
@@ -322,6 +376,9 @@ impl CwSkimmer {
             scratch: Vec::new(),
             conj: Vec::new(),
             power: Vec::new(),
+            power_hist: Vec::new(),
+            int_power: Vec::new(),
+            hist_pos: 0,
             noise: Vec::new(),
             med_scratch: Vec::with_capacity(REGION_BINS),
             cands: Vec::with_capacity(512),
@@ -360,6 +417,9 @@ impl CwSkimmer {
             .collect();
         self.scratch = vec![C32::default(); n];
         self.power = vec![0.0; n];
+        self.power_hist = vec![0.0; n * INT_HIST];
+        self.int_power = vec![0.0; n];
+        self.hist_pos = 0;
         self.noise = vec![0.0; n];
         self.frame_ms = self.hop as f64 / self.rate * 1000.0;
         self.cw_bins = self.cw_bin_mask();
@@ -368,9 +428,10 @@ impl CwSkimmer {
         self.reset();
     }
 
-    /// Which bins of the window are in a CW sub-segment and in the usable
-    /// (non-roll-off) part of it, indexed the way the transform is (bin 0 at
-    /// DC, the top half negative). True orientation.
+    /// Which bins of the window are in a CW sub-segment, not inside any known
+    /// digital-mode passband (FT8/FT4/JS8/WSPR/FST4/Q65), and in the usable
+    /// (non-roll-off) part of the window, indexed the way the transform is
+    /// (bin 0 at DC, the top half negative). True orientation.
     fn cw_bin_mask(&self) -> Vec<bool> {
         let n = self.fft_size;
         let bin_hz = self.rate / n as f64;
@@ -378,7 +439,8 @@ impl CwSkimmer {
         (0..n)
             .map(|k| {
                 let off = self.offset_bin(k);
-                off.abs() <= edge && is_cw_segment(self.nco_hz + off as f64 * bin_hz)
+                let freq = self.nco_hz + off as f64 * bin_hz;
+                off.abs() <= edge && is_cw_segment(freq) && !is_excluded_digital(freq)
             })
             .collect()
     }
@@ -391,6 +453,9 @@ impl CwSkimmer {
         self.inbuf.clear();
         self.read_pos = 0;
         self.frames = 0;
+        self.power_hist.fill(0.0);
+        self.int_power.fill(0.0);
+        self.hist_pos = 0;
         self.deep.reset();
     }
 
@@ -464,14 +529,21 @@ impl CwSkimmer {
         // Only tracks actually being keyed, strongest first: when there are
         // more stations than slots, read the ones most likely to be readable.
         let now = self.now_ms;
-        let mut live: Vec<(u64, i64, i16, bool)> = self
+        let mut live: Vec<(u64, f64, i16, bool)> = self
             .tracks
             .iter()
             .filter(|t| t.keying() && !self.is_ghost(t))
-            .map(|t| (t.id, t.bin, t.snr_db, now - t.last_on_ms < DEEP_ACTIVE_MS))
+            .map(|t| {
+                (
+                    t.id,
+                    t.freq_bins(),
+                    t.snr_db,
+                    now - t.last_on_ms < DEEP_ACTIVE_MS,
+                )
+            })
             .collect();
         live.sort_unstable_by_key(|t| std::cmp::Reverse(t.2));
-        let live: Vec<(u64, i64, bool)> = live
+        let live: Vec<(u64, f64, bool)> = live
             .into_iter()
             .map(|(id, bin, _, active)| (id, bin, active))
             .collect();
@@ -537,9 +609,27 @@ impl CwSkimmer {
 
     fn on_frame(&mut self) {
         let n = self.fft_size;
+        let slot_base = self.hist_pos * n;
         for k in 0..n {
-            self.power[k] = self.scratch[k].norm_sqr();
+            let p = self.scratch[k].norm_sqr();
+            self.power[k] = p;
+            self.power_hist[slot_base + k] = p;
         }
+        // Average `INT_TAPS` non-overlapping frames spaced by `INT_STRIDE` hops
+        // (true Erlang-4 noise distribution for matched-dit CFAR).
+        let inv_taps = 1.0f32 / INT_TAPS as f32;
+        let s0 = self.hist_pos * n;
+        let s1 = ((self.hist_pos + INT_HIST - INT_STRIDE) % INT_HIST) * n;
+        let s2 = ((self.hist_pos + INT_HIST - 2 * INT_STRIDE) % INT_HIST) * n;
+        let s3 = ((self.hist_pos + INT_HIST - 3 * INT_STRIDE) % INT_HIST) * n;
+        for k in 0..n {
+            self.int_power[k] = (self.power_hist[s0 + k]
+                + self.power_hist[s1 + k]
+                + self.power_hist[s2 + k]
+                + self.power_hist[s3 + k])
+                * inv_taps;
+        }
+        self.hist_pos = (self.hist_pos + 1) % INT_HIST;
 
         // Per-bin noise floor from a per-region median: CW signals are narrow
         // and sparse, so a region's median bin is a noise bin however strong
@@ -562,6 +652,8 @@ impl CwSkimmer {
         }
 
         // Signal centres via non-max suppression, strongest first.
+        // Detect either a crisp single-frame peak (> +10 dB) or a matched-dit
+        // 4-frame integrated peak (> +6.5 dB, recovering weak −9…−11 dB CW).
         let mut cands = std::mem::take(&mut self.cands);
         cands.clear();
         for k in 0..n {
@@ -572,9 +664,11 @@ impl CwSkimmer {
             if off.abs() < DC_GUARD {
                 continue;
             }
+            let floor = self.noise[k];
             let p = self.power[k];
-            if p > self.noise[k] * ON_RATIO {
-                cands.push((p, off));
+            let ip = self.int_power[k];
+            if p > floor * ON_RATIO || ip > floor * INT_ON_RATIO {
+                cands.push((p.max(ip), off));
             }
         }
         cands.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -606,6 +700,7 @@ impl CwSkimmer {
                     inflight: None,
                     wpm: 0,
                     last_on_ms: self.now_ms,
+                    snr_est: 0.0,
                     snr_db: 0,
                     hits: 0,
                     frames: 0,
@@ -613,6 +708,9 @@ impl CwSkimmer {
                     f_n: 0,
                     f_mean: 0.0,
                     f_m2: 0.0,
+                    key_bits: 0,
+                    inst_hits: 0,
+                    solo_hits: 0,
                 });
             }
         }
@@ -620,22 +718,76 @@ impl CwSkimmer {
         self.centers = centers;
         self.cands = cands;
 
-        // Advance every track's bookkeeping from a plain threshold on its bin.
+        // Advance every track's bookkeeping from single-frame or matched-dit CFAR.
         let now = self.now_ms;
         let ni = n as i64;
         for t in self.tracks.iter_mut() {
             let k = t.bin.rem_euclid(ni) as usize;
             let floor = self.noise[k].max(1e-12);
             let p = self.power[k];
+            let ip = self.int_power[k];
             t.frames = t.frames.saturating_add(1);
             t.confirmed |= t.keying();
-            if p > floor * ON_RATIO {
+            let inst_keyed = p > floor * ON_RATIO;
+            let keyed = inst_keyed || ip > floor * INT_ON_RATIO;
+            t.key_bits = (t.key_bits << 1) | u64::from(inst_keyed);
+            if keyed {
                 t.hits = t.hits.saturating_add(1);
                 t.last_on_ms = now;
-                t.snr_db = (10.0 * (p / floor).log10()).round().clamp(-30.0, 60.0) as i16;
                 let km = (t.bin - 1).rem_euclid(ni) as usize;
                 let kp = (t.bin + 1).rem_euclid(ni) as usize;
-                t.add_freq(t.bin as f64 + peak_offset(self.power[km], p, self.power[kp]));
+                if inst_keyed {
+                    let inst_snr = (10.0 * (p / floor).log10()).clamp(-30.0, 100.0);
+                    if t.snr_est == 0.0 {
+                        t.snr_est = inst_snr;
+                    } else if inst_snr > t.snr_est {
+                        // Fast attack tracks key-down peak within ~2 frames.
+                        t.snr_est += 0.5 * (inst_snr - t.snr_est);
+                    } else {
+                        // Slow decay prevents key-up edge frames from crashing SNR.
+                        t.snr_est += 0.04 * (inst_snr - t.snr_est);
+                    }
+                    t.snr_db = t.snr_est.round().clamp(-30.0, 60.0) as i16;
+                    t.add_freq(t.bin as f64 + peak_offset(self.power[km], p, self.power[kp]));
+                } else {
+                    // Weak matched-dit CFAR hit (or decaying key-up tail of a
+                    // strong station): never let a key-up decay tail overwrite
+                    // a strong station's key-down SNR.
+                    let weak_snr = (10.0 * (ip / floor).log10()).clamp(-30.0, 100.0);
+                    if t.snr_est == 0.0 || weak_snr > t.snr_est {
+                        t.snr_est = weak_snr;
+                        t.snr_db = t.snr_est.round().clamp(-30.0, 60.0) as i16;
+                    }
+                    if t.f_n < MIN_FREQ_FRAMES {
+                        t.add_freq(
+                            t.bin as f64 + peak_offset(self.int_power[km], ip, self.int_power[kp]),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Update keying-independence counters using a symmetric ±1-frame window
+        // centered 1 frame back (bit 1 of `key_bits` vs bits 0..=2 of neighbors).
+        let n_tracks = self.tracks.len();
+        for i in 0..n_tracks {
+            if (self.tracks[i].key_bits & 0b010) == 0 {
+                continue;
+            }
+            let (id_i, bin_i, snr_i) = (
+                self.tracks[i].id,
+                self.tracks[i].bin,
+                self.tracks[i].snr_est,
+            );
+            let shadowed = self.tracks.iter().any(|o| {
+                o.id != id_i
+                    && (o.bin - bin_i).abs() <= GHOST_BINS
+                    && o.snr_est > snr_i
+                    && (o.key_bits & 0b111) != 0
+            });
+            self.tracks[i].inst_hits = self.tracks[i].inst_hits.saturating_add(1);
+            if !shadowed {
+                self.tracks[i].solo_hits = self.tracks[i].solo_hits.saturating_add(1);
             }
         }
 
@@ -785,6 +937,44 @@ impl CwSkimmer {
         let k = k as i64;
         if k <= n / 2 { k } else { k - n }
     }
+}
+
+/// True if `hz` lies inside any enabled digital mode's known RF passband
+/// (`dial + passband_lo ..= dial + passband_hi`). Keeps the CW skimmer from
+/// picking up FT8/FT4/JS8/WSPR/FST4/Q65 activity as CW noise where band
+/// allocations overlap (e.g. 160 m FT8, 80 m FT8/FT4/JS8/WSPR/FST4, 40 m
+/// WSPR/FT4/FST4).
+fn is_excluded_digital(hz: f64) -> bool {
+    #[cfg(any(
+        feature = "ft8",
+        feature = "ft4",
+        feature = "js8",
+        feature = "wspr",
+        feature = "fst4",
+        feature = "q65"
+    ))]
+    {
+        for &m in crate::receiver::auto::AUTO_MODES {
+            let (lo_off, hi_off) = m.passband_offset_hz();
+            for &dial in m.known_freqs() {
+                let lo = (dial + lo_off) as f64;
+                let hi = (dial + hi_off) as f64;
+                if hz >= lo && hz <= hi {
+                    return true;
+                }
+            }
+        }
+    }
+    #[cfg(not(any(
+        feature = "ft8",
+        feature = "ft4",
+        feature = "js8",
+        feature = "wspr",
+        feature = "fst4",
+        feature = "q65"
+    )))]
+    let _ = hz;
+    false
 }
 
 #[cfg(test)]

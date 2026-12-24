@@ -158,23 +158,20 @@ const TARGET_PEAK: f32 = 30.0;
 /// magnitude, ~12 dB) is treated as noise: it is not amplified up to
 /// `TARGET_PEAK`, so a quiet track cannot hand the model full-scale hiss.
 const MIN_PEAK_OVER_NOISE: f32 = 4.0;
-/// Bins either side of the centre that count as the station itself.
-const PEAK_HALF_BINS: usize = 1;
+/// Bins either side of the centre that count as the station itself (±25 Hz).
+const PEAK_HALF_BINS: usize = 2;
+/// Bins either side of the centre preserved untouched for the station's carrier
+/// + keying sidebands (±100 Hz); bins farther out are softly clamped against
+/// strong adjacent-channel contest QRM.
+const QRM_GUARD_BINS: usize = 8;
+/// Maximum allowed linear magnitude (relative to the window noise median)
+/// outside `CENTER_BIN ± QRM_GUARD_BINS`.
+const QRM_CLAMP_RATIO: f32 = 3.5;
 
-/// The gain that puts one window's key-down level at [`TARGET_PEAK`].
-///
-/// **hl2-rs addition.** DeepCW is not level-invariant (log1p of an absolute
-/// magnitude), and upstream relied on its sound-card-like front ends to deliver
-/// roughly the level the model was trained at. HL2 baseband does not: an
-/// S5-ish 80 m signal is ~2e-6 of full scale, which reaches the model a
-/// thousand times below the floor where it copies anything (measured: clean to
-/// an audio amplitude of 1e-3, nothing at 1e-4). So each window is levelled on
-/// its own: the station's key-down magnitude (a high percentile of the centre
-/// bins, which are keyed about half the time) is scaled to `TARGET_PEAK`, with
-/// the gain capped by the window's median so noise is never blown up to
-/// full scale. Levelling per window rather than per band also keeps a weak
-/// station beside a strong one in range.
-fn level_gain(rows: &[f32]) -> f32 {
+/// Compute the gain that puts one window's key-down level at [`TARGET_PEAK`],
+/// and softly clamp strong adjacent-channel QRM sitting `> ±100 Hz` from the
+/// target carrier back toward the local noise texture before `log1p`.
+fn level_gain_and_clamp_qrm(rows: &mut [f32]) -> f32 {
     let frames = rows.len() / BINS;
     if frames == 0 {
         return 1.0;
@@ -195,6 +192,28 @@ fn level_gain(rows: &[f32]) -> f32 {
     let mut all: Vec<f32> = rows.iter().step_by(3).copied().collect();
     let mid = all.len() / 2;
     let noise = *all.select_nth_unstable_by(mid, f32::total_cmp).1;
+
+    // Suppress strong out-of-channel QRM (> ±100 Hz from target carrier) back
+    // to the local noise median so loud adjacent contest stations do not appear
+    // as competing keyed bars inside the 800 Hz `log1p` spectrogram.
+    let qrm_thresh = noise * QRM_CLAMP_RATIO;
+    if qrm_thresh > 0.0 && qrm_thresh.is_finite() {
+        let lo_guard = CENTER_BIN.saturating_sub(QRM_GUARD_BINS);
+        let hi_guard = (CENTER_BIN + QRM_GUARD_BINS).min(BINS - 1);
+        for f in 0..frames {
+            let row = &mut rows[f * BINS..][..BINS];
+            for v in &mut row[..lo_guard] {
+                if *v > qrm_thresh {
+                    *v = noise;
+                }
+            }
+            for v in &mut row[hi_guard + 1..] {
+                if *v > qrm_thresh {
+                    *v = noise;
+                }
+            }
+        }
+    }
 
     let reference = peak.max(noise * MIN_PEAK_OVER_NOISE);
     if reference > 0.0 && reference.is_finite() {
@@ -331,7 +350,7 @@ impl DeepFront {
     /// a station part-way through a window would lose everything it had, and
     /// churning the strongest few would mean nobody ever accumulates enough to
     /// decode.
-    pub fn sync(&mut self, live: &[(u64, i64, bool)]) {
+    pub fn sync(&mut self, live: &[(u64, f64, bool)]) {
         self.tracks
             .retain(|id, _| live.iter().any(|(live_id, _, _)| live_id == id));
         for (rank, &(id, coarse_bin, active)) in live.iter().enumerate() {
@@ -358,7 +377,7 @@ impl DeepFront {
             self.tracks.insert(
                 id,
                 Buffered {
-                    bin: (coarse_bin as f64 * self.bins_per_coarse).round() as i64,
+                    bin: (coarse_bin * self.bins_per_coarse).round() as i64,
                     rank,
                     rows: VecDeque::with_capacity(self.max_rows * BINS),
                     last_submit_ms: self.now_ms,
@@ -458,7 +477,7 @@ impl DeepFront {
             .saturating_sub(drop)
             .max(floor.min(t.rows.len()));
         let mut rows: Vec<f32> = t.rows.iter().take(keep).copied().collect();
-        let gain = level_gain(&rows);
+        let gain = level_gain_and_clamp_qrm(&mut rows);
         for v in &mut rows {
             *v = (*v * gain).ln_1p();
         }
@@ -580,7 +599,7 @@ mod tests {
         while left > 0.0 {
             let step = 50.0f64.min(left);
             f.advance_for_test(step);
-            f.sync(&[(1, 0, active)]);
+            f.sync(&[(1, 0.0, active)]);
             left -= step;
         }
     }
@@ -590,7 +609,7 @@ mod tests {
     fn fill(f: &mut DeepFront, hops: usize, active: bool) {
         let block = vec![C32::new(0.01, 0.0); f.hop * 10];
         for _ in 0..hops / 10 {
-            f.sync(&[(1, 0, active)]);
+            f.sync(&[(1, 0.0, active)]);
             f.process(&block);
         }
     }
@@ -598,9 +617,9 @@ mod tests {
     #[test]
     fn tracks_are_added_and_dropped_with_the_detector() {
         let mut f = front();
-        f.sync(&[(1, 100, true), (2, -200, true)]);
+        f.sync(&[(1, 100.0, true), (2, -200.0, true)]);
         assert_eq!(f.tracks.len(), 2);
-        f.sync(&[(2, -200, true)]);
+        f.sync(&[(2, -200.0, true)]);
         assert_eq!(f.tracks.len(), 1);
         assert!(f.tracks.contains_key(&2));
     }
@@ -608,8 +627,8 @@ mod tests {
     #[test]
     fn buffering_is_capped_and_stations_past_it_are_refused() {
         let mut f = front();
-        let live: Vec<(u64, i64, bool)> = (0..CAP as u64 + 8)
-            .map(|i| (i, i as i64 * 10, true))
+        let live: Vec<(u64, f64, bool)> = (0..CAP as u64 + 8)
+            .map(|i| (i, (i * 10) as f64, true))
             .collect();
         f.sync(&live);
         assert_eq!(f.tracks.len(), CAP);
@@ -620,7 +639,7 @@ mod tests {
         let mut f = front();
         // Give track 1 a real buffer and the others nothing.
         fill(&mut f, 400, true);
-        f.sync(&[(1, 0, true), (2, 100, true), (3, 200, true)]);
+        f.sync(&[(1, 0.0, true), (2, 100.0, true), (3, 200.0, true)]);
         assert_eq!(f.tracks.len(), 3);
 
         f.set_max_tracks(1);
@@ -737,7 +756,7 @@ mod tests {
     fn unread_stations_are_offered_before_re_reads_and_then_the_strongest_first() {
         let mut f = front();
         // The caller hands them over strongest first; ranks follow that order.
-        let live = |active: bool| vec![(10, 0, active), (20, 100, active), (30, 200, active)];
+        let live = |active: bool| vec![(10, 0.0, active), (20, 100.0, active), (30, 200.0, active)];
         let block = vec![C32::new(0.01, 0.0); f.hop * 10];
         for _ in 0..40 {
             f.sync(&live(true));
@@ -853,9 +872,9 @@ mod tests {
         // A tone at a known offset must come out at the band centre, which is
         // the whole point of the strided copy.
         let mut f = front();
-        let coarse_bin = 100i64;
+        let coarse_bin = 100.45f64;
         f.sync(&[(7, coarse_bin, true)]);
-        let hz = coarse_bin as f64 * 192_000.0 / 4096.0;
+        let hz = coarse_bin * 192_000.0 / 4096.0;
         let n = f.hop * 400;
         let iq: Vec<C32> = (0..n)
             .map(|i| {

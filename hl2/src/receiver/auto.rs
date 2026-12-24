@@ -38,6 +38,18 @@ pub enum AutoMode {
     /// ([`super::Ft4Message`] / [`super::ft4::Ft4Decoder`]).
     #[cfg(feature = "ft4")]
     Ft4,
+    /// WSPR-2, the 120-second propagation beacon mode
+    /// ([`super::wspr::WsprDecoded`] / [`super::wspr::WsprDecoder`]).
+    #[cfg(feature = "wspr")]
+    Wspr,
+    /// FST4-60A, the 60-second LF/MF/HF weak-signal mode
+    /// ([`super::fst4::Fst4Message`] / [`super::fst4::Fst4Decoder`]).
+    #[cfg(feature = "fst4")]
+    Fst4,
+    /// Q65-30A, the 30-second scatter / weak-signal mode
+    /// ([`super::q65::Q65Decoded`] / [`super::q65::Q65Decoder`]).
+    #[cfg(feature = "q65")]
+    Q65,
 }
 
 impl AutoMode {
@@ -51,6 +63,12 @@ impl AutoMode {
             Self::Js8 => "js8",
             #[cfg(feature = "ft4")]
             Self::Ft4 => "ft4",
+            #[cfg(feature = "wspr")]
+            Self::Wspr => "wspr",
+            #[cfg(feature = "fst4")]
+            Self::Fst4 => "fst4",
+            #[cfg(feature = "q65")]
+            Self::Q65 => "q65",
         }
     }
 
@@ -66,6 +84,24 @@ impl AutoMode {
             Self::Js8 => super::js8::decoder::KNOWN_FREQS,
             #[cfg(feature = "ft4")]
             Self::Ft4 => super::ft4::KNOWN_FREQS,
+            #[cfg(feature = "wspr")]
+            Self::Wspr => super::wspr::KNOWN_FREQS,
+            #[cfg(feature = "fst4")]
+            Self::Fst4 => super::fst4::KNOWN_FREQS,
+            #[cfg(feature = "q65")]
+            Self::Q65 => super::q65::KNOWN_FREQS,
+        }
+    }
+
+    /// Occupied audio passband `(lo_offset_hz, hi_offset_hz)` above each USB
+    /// dial frequency in [`Self::known_freqs`]. Used by the CW skimmer to
+    /// notch out overlapping digital sub-bands (e.g. 160m/80m FT8, 40m FT4/WSPR)
+    /// so digital tones are never chased as CW tracks.
+    pub const fn passband_offset_hz(&self) -> (u32, u32) {
+        match self {
+            #[cfg(feature = "wspr")]
+            Self::Wspr => (1_350, 1_650), // 200 Hz WSPR band centred at 1500 Hz + margin
+            _ => (100, 3_600), // standard 3.4 kHz USB digital passband + skirt
         }
     }
 }
@@ -80,4 +116,10 @@ pub const AUTO_MODES: &[AutoMode] = &[
     AutoMode::Js8,
     #[cfg(feature = "ft4")]
     AutoMode::Ft4,
+    #[cfg(feature = "wspr")]
+    AutoMode::Wspr,
+    #[cfg(feature = "fst4")]
+    AutoMode::Fst4,
+    #[cfg(feature = "q65")]
+    AutoMode::Q65,
 ];

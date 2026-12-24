@@ -413,3 +413,61 @@ fn noise_alone_spots_nothing() {
     let spots = run(&mut sk, &iq, 1);
     assert!(spots.iter().all(|s| !s.spottable), "{spots:#?}");
 }
+
+/// Contest density + QRM resilience: two CW stations spaced only 240 Hz apart
+/// (previously suppressed by `PEAK_SPACING = 8` ≈ ±376 Hz) with a 14 dB power
+/// ratio — and one placed near a coarse bin edge (+0.45 bin) — must both copy.
+#[test]
+fn closely_spaced_contest_stations_and_off_bin_carrier_both_copy() {
+    let rate = 192_000;
+    let nco = 14_030_000;
+    let bin_hz = rate as f64 / fft_size_for(rate as f64) as f64;
+    let f1 = 100.45 * bin_hz; // right near a coarse bin boundary!
+    let f2 = f1 + 240.0; // only 240 Hz away (inside DeepCW's ±400 Hz slice)
+    let iq = mix(
+        &[
+            synth("CQ CQ TEST DE W1AW W1AW W1AW K", f1, 22.0, rate as f64, 0.5),
+            synth("CQ CQ TEST DE K9ZZ K9ZZ K9ZZ K", f2, 20.0, rate as f64, 0.1),
+        ],
+        0.02,
+        0x5150,
+    );
+    let mut sk = skimmer(rate, nco);
+    let spots = run(&mut sk, &iq, 1);
+    spot_for(&spots, "W1AW");
+    spot_for(&spots, "K9ZZ");
+}
+
+/// Signals falling inside known overlapping digital-mode passbands (e.g. 80 m
+/// FT8 at 3.573–3.5766 MHz, 40 m FT4 at 7.0475–7.0511 MHz, 40 m WSPR at
+/// 7.03995–7.04025 MHz) are masked out of the CW detector outright so they
+/// never spawn tracks or noise spots, while CW outside those ranges copies.
+#[cfg(all(feature = "ft8", feature = "ft4", feature = "wspr"))]
+#[test]
+fn rejects_signals_inside_known_digital_subbands() {
+    assert!(is_excluded_digital(3_574_500.0)); // 80 m FT8
+    assert!(is_excluded_digital(7_048_500.0)); // 40 m FT4 / FST4
+    assert!(is_excluded_digital(7_040_100.0)); // 40 m WSPR
+    assert!(!is_excluded_digital(3_530_000.0)); // 80 m CW
+    assert!(!is_excluded_digital(7_030_000.0)); // 40 m CW
+
+    let rate = 192_000;
+    let nco = 3_550_000;
+    let iq = mix(
+        &[
+            // Real CW station at 3.530 MHz (well outside digital sub-bands).
+            synth("CQ CQ DE W1AW W1AW K", -20_000.0, 22.0, rate as f64, 0.5),
+            // Keyed carrier right inside 80 m FT8 (3.5745 MHz) — must be ignored!
+            synth("CQ CQ DE N9FT8 N9FT8 K", 24_500.0, 22.0, rate as f64, 0.5),
+        ],
+        0.02,
+        0xD161,
+    );
+    let mut sk = skimmer(rate, nco);
+    let spots = run(&mut sk, &iq, 1);
+    spot_for(&spots, "W1AW");
+    assert!(
+        spots.iter().all(|s| s.freq_hz < 3_570_000),
+        "signal inside 80 m FT8 sub-band was not rejected: {spots:#?}"
+    );
+}

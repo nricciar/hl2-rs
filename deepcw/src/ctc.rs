@@ -233,6 +233,215 @@ pub fn greedy(log_probs: &[f32], frames: usize) -> Decoded {
     out
 }
 
+#[inline]
+fn log_add_exp(a: f64, b: f64) -> f64 {
+    if a == f64::NEG_INFINITY {
+        return b;
+    }
+    if b == f64::NEG_INFINITY {
+        return a;
+    }
+    let m = a.max(b);
+    m + ((a - m).exp() + (b - m).exp()).ln()
+}
+
+/// CTC Prefix Beam Search over per-frame logits (`[frames][CLASSES]`).
+///
+/// Unlike [`greedy`], which commits to a single highest-probability frame
+/// alignment, prefix beam search marginalizes probabilities across *all*
+/// equivalent CTC alignments that collapse to the same output string
+/// (e.g., `A-ε-A`, `A-A-ε`, `ε-A-A`). On low-SNR CW (`-6` to `-12 dB`) where
+/// posterior mass spreads across adjacent frames, this directly recovers
+/// characters that greedy decoding drops or splits.
+pub fn beam_search(log_probs: &[f32], frames: usize, beam_width: usize) -> Decoded {
+    debug_assert_eq!(log_probs.len(), frames * CLASSES);
+    if frames == 0 || beam_width <= 1 {
+        return greedy(log_probs, frames);
+    }
+
+    #[derive(Clone)]
+    struct Beam {
+        /// Collapsed class indices (`0..CHARS.len()`).
+        prefix: Vec<u8>,
+        /// Log-prob of paths ending in BLANK.
+        p_b: f64,
+        /// Log-prob of paths ending in the last character (non-blank).
+        p_nb: f64,
+        /// Best-path frame spans + posteriors for each character in `prefix`.
+        spans: Vec<CharSpan>,
+        /// Running sum of posteriors for the active (last) span.
+        last_conf_sum: f32,
+        /// Whether the most probable path for this beam ended in BLANK.
+        ended_blank: bool,
+    }
+
+    impl Beam {
+        #[inline]
+        fn total(&self) -> f64 {
+            log_add_exp(self.p_b, self.p_nb)
+        }
+    }
+
+    let mut beams = vec![Beam {
+        prefix: Vec::new(),
+        p_b: 0.0,
+        p_nb: f64::NEG_INFINITY,
+        spans: Vec::new(),
+        last_conf_sum: 0.0,
+        ended_blank: true,
+    }];
+
+    let mut norm_row = [0.0f64; CLASSES];
+    let mut top_classes: [(usize, f64); CLASSES] = [(0, 0.0); CLASSES];
+
+    for frame in 0..frames {
+        let row = &log_probs[frame * CLASSES..][..CLASSES];
+        // Exact log-softmax for this frame.
+        let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        if !max_v.is_finite() {
+            continue;
+        }
+        let sum_exp: f64 = row.iter().map(|&x| ((x as f64) - max_v).exp()).sum();
+        let lse = max_v + sum_exp.ln();
+        for c in 0..CLASSES {
+            norm_row[c] = (row[c] as f64) - lse;
+        }
+
+        // Fast path: overwhelmingly BLANK frame (> 99.5% blank).
+        let lp_blank = norm_row[BLANK];
+        if lp_blank > -0.005 {
+            for b in &mut beams {
+                b.p_b = log_add_exp(b.p_b, b.p_nb) + lp_blank;
+                b.p_nb = f64::NEG_INFINITY;
+                b.ended_blank = true;
+            }
+            continue;
+        }
+
+        // Keep only the top-K non-blank classes (plus BLANK) to bound work.
+        let mut n_cand = 0usize;
+        for c in 0..CLASSES {
+            if c != BLANK && norm_row[c] > -9.2 {
+                // p > ~1e-4
+                top_classes[n_cand] = (c, norm_row[c]);
+                n_cand += 1;
+            }
+        }
+        top_classes[..n_cand].sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        let k_keep = n_cand.min(6);
+
+        let mut next_beams: Vec<Beam> = Vec::with_capacity(beams.len() * (k_keep + 1));
+
+        let merge_or_push = |list: &mut Vec<Beam>, cand: Beam| {
+            if let Some(ex) = list.iter_mut().find(|e| e.prefix == cand.prefix) {
+                let prev_tot = ex.total();
+                ex.p_b = log_add_exp(ex.p_b, cand.p_b);
+                ex.p_nb = log_add_exp(ex.p_nb, cand.p_nb);
+                if cand.total() > prev_tot {
+                    ex.spans = cand.spans;
+                    ex.last_conf_sum = cand.last_conf_sum;
+                    ex.ended_blank = cand.ended_blank;
+                }
+            } else {
+                list.push(cand);
+            }
+        };
+
+        for b in &beams {
+            let p_tot = b.total();
+            // 1. Extend with BLANK → same prefix.
+            if lp_blank > -20.0 {
+                let mut nb = b.clone();
+                nb.p_b = p_tot + lp_blank;
+                nb.p_nb = f64::NEG_INFINITY;
+                nb.ended_blank = true;
+                merge_or_push(&mut next_beams, nb);
+            }
+
+            // 2. Extend with top non-blank classes.
+            let last_c = b.prefix.last().copied().map(usize::from);
+            for &(c, lp_c) in &top_classes[..k_keep] {
+                let post = lp_c.exp() as f32;
+                if Some(c) == last_c {
+                    // 2a. Continue same character from non-blank state (no blank in between).
+                    if b.p_nb > f64::NEG_INFINITY {
+                        let mut nb = b.clone();
+                        nb.p_b = f64::NEG_INFINITY;
+                        nb.p_nb = b.p_nb + lp_c;
+                        nb.ended_blank = false;
+                        if let Some(span) = nb.spans.last_mut() {
+                            span.end_frame = frame;
+                            nb.last_conf_sum += post;
+                            span.conf =
+                                nb.last_conf_sum / (span.end_frame - span.start_frame + 1) as f32;
+                        }
+                        merge_or_push(&mut next_beams, nb);
+                    }
+                    // 2b. Emit a second copy of `c` after a BLANK.
+                    if b.p_b > f64::NEG_INFINITY {
+                        let mut nb = b.clone();
+                        nb.prefix.push(c as u8);
+                        nb.p_b = f64::NEG_INFINITY;
+                        nb.p_nb = b.p_b + lp_c;
+                        nb.ended_blank = false;
+                        nb.spans.push(CharSpan {
+                            ch: CHARS[c],
+                            start_frame: frame,
+                            end_frame: frame,
+                            conf: post,
+                        });
+                        nb.last_conf_sum = post;
+                        merge_or_push(&mut next_beams, nb);
+                    }
+                } else {
+                    // 2c. Emit a new distinct character `c`.
+                    let mut nb = b.clone();
+                    nb.prefix.push(c as u8);
+                    nb.p_b = f64::NEG_INFINITY;
+                    nb.p_nb = p_tot + lp_c;
+                    nb.ended_blank = false;
+                    nb.spans.push(CharSpan {
+                        ch: CHARS[c],
+                        start_frame: frame,
+                        end_frame: frame,
+                        conf: post,
+                    });
+                    nb.last_conf_sum = post;
+                    merge_or_push(&mut next_beams, nb);
+                }
+            }
+        }
+
+        next_beams.sort_unstable_by(|a, b| b.total().total_cmp(&a.total()));
+        next_beams.truncate(beam_width);
+        beams = next_beams;
+    }
+
+    let Some(best) = beams.into_iter().next() else {
+        return Decoded {
+            frames,
+            ..Default::default()
+        };
+    };
+
+    let word_gaps: Vec<FrameSpan> = best
+        .spans
+        .iter()
+        .filter(|s| s.ch == ' ')
+        .map(|s| FrameSpan {
+            start_frame: s.start_frame,
+            end_frame: s.end_frame,
+        })
+        .collect();
+    let text: String = best.spans.iter().map(|c| c.ch).collect();
+    Decoded {
+        frames,
+        text,
+        chars: best.spans,
+        word_gaps,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,8 +649,24 @@ mod tests {
     #[test]
     fn an_all_blank_path_decodes_to_nothing() {
         let (lp, n) = path(&[BLANK; 20]);
-        let d = greedy(&lp, n);
-        assert!(d.text.is_empty());
-        assert!(d.word_gaps.is_empty());
+        assert!(greedy(&lp, n).text.is_empty());
+        assert!(beam_search(&lp, n, 8).text.is_empty());
+    }
+
+    /// Classic CTC marginalization test: across 2 frames, BLANK narrowly wins
+    /// each individual frame (p=0.55 vs A=0.45), so greedy outputs "" (0.55² =
+    /// 0.3025), whereas the three alignments that collapse to "A"
+    /// (`A-ε`, `ε-A`, `A-A`) sum to `1 - 0.3025 = 0.6975` and prefix beam
+    /// search recovers "A".
+    #[test]
+    fn beam_search_marginalizes_split_alignments_over_greedy() {
+        let a = class_of('A');
+        let mut lp = vec![-20.0f32; 2 * CLASSES];
+        for f in 0..2 {
+            lp[f * CLASSES + BLANK] = (0.55f32).ln();
+            lp[f * CLASSES + a] = (0.45f32).ln();
+        }
+        assert_eq!(greedy(&lp, 2).text, "");
+        assert_eq!(beam_search(&lp, 2, 8).text, "A");
     }
 }

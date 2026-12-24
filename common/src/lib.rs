@@ -266,6 +266,9 @@ pub enum VrxMode {
     Ft8,
     Js8,
     Ft4,
+    Wspr,
+    Fst4,
+    Q65,
 }
 
 /// A client's request to create (or update) the single virtual receiver

@@ -58,17 +58,21 @@ impl Spectra {
         let mut savg = vec![0.0f32; nsps];
         let w = nuttal4(nfft1);
 
+        let mut planner = FftPlanner::new();
+        let fft_plan = planner.plan_fft_forward(nfft1);
+        let mut c = vec![Complex::new(0.0f32, 0.0f32); nfft1];
+        let mut scratch = vec![Complex::new(0.0f32, 0.0f32); fft_plan.get_inplace_scratch_len()];
+
         for j in 0..nhsym {
             let ia = j * nstep;
             let ib = ia + nfft1;
             if ib > n {
                 break;
             }
-            let mut win = vec![0.0f32; nfft1];
             for i in 0..nfft1 {
-                win[i] = window[ia + i] * w[i];
+                c[i] = Complex::new(window[ia + i] * w[i], 0.0);
             }
-            let c = fft(&win);
+            fft_plan.process_with_scratch(&mut c, &mut scratch);
             for i in 0..nsps {
                 let power = c[i].norm_sqr();
                 s[i * nhsym + j] = power;
@@ -245,16 +249,6 @@ fn nuttal4(n: usize) -> Vec<f32> {
         *v = *v / norm * n as f32 / 300.0;
     }
     out
-}
-
-/// Complex FFT of length `n` (power-of-two), returning the first `n/2+1` bins.
-fn fft(x: &[f32]) -> Vec<Complex<f32>> {
-    let mut planner = FftPlanner::new();
-    let f = planner.plan_fft_forward(x.len());
-    let mut c: Vec<Complex<f32>> = x.iter().map(|v| Complex::new(*v, 0.0)).collect();
-    f.process(&mut c);
-    c.truncate(x.len() / 2 + 1);
-    c
 }
 
 /// Score one (freq bin `i`, symbol offset `j`, in ±`mode.jz`) over the

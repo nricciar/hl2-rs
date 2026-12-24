@@ -80,10 +80,13 @@ client = ["std", "dsp", "dep:tokio"]
 
 # WSJT-family slot decoders. `dsp` for the shared 12 kHz USB core + `AudioEngine`
 # tap; `std` for the `Arc<Mutex<...>>` shared decoder handle + tap that the
-# tokio decode task needs.
-ft8 = ["std", "dsp", "dep:mfsk-core", "dep:hl2-common"]
-ft4 = ["std", "dsp", "dep:mfsk-core", "dep:hl2-common"]
-# JS8Call decoder (larger: carries `rustfft`).
+# tokio decode task needs; `rustfft` for the shared Overlap-Save channelizer.
+ft8 = ["std", "dsp", "dep:mfsk-core", "dep:hl2-common", "dep:rustfft"]
+ft4 = ["std", "dsp", "dep:mfsk-core", "dep:hl2-common", "dep:rustfft"]
+wspr = ["std", "dsp", "dep:mfsk-core", "mfsk-core/wspr", "dep:hl2-common", "dep:rustfft"]
+fst4 = ["std", "dsp", "dep:mfsk-core", "mfsk-core/fst4", "dep:hl2-common", "dep:rustfft"]
+q65 = ["std", "dsp", "dep:mfsk-core", "mfsk-core/q65", "dep:hl2-common", "dep:rustfft"]
+# JS8Call decoder (carries `rustfft`).
 js8 = ["std", "dsp", "dep:rustfft", "dep:hl2-common"]
 
 # Wideband CW skimmer (`receiver::cw`): STFT detector + the DeepCW neural
@@ -94,7 +97,7 @@ cw = ["std", "dsp", "dep:rustfft", "dep:hl2-common", "dep:hl2-deepcw", "dep:cros
 
 # Sugar: every digital mode at once. Drop a single mode with
 # `default-features = false, features = ["std", "client", "ft8", "ft4"]`.
-digital = ["ft8", "ft4", "js8"]
+digital = ["ft8", "ft4", "js8", "wspr", "fst4", "q65"]
 
 # ALSA sink via `cpal`.
 alsa = ["std", "dsp", "dep:cpal"]

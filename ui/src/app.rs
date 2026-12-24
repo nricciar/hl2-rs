@@ -42,6 +42,9 @@ enum VrxModeChoice {
     Ft8,
     Js8,
     Ft4,
+    Wspr,
+    Fst4,
+    Q65,
 }
 
 /// Each tick on the S-meter bar: `(label, position)` where `position` is
@@ -114,6 +117,9 @@ impl VrxModeChoice {
             VrxModeChoice::Ft8 => "ft8",
             VrxModeChoice::Js8 => "js8",
             VrxModeChoice::Ft4 => "ft4",
+            VrxModeChoice::Wspr => "wspr",
+            VrxModeChoice::Fst4 => "fst4",
+            VrxModeChoice::Q65 => "q65",
         }
     }
     fn parse(s: &str) -> Self {
@@ -127,6 +133,9 @@ impl VrxModeChoice {
             "ft8" => VrxModeChoice::Ft8,
             "js8" => VrxModeChoice::Js8,
             "ft4" => VrxModeChoice::Ft4,
+            "wspr" => VrxModeChoice::Wspr,
+            "fst4" => VrxModeChoice::Fst4,
+            "q65" => VrxModeChoice::Q65,
             _ => VrxModeChoice::Usb,
         }
     }
@@ -138,7 +147,12 @@ impl VrxModeChoice {
             VrxModeChoice::Am => 8_000,
             VrxModeChoice::Fm => 15_000,
             VrxModeChoice::FmNarrow => 5_000,
-            VrxModeChoice::Ft8 | VrxModeChoice::Js8 | VrxModeChoice::Ft4 => 3_000,
+            VrxModeChoice::Ft8
+            | VrxModeChoice::Js8
+            | VrxModeChoice::Ft4
+            | VrxModeChoice::Wspr
+            | VrxModeChoice::Fst4
+            | VrxModeChoice::Q65 => 3_000,
             VrxModeChoice::Usb | VrxModeChoice::Lsb => 2_600,
         }
     }
@@ -924,6 +938,9 @@ impl Shared {
                 hl2_common::VrxMode::Ft8 => VrxModeChoice::Ft8,
                 hl2_common::VrxMode::Js8 => VrxModeChoice::Js8,
                 hl2_common::VrxMode::Ft4 => VrxModeChoice::Ft4,
+                hl2_common::VrxMode::Wspr => VrxModeChoice::Wspr,
+                hl2_common::VrxMode::Fst4 => VrxModeChoice::Fst4,
+                hl2_common::VrxMode::Q65 => VrxModeChoice::Q65,
             };
             cfg.insert(
                 slot,
@@ -1188,6 +1205,9 @@ impl Shared {
                 VrxModeChoice::Ft8 => hl2_common::VrxMode::Ft8,
                 VrxModeChoice::Js8 => hl2_common::VrxMode::Js8,
                 VrxModeChoice::Ft4 => hl2_common::VrxMode::Ft4,
+                VrxModeChoice::Wspr => hl2_common::VrxMode::Wspr,
+                VrxModeChoice::Fst4 => hl2_common::VrxMode::Fst4,
+                VrxModeChoice::Q65 => hl2_common::VrxMode::Q65,
                 VrxModeChoice::Usb => hl2_common::VrxMode::Usb,
             },
             bw_hz: c.bw_hz,
@@ -1463,6 +1483,9 @@ fn vrx_cmd_msg(slot: u8, offset_hz: i32, mode: &str, bw_hz: u32, gain_db: f32) -
         "ft8" => hl2_common::VrxMode::Ft8,
         "js8" => hl2_common::VrxMode::Js8,
         "ft4" => hl2_common::VrxMode::Ft4,
+        "wspr" => hl2_common::VrxMode::Wspr,
+        "fst4" => hl2_common::VrxMode::Fst4,
+        "q65" => hl2_common::VrxMode::Q65,
         _ => hl2_common::VrxMode::Usb,
     };
     let cfg = hl2_common::VrxCfg {
@@ -2062,6 +2085,9 @@ fn vrx_mode_label(m: &hl2_common::VrxMode) -> String {
         hl2_common::VrxMode::Ft8 => "FT8".to_string(),
         hl2_common::VrxMode::Js8 => "JS8".to_string(),
         hl2_common::VrxMode::Ft4 => "FT4".to_string(),
+        hl2_common::VrxMode::Wspr => "WSPR".to_string(),
+        hl2_common::VrxMode::Fst4 => "FST4".to_string(),
+        hl2_common::VrxMode::Q65 => "Q65".to_string(),
         hl2_common::VrxMode::Am => "AM".to_string(),
         hl2_common::VrxMode::Fm => "FM".to_string(),
         hl2_common::VrxMode::FmNarrow => "NFM".to_string(),
@@ -2174,61 +2200,68 @@ pub fn app() -> Html {
         *sh.ceil.borrow()
     };
 
-    // Auto decode (headless FT8/JS8 decoders on the *displayed* slot):
-    // on/off state + the (mode, freq) readout of the active decoders.
+    // Auto decode (headless digital + CW decoders on the *displayed* slot):
+    // on/off state + compact mode-only readout with per-mode frequency tooltips.
     let auto_slot: Option<u8> = *sh.spectrum_source.borrow();
     let auto_on: bool = auto_slot.is_some_and(|s| {
         sh.auto_monitors
             .borrow()
             .get(&s)
             .is_some_and(|v| !v.is_empty())
+            || sh
+                .cw_skimmers
+                .borrow()
+                .get(&s)
+                .is_some_and(|v| !v.is_empty())
     });
     let empty = yew::virtual_dom::VNode::VList(std::rc::Rc::new(yew::virtual_dom::VList::new()));
     let auto_row: Html = if let Some(slot) = auto_slot {
-        let items: String = sh
-            .auto_monitors
-            .borrow()
-            .get(&slot)
-            .map(|v| {
-                v.iter()
-                    .map(|m| {
-                        let name = match m.mode {
-                            hl2_common::VrxMode::Ft8 => "FT8",
-                            hl2_common::VrxMode::Js8 => "JS8",
-                            hl2_common::VrxMode::Ft4 => "FT4",
-                            _ => "MODE",
-                        };
-                        format!("{name}({})", fmt_freq(m.freq_hz))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-            .into_iter()
-            // The CW skimmer (part of auto decode): the sub-band stretches
-            // it covers, e.g. `CW(7.000–7.060)`.
-            .chain(
-                sh.cw_skimmers
-                    .borrow()
-                    .get(&slot)
-                    .into_iter()
-                    .flatten()
+        // Group active monitors by mode so the bar shows compact mode names
+        // (e.g. `FT8 · JS8 · FT4 · WSPR · CW`) with hover tooltips listing the
+        // exact frequency/range(s) for each mode.
+        let mut mode_chips: Vec<(&'static str, Vec<String>)> = Vec::new();
+        if let Some(v) = sh.auto_monitors.borrow().get(&slot) {
+            for m in v {
+                let name = match m.mode {
+                    hl2_common::VrxMode::Ft8 => "FT8",
+                    hl2_common::VrxMode::Js8 => "JS8",
+                    hl2_common::VrxMode::Ft4 => "FT4",
+                    hl2_common::VrxMode::Wspr => "WSPR",
+                    hl2_common::VrxMode::Fst4 => "FST4",
+                    hl2_common::VrxMode::Q65 => "Q65",
+                    _ => "MODE",
+                };
+                let freq = format!("{} MHz", fmt_freq(m.freq_hz));
+                if let Some((_, freqs)) = mode_chips.iter_mut().find(|(n, _)| *n == name) {
+                    freqs.push(freq);
+                } else {
+                    mode_chips.push((name, vec![freq]));
+                }
+            }
+        }
+        if let Some(ranges) = sh.cw_skimmers.borrow().get(&slot) {
+            if !ranges.is_empty() {
+                let freqs: Vec<String> = ranges
+                    .iter()
                     .map(|r| {
                         format!(
-                            "CW({:.3}–{:.3})",
+                            "{:.3}–{:.3} MHz",
                             r.lo_hz as f64 / 1e6,
                             r.hi_hz as f64 / 1e6
                         )
-                    }),
-            )
-            .collect::<Vec<_>>()
-            .join(" · ");
+                    })
+                    .collect();
+                mode_chips.push(("CW", freqs));
+            }
+        }
+        let chip_count = mode_chips.len();
         let sh_ad = sh.clone();
         html! {
             <label class="autobox">
                 <input
                     type="checkbox"
                     checked={auto_on}
-                    title={"Run headless FT8/JS8/FT4 decoders on every known band frequency in this slot's window; locks the NCO while on. Grey strips on the spectrum/waterfall mark the frequencies being decoded."}
+                    title={"Run headless digital & CW decoders on every known band frequency in this slot's window; locks the NCO while on. Hover a mode name for its frequency."}
                     onchange={Callback::from(move |e: web_sys::Event| {
                         if let Some(dom) = e.target() {
                             if let Ok(cx) = dom.dyn_into::<HtmlInputElement>() {
@@ -2242,10 +2275,24 @@ pub fn app() -> Html {
                     })}
                 />
                 {"Auto decode"}
-                {if auto_on {
-                    format!("({items})")
+                {if auto_on && chip_count > 0 {
+                    html! {
+                        <>
+                            {" ("}
+                            {for mode_chips.into_iter().enumerate().map(|(i, (name, freqs))| {
+                                let tip = format!("{name}: {}", freqs.join(", "));
+                                html! {
+                                    <>
+                                        {if i > 0 { " · " } else { "" }}
+                                        <span title={tip}>{name}</span>
+                                    </>
+                                }
+                            })}
+                            {")"}
+                        </>
+                    }
                 } else {
-                    String::new()
+                    html! {}
                 }}
             </label>
         }
@@ -2274,14 +2321,19 @@ pub fn app() -> Html {
     // digital mode (FT8 / FT4 / JS8) — including headless auto-decode
     // monitors. Which mode produced a given row is read from that row's
     // `vrx` snapshot, so no per-mode gate is needed here.
-    let digital_on: bool = sh13.vrx.borrow().values().any(|v| {
+    let is_digital = |m: hl2_common::VrxMode| {
         matches!(
-            v.mode,
-            hl2_common::VrxMode::Ft8 | hl2_common::VrxMode::Js8 | hl2_common::VrxMode::Ft4
+            m,
+            hl2_common::VrxMode::Ft8
+                | hl2_common::VrxMode::Js8
+                | hl2_common::VrxMode::Ft4
+                | hl2_common::VrxMode::Wspr
+                | hl2_common::VrxMode::Fst4
+                | hl2_common::VrxMode::Q65
         )
-    }) || auto_modes.contains(&hl2_common::VrxMode::Ft8)
-        || auto_modes.contains(&hl2_common::VrxMode::Js8)
-        || auto_modes.contains(&hl2_common::VrxMode::Ft4);
+    };
+    let digital_on: bool = sh13.vrx.borrow().values().any(|v| is_digital(v.mode))
+        || auto_modes.iter().copied().any(is_digital);
     // Per-slot editor seed: read from `vrx_cfg` (or seed from the server's
     // live `VrxState` if the operator has already spawned this slot), so
     // the panel shows the remembered settings for *this* tab. `cfg_for`
@@ -2685,6 +2737,9 @@ pub fn app() -> Html {
                                <option value="ft8">{"FT8"}</option>
                               <option value="js8">{"JS8"}</option>
                               <option value="ft4">{"FT4"}</option>
+                              <option value="wspr">{"WSPR"}</option>
+                              <option value="fst4">{"FST4"}</option>
+                              <option value="q65">{"Q65"}</option>
                           </select>
                      </div>
                      <div class="cfg-block">

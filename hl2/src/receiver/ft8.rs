@@ -37,6 +37,7 @@ use std::sync::{Arc, Mutex};
 
 use mfsk_core::engine::protocol::ProtocolId;
 use mfsk_core::ft8::Ft8;
+use mfsk_core::msg::ap::ApHint;
 use mfsk_core::msg::decode_request::DecodeRequest;
 
 use hl2_common::{DecodedMessage, SpotFields, SpotStation};
@@ -163,9 +164,9 @@ impl Default for DecodeParams {
     fn default() -> Self {
         Self {
             freq_min: 100.0,
-            freq_max: 3_000.0,
+            freq_max: 3_400.0,
             sync_min: 1.0,
-            max_cand: 20,
+            max_cand: 200,
         }
     }
 }
@@ -181,12 +182,15 @@ impl Default for DecodeParams {
 /// / out of a bounded `Vec`) so the demod hot path never stalls on a decode.
 #[derive(Debug)]
 pub struct Ft8Decoder {
-    buf: Vec<f32>,
+    ring: super::audio_scale::SlotClockRing,
     /// The most-recent 15 s slot anchor (a multiple of 15 000) already
     /// decoded. 0 means "never decoded". Prevents double-decoding the same
     /// slot (a duplicate boundary tick, a retry).
     last_decoded_slot: u64,
     params: DecodeParams,
+    /// Optional A-Priori callsign/QSO hint passed to `mfsk-core` (+1–3 dB
+    /// sensitivity for the hinted station/exchange).
+    ap_hint: Option<ApHint>,
 }
 
 impl Ft8Decoder {
@@ -195,59 +199,55 @@ impl Ft8Decoder {
     /// samples (15 s), decodable once a full slot has been buffered.
     pub fn new() -> Self {
         Self {
-            buf: Vec::with_capacity(FT8_BUFFER_CAP),
+            ring: super::audio_scale::SlotClockRing::new(FT8_BUFFER_CAP, FT8_SAMPLE_RATE_HZ),
             last_decoded_slot: 0,
             params: DecodeParams::default(),
+            ap_hint: None,
         }
+    }
+
+    /// Configure upstream demodulator + blanker group delay (in 12 kHz output
+    /// samples) for exact UTC slot alignment.
+    pub fn set_group_delay_samples(&mut self, delay_samples: f64) {
+        self.ring.set_group_delay_samples(delay_samples);
+    }
+
+    /// Install or clear an optional A-Priori (`ApHint`) hint for subsequent
+    /// slot decodes.
+    pub fn set_ap_hint(&mut self, hint: Option<ApHint>) {
+        self.ap_hint = hint;
     }
 
     /// Number of samples currently buffered. For diagnostics / tests.
     pub fn buffered_samples(&self) -> usize {
-        self.buf.len()
+        self.ring.len()
     }
 
-    /// The trailing [`FT8_SLOT_WINDOW_SAMPLES`] samples (a copy), or `None`
-    /// if the buffer is short. Does **not** mark any slot decoded — a
-    /// diagnostic view over the same window `snapshot_for_slot` would slice.
+    /// The trailing `n` samples (a copy), or fewer if the buffer is short.
     pub fn buf_trailing(&self, n: usize) -> Vec<f32> {
-        let start = self.buf.len().saturating_sub(n);
-        self.buf[start..].to_vec()
+        self.ring.trailing(n)
     }
 
     /// Append a block of raw decimated `f32` audio (the demod's pre-AGC
     /// output), in arrival order. A `Vec` copy + cap trim. Never blocks on
     /// a decode.
     pub fn add_samples(&mut self, samples: &[f32]) {
-        if samples.is_empty() {
-            return;
-        }
-        self.buf.extend_from_slice(samples);
-        if self.buf.len() > FT8_BUFFER_CAP {
-            let drop = self.buf.len() - FT8_BUFFER_CAP;
-            self.buf.drain(..drop);
-        }
+        self.ring.push(samples);
     }
 
-    /// Snapshot the trailing [`FT8_SLOT_WINDOW_SAMPLES`] samples (a copy —
-    /// the demod thread may be appending while the caller holds the lock)
-    /// and the decode parameters, *marking* `slot_ms` as decoded. Returns
-    /// `None` if the slot was already decoded or the buffer is still short
-    /// of a full 15 s window.
-    ///
-    /// Returns the owned window (ready for [`decode_window`]) plus the
-    /// parameters to decode with. Call while holding the mutex, then decode
-    /// off-lock.
-    fn snapshot_for_slot(&mut self, slot_ms: u64) -> Option<(Vec<f32>, DecodeParams)> {
+    /// Snapshot the UTC-aligned [`FT8_SLOT_WINDOW_SAMPLES`] samples ending at
+    /// `slot_ms` (falling back to the trailing window for offline/synthetic
+    /// callers) and mark `slot_ms` as decoded.
+    fn snapshot_for_slot(
+        &mut self,
+        slot_ms: u64,
+    ) -> Option<(Vec<f32>, DecodeParams, Option<ApHint>)> {
         if self.last_decoded_slot == slot_ms {
             return None;
         }
-        if self.buf.len() < FT8_SLOT_WINDOW_SAMPLES {
-            return None;
-        }
-        let start = self.buf.len() - FT8_SLOT_WINDOW_SAMPLES;
-        let window = self.buf[start..].to_vec();
+        let window = self.ring.snapshot_slot(slot_ms, FT8_SLOT_WINDOW_SAMPLES)?;
         self.last_decoded_slot = slot_ms;
-        Some((window, self.params))
+        Some((window, self.params, self.ap_hint.clone()))
     }
 }
 
@@ -340,14 +340,14 @@ pub fn decode_closed_slot(
     // Benign cases (the slot was already decoded, or the buffer is still
     // short of a full 15 s window) yield empty rows, not an error — the
     // decode task just skips the broadcast.
-    let (window, params) = {
+    let (window, params, ap_hint) = {
         let mut g = decoder.lock().expect("Ft8Decoder poisoned");
         match g.snapshot_for_slot(slot_ms) {
             Some(wp) => wp,
             None => return Ok(Vec::new()),
         }
     };
-    decode_window(&window, slot_ms, &params)
+    decode_window(&window, slot_ms, &params, ap_hint.as_ref())
 }
 
 /// Run the `mfsk-core` FT8 batch decode on one trailing 15 s window and
@@ -358,6 +358,7 @@ fn decode_window(
     window: &[f32],
     slot_ms: u64,
     params: &DecodeParams,
+    ap_hint: Option<&ApHint>,
 ) -> Result<Vec<Ft8Message>, Box<dyn std::error::Error + Send + Sync>> {
     // `f32` (natural [-1, +1] units, the demod's pre-AGC output) -> `i16`
     // full-scale. The decoder estimates SNR from the *relative* amplitudes
@@ -375,7 +376,7 @@ fn decode_window(
     // [`super::audio_scale`] for the rationale; the one pass over the
     // window is a tiny fraction of the decode cost that follows.
     let mut window = window.to_vec();
-    let gain = crate::receiver::audio_scale::peak_normalize(&mut window);
+    let gain = crate::receiver::audio_scale::robust_normalize(&mut window);
     if std::env::var_os("HL2_DEBUG").is_some() {
         let db = if gain > 0.0 && gain.is_finite() {
             20.0 * gain.log10()
@@ -383,8 +384,8 @@ fn decode_window(
             0.0
         };
         eprintln!(
-            "[aud] ft8 slot={slot_ms} peaknorm={db:+.1} dB (peak→{:.3}, pre-AGC into decoder)",
-            crate::receiver::audio_scale::PEAK_TARGET
+            "[aud] ft8 slot={slot_ms} robustnorm={db:+.1} dB (p98→{:.3}, pre-AGC into decoder)",
+            crate::receiver::audio_scale::ROBUST_P98_TARGET
         );
     }
     let samples: Vec<i16> = window
@@ -392,13 +393,17 @@ fn decode_window(
         .map(|v| (v.clamp(-1.0, 1.0) * 32_767.0) as i16)
         .collect();
 
-    let req = DecodeRequest::<Ft8>::new(
+    let mut req = DecodeRequest::<Ft8>::new(
         &samples,
         params.freq_min,
         params.freq_max,
         params.sync_min,
         params.max_cand,
-    );
+    )
+    .sic_early();
+    if let Some(ap) = ap_hint {
+        req = req.ap_hint(ap);
+    }
     let out = req.decode();
     let mut msgs = Vec::with_capacity(out.results.len());
     for r in &out.results {
@@ -430,7 +435,7 @@ mod tests {
     fn window_caps_at_20s() {
         let mut d = Ft8Decoder::new();
         d.add_samples(&silence(25 * 12_000)); // 25 s — over the 20 s cap
-        assert_eq!(d.buf.len(), 20 * 12_000);
+        assert_eq!(d.buffered_samples(), 20 * 12_000);
     }
 
     #[test]
@@ -439,7 +444,7 @@ mod tests {
         let tap = Ft8Tap::from_shared(d.clone());
         tap.append(&[0.1, -0.2, 0.3, -0.4, 0.5, -0.6]);
         tap.append(&[1.0]);
-        let got = d.lock().unwrap().buf.clone();
+        let got = d.lock().unwrap().buf_trailing(16);
         assert_eq!(got, vec![0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 1.0]);
     }
 
@@ -513,7 +518,7 @@ mod tests {
         let len = pcm.len().min(window.len() - off);
         window[off..off + len].copy_from_slice(&pcm[..len]);
 
-        let msgs = decode_window(&window, 60_000, &DecodeParams::default()).expect("decode");
+        let msgs = decode_window(&window, 60_000, &DecodeParams::default(), None).expect("decode");
         assert!(
             !msgs.is_empty(),
             "expected >= 1 CRC-passing row from a clean self-synthesized FT8 signal"
@@ -530,6 +535,73 @@ mod tests {
             (first.freq_hz - 1_500.0).abs() < 2.0,
             "freq_hz {} should be ~1500 Hz",
             first.freq_hz
+        );
+    }
+
+    /// Overlapping FT8 signals separated by only 10 Hz with a 15 dB amplitude
+    /// difference must BOTH decode via staged successive interference
+    /// cancellation (`.sic_early()`).
+    #[test]
+    fn overlapping_ft8_signals_both_decode_via_sic() {
+        use mfsk_core::ft8::wave_gen::{message_to_tones, tones_to_f32};
+        use mfsk_core::msg::wsjt77::pack77;
+
+        let strong = tones_to_f32(
+            &message_to_tones(&pack77("CQ", "W1AW", "FN31").expect("pack")),
+            1_500.0,
+            0.5,
+        );
+        let weak = tones_to_f32(
+            &message_to_tones(&pack77("CQ", "K9XYZ", "EN52").expect("pack")),
+            1_510.0,
+            0.09, // ~15 dB weaker, inside strong signal's 50 Hz occupied BW
+        );
+
+        let mut window = vec![0f32; FT8_SLOT_WINDOW_SAMPLES];
+        let off = 6_000usize;
+        for (i, (&s, &w)) in strong.iter().zip(weak.iter()).enumerate() {
+            if off + i < window.len() {
+                window[off + i] = s + w;
+            }
+        }
+        let msgs = decode_window(&window, 60_000, &DecodeParams::default(), None).expect("decode");
+        assert!(
+            msgs.iter().any(|m| m.text.contains("W1AW")),
+            "missing strong signal in {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m.text.contains("K9XYZ")),
+            "SIC failed to recover weak overlapping signal in {msgs:?}"
+        );
+    }
+
+    /// Huge short QRN/lightning spikes (100× the signal amplitude) inside a
+    /// quiet HL2-level window must not collapse window gain and prevent decode.
+    #[test]
+    fn qrn_impulse_spikes_do_not_break_weak_ft8_decode() {
+        use mfsk_core::ft8::wave_gen::{message_to_tones, tones_to_f32};
+        use mfsk_core::msg::wsjt77::pack77;
+
+        let sig = tones_to_f32(
+            &message_to_tones(&pack77("CQ", "N1QRN", "EM10").expect("pack")),
+            1_400.0,
+            1e-4, // realistic quiet HL2 baseband level
+        );
+        let mut window = vec![0f32; FT8_SLOT_WINDOW_SAMPLES];
+        let off = 6_000usize;
+        for (i, &s) in sig.iter().enumerate() {
+            if off + i < window.len() {
+                window[off + i] = s;
+            }
+        }
+        // Inject 20 lightning spikes 200× larger than the FT8 signal.
+        for k in 0..20 {
+            window[10_000 + k * 7_500] += 0.02 * if k % 2 == 0 { 1.0 } else { -1.0 };
+        }
+        let msgs = decode_window(&window, 75_000, &DecodeParams::default(), None).expect("decode");
+        assert!(
+            msgs.iter().any(|m| m.text.contains("N1QRN")),
+            "QRN spikes broke FT8 decode: {msgs:?}"
         );
     }
 }

@@ -24,7 +24,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::receiver::demod::RawSampleTap;
-use crate::receiver::js8::decode::{Ctx, decode_candidate, subtract};
+use crate::receiver::js8::decode::{Ctx, PassCache, decode_candidate_cached, subtract};
 use crate::receiver::js8::msg::DecodedFrame;
 use crate::receiver::js8::params::MODES;
 use crate::receiver::js8::sync::{Spectra, sync_pass};
@@ -483,7 +483,7 @@ fn decode_window(window: &[f32], mode: &crate::receiver::js8::params::Mode) -> V
     // loop: once `dd` is at the reference amplitude, the `subtract`
     // step's scale estimate and the `sync` power gate both see the
     // level the C++ reference expects.
-    let gain = crate::receiver::audio_scale::peak_normalize(&mut dd);
+    let gain = crate::receiver::audio_scale::robust_normalize(&mut dd);
     if std::env::var_os("HL2_DEBUG").is_some() {
         let db = if gain > 0.0 && gain.is_finite() {
             20.0 * gain.log10()
@@ -491,15 +491,19 @@ fn decode_window(window: &[f32], mode: &crate::receiver::js8::params::Mode) -> V
             0.0
         };
         eprintln!(
-            "[aud] {} peaknorm={db:+.1} dB (peak→{:.3}, pre-AGC into decoder)",
+            "[aud] {} robustnorm={db:+.1} dB (p98→{:.3}, pre-AGC into decoder)",
             mode.name,
-            crate::receiver::audio_scale::PEAK_TARGET
+            crate::receiver::audio_scale::ROBUST_P98_TARGET
         );
     }
     let csyncs = Ctx::csyncs(mode);
+    let mut cache = PassCache::new(mode, &dd);
     let mut hits: Vec<Hit> = Vec::new();
 
     for ipass in 1..=3 {
+        if ipass > 1 {
+            cache.refresh(&dd);
+        }
         // (Re)compute the per-step spectrum from the (possibly subtracted)
         // signal and run the sync pass. `savg` is mutated by the baseline
         // fit, so it is re-derived on every pass — as the reference does
@@ -534,23 +538,19 @@ fn decode_window(window: &[f32], mode: &crate::receiver::js8::params::Mode) -> V
                 cd0: Vec::new(),
             };
 
-            let Some((frame, tones, xdt, snr, f1)) = decode_candidate(ctx, &cand, &sp) else {
+            let Some((frame, tones, xdt, snr, f1)) =
+                decode_candidate_cached(ctx, &cand, &sp, &cache)
+            else {
                 continue;
             };
 
-            // Reference convention: `xdt` is the absolute offset into the
-            // window (js8dec refines it at the fine-sync step). We keep
-            // it as-is: the operator-visible "signal start relative to
-            // cycle anchor" is `xdt - astart`, but the window *is* the
-            // cycle (it starts at the cycle boundary), so `xdt` is the
-            // cycle-anchored offset.
             let dt = xdt;
 
-            // Subtract on passes 1–2 so the next pass can find weaker
-            // signals underneath. Use the refined `xdt` and the corrected
-            // frequency `f1` (coarse + fine-sync `delfbest`).
+            // Subtract on passes 1–2 so the next pass (and remaining candidates)
+            // can find weaker signals underneath.
             if do_subtract {
                 subtract(mode, &mut dd, &tones, f1, xdt);
+                cache.refresh(&dd);
             }
 
             // Merge: a repeat frame keeps the best SNR; a new frame is added.

@@ -32,9 +32,17 @@
 //! in [`dsp`] — every core builds on top of them.
 
 pub mod am;
+pub mod blanker;
 pub mod core;
-/// FT8/FT4/JS8 12 kHz USB core — present only when a digital mode is enabled.
-#[cfg(any(feature = "ft8", feature = "ft4", feature = "js8"))]
+/// FT8/FT4/JS8/WSPR/FST4/Q65 12 kHz USB core — present only when a digital mode is enabled.
+#[cfg(any(
+    feature = "ft8",
+    feature = "ft4",
+    feature = "js8",
+    feature = "wspr",
+    feature = "fst4",
+    feature = "q65"
+))]
 pub mod digital;
 pub mod dsp;
 pub mod engine;
@@ -54,9 +62,17 @@ use super::sink::AudioSink;
 // paths like `hl2::receiver::demod::{SsbCore, AmCore, DigitalCore, F32Fir,
 // Nco, …}` (and `super::demod::RawSampleTap` from ft8/ft4/js8) resolve.
 pub use am::AmCore;
+pub use blanker::{BLANKER_DELAY_SAMPLES, ImpulseBlanker};
 pub use core::{DemodCore, StandardDemod};
-/// The FT8/FT4/JS8 shared core — present only when a digital mode is enabled.
-#[cfg(any(feature = "ft8", feature = "ft4", feature = "js8"))]
+/// The digital shared core — present only when a digital mode is enabled.
+#[cfg(any(
+    feature = "ft8",
+    feature = "ft4",
+    feature = "js8",
+    feature = "wspr",
+    feature = "fst4",
+    feature = "q65"
+))]
 pub use digital::DigitalCore;
 pub use dsp::{F32Fir, F32FirState, KAISER_BETA, Nco, PolyphaseDecimator};
 pub use engine::AudioEngine;
@@ -67,8 +83,15 @@ pub use ssb::SsbCore;
 /// for each mode's core.
 pub type SsbDemodulator = StandardDemod<SsbCore>;
 pub type AmDemodulator = StandardDemod<AmCore>;
-/// Full-tail demodulator for the digital (FT8/FT4/JS8) core.
-#[cfg(any(feature = "ft8", feature = "ft4", feature = "js8"))]
+/// Full-tail demodulator for the digital core.
+#[cfg(any(
+    feature = "ft8",
+    feature = "ft4",
+    feature = "js8",
+    feature = "wspr",
+    feature = "fst4",
+    feature = "q65"
+))]
 pub type DigitalDemodulator = StandardDemod<DigitalCore>;
 pub type FmDemodulator = StandardDemod<FmCore>;
 
@@ -171,6 +194,15 @@ pub fn make_demod_tap(
             .demodulator(audio, tap),
         #[cfg(feature = "ft4")]
         Mode::Ft4 => digital::DigitalCore::new(source_rate_hz, source_center_hz, audio, "ft4")
+            .demodulator(audio, tap),
+        #[cfg(feature = "wspr")]
+        Mode::Wspr => digital::DigitalCore::new(source_rate_hz, source_center_hz, audio, "wspr")
+            .demodulator(audio, tap),
+        #[cfg(feature = "fst4")]
+        Mode::Fst4 => digital::DigitalCore::new(source_rate_hz, source_center_hz, audio, "fst4")
+            .demodulator(audio, tap),
+        #[cfg(feature = "q65")]
+        Mode::Q65 => digital::DigitalCore::new(source_rate_hz, source_center_hz, audio, "q65")
             .demodulator(audio, tap),
         Mode::Am => am::AmCore::new(source_rate_hz, source_center_hz, bandwidth_hz, audio)
             .demodulator(audio, tap),

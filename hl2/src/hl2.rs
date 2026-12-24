@@ -13,7 +13,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
@@ -135,6 +135,14 @@ struct Shared {
     /// Cumulative complex samples pushed by the pump (all slots, per chunk),
     /// for the `[pump] pair_rate` diagnostic. Reset by the log line.
     delivered: AtomicUsize,
+    /// Cumulative EP6 UDP sequence gaps detected by the pump. Gaps of 1..=64
+    /// packets are zero-filled into every active slot ring so downstream
+    /// FFT/decoder timebases stay aligned.
+    ep6_dropped_packets: AtomicU64,
+    /// Optional VCXO frequency calibration offset in parts-per-million
+    /// (loaded from `HL2_FREQ_PPM`, editable at runtime via [`Hl2::set_freq_ppm`]).
+    /// Applied to every NCO tune frequency: `f_hw = f_req * (1 + ppm * 1e-6)`.
+    freq_ppm: std::sync::Mutex<f64>,
     /// Latest classic status (overload, temperature, …) from the EP6 C0–C4
     /// responses; written by the pump per chunk, read via [`Hl2::status`].
     status: std::sync::Mutex<RadioStatus>,
@@ -208,6 +216,11 @@ impl Hl2 {
             );
         }
 
+        let freq_ppm: f64 = std::env::var("HL2_FREQ_PPM")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && v.abs() <= 500.0)
+            .unwrap_or(0.0);
         let session = Session::new(c1_speed, 0u8);
         let shared = Arc::new(Shared {
             socket: socket.clone(),
@@ -220,6 +233,8 @@ impl Hl2 {
             lna_gain_db: Mutex::new(DEFAULT_LNA_GAIN_DB),
             fanout: Arc::new(BasebandFanout::new()),
             delivered: AtomicUsize::new(0),
+            ep6_dropped_packets: AtomicU64::new(0),
+            freq_ppm: std::sync::Mutex::new(freq_ppm),
             status: std::sync::Mutex::new(RadioStatus::default()),
         });
 
@@ -486,9 +501,15 @@ impl Hl2 {
         // baseline chunk's C4 receiver-count field matches what the gateware
         // will stream once this tune lands: N = highest consumed slot.
         let n_recv = self.inner.fanout.stream_width() as u8;
+        let hw_freq_hz = if freq_hz == 0 {
+            0
+        } else {
+            let ppm = *self.inner.freq_ppm.lock().unwrap();
+            ((freq_hz as f64) * (1.0 + ppm * 1e-6)).round().max(1.0) as u32
+        };
         let pkt = {
             let mut s = self.inner.session.lock().await;
-            s.tune_frame(slot, freq_hz, n_recv)
+            s.tune_frame(slot, hw_freq_hz, n_recv)
         };
         if std::env::var("HL2_DEBUG").is_ok() {
             // C0 now lives in the *second* chunk (the register-write chunk).
@@ -616,6 +637,24 @@ impl Hl2 {
     /// EP6 responses. Defaults until the first frames arrive.
     pub fn status(&self) -> RadioStatus {
         *self.inner.status.lock().unwrap()
+    }
+
+    /// Cumulative EP6 UDP sequence gaps detected by the pump since start.
+    pub fn ep6_dropped_packets(&self) -> u64 {
+        self.inner.ep6_dropped_packets.load(Ordering::Relaxed)
+    }
+
+    /// Current VCXO frequency calibration offset (parts per million).
+    pub fn freq_ppm(&self) -> f64 {
+        *self.inner.freq_ppm.lock().unwrap()
+    }
+
+    /// Update the VCXO frequency calibration offset (parts per million,
+    /// clamped to ±500 ppm). Takes effect on subsequent [`Hl2::tune`] calls.
+    pub fn set_freq_ppm(&self, ppm: f64) {
+        if ppm.is_finite() {
+            *self.inner.freq_ppm.lock().unwrap() = ppm.clamp(-500.0, 500.0);
+        }
     }
 
     /// The local port the hardware streams wideband data to.
@@ -827,8 +866,11 @@ async fn run_loop(hl2: Hl2, tx: mpsc::UnboundedSender<Hl2Event>) {
     let mut rate_start = time::Instant::now();
     let mut status_diag = StatusDiag::default();
     let delivered = &hl2.inner.delivered;
+    let ep6_dropped = &hl2.inner.ep6_dropped_packets;
     let fanout = &hl2.inner.fanout;
     let peer = SocketAddr::new(hl2.inner.hl2_peer, HL2_PORT);
+    let mut last_ep6_seq: Option<u32> = None;
+    let mut last_drop_log: Option<time::Instant> = None;
 
     // Link supervision. A UDP socket surfaces ICMP errors from earlier sends
     // (e.g. `ECONNREFUSED` while the HL2 reboots) on a later `recv_from`; those
@@ -949,6 +991,39 @@ async fn run_loop(hl2: Hl2, tx: mpsc::UnboundedSender<Hl2Event>) {
                         }
                     }
 
+                    if !parsed.baseband.is_empty() {
+                        let gap = ep6_seq_gap(last_ep6_seq, parsed.header.seq);
+                        last_ep6_seq = Some(parsed.header.seq);
+                        if gap > 0 {
+                            ep6_dropped.fetch_add(u64::from(gap), Ordering::Relaxed);
+                            if gap <= 64 {
+                                let samples_per_pkt: usize = parsed
+                                    .baseband
+                                    .iter()
+                                    .map(|c| c.per_rx.first().map_or(0, Vec::len))
+                                    .sum();
+                                let zeros = gap as usize * samples_per_pkt;
+                                if zeros > 0 {
+                                    for ring in rings.iter().flatten() {
+                                        ring.lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .push_zeros(zeros);
+                                    }
+                                }
+                            }
+                            if dbg
+                                && last_drop_log
+                                    .is_none_or(|t| t.elapsed() >= time::Duration::from_secs(1))
+                            {
+                                last_drop_log = Some(time::Instant::now());
+                                eprintln!(
+                                    "[pump] EP6 seq gap={gap} (total_dropped={})",
+                                    ep6_dropped.load(Ordering::Relaxed)
+                                );
+                            }
+                        }
+                    }
+
                     for chunk in parsed.baseband.iter() {
                         // Fan every per_rx stream into its slot's ring.
                         // `per_rx[p]` is wire position p = slot p+1 (the
@@ -980,5 +1055,37 @@ async fn run_loop(hl2: Hl2, tx: mpsc::UnboundedSender<Hl2Event>) {
                 }
             }
         }
+    }
+}
+
+/// Compute the number of missing EP6 packets between `prev` and `seq`.
+/// Returns `0` on the first packet, consecutive packets (`prev + 1`), or
+/// backwards/duplicate reordered packets (`delta == 0` or `delta > 0x7FFF_FFFF`).
+fn ep6_seq_gap(prev: Option<u32>, seq: u32) -> u32 {
+    let Some(p) = prev else {
+        return 0;
+    };
+    let delta = seq.wrapping_sub(p);
+    if delta == 0 || delta > 0x7FFF_FFFF {
+        return 0;
+    }
+    delta - 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ep6_seq_gap_handles_normal_wrap_and_drops() {
+        assert_eq!(ep6_seq_gap(None, 42), 0);
+        assert_eq!(ep6_seq_gap(Some(42), 43), 0);
+        assert_eq!(ep6_seq_gap(Some(42), 45), 2);
+        // 32-bit wrap-around: u32::MAX -> 0 is consecutive (gap 0), -> 3 is gap 3.
+        assert_eq!(ep6_seq_gap(Some(u32::MAX), 0), 0);
+        assert_eq!(ep6_seq_gap(Some(u32::MAX), 3), 3);
+        // Duplicate or slightly out-of-order past packet is not a forward gap.
+        assert_eq!(ep6_seq_gap(Some(100), 100), 0);
+        assert_eq!(ep6_seq_gap(Some(100), 99), 0);
     }
 }

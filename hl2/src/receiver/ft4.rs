@@ -160,9 +160,9 @@ impl Default for DecodeParams {
     fn default() -> Self {
         Self {
             freq_min: 100.0,
-            freq_max: 3_000.0,
+            freq_max: 3_400.0,
             sync_min: 1.0,
-            max_cand: 20,
+            max_cand: 200,
         }
     }
 }
@@ -178,7 +178,7 @@ impl Default for DecodeParams {
 /// / out of a bounded `Vec`) so the demod hot path never stalls on a decode.
 #[derive(Debug)]
 pub struct Ft4Decoder {
-    buf: Vec<f32>,
+    ring: super::audio_scale::SlotClockRing,
     /// The most-recent 7.5 s slot anchor (a multiple of 7500) already
     /// decoded. 0 means "never decoded". Prevents double-decoding the same
     /// slot (a duplicate boundary tick, a retry).
@@ -192,57 +192,43 @@ impl Ft4Decoder {
     /// samples (7.5 s), decodable once a full slot has been buffered.
     pub fn new() -> Self {
         Self {
-            buf: Vec::with_capacity(FT4_BUFFER_CAP),
+            ring: super::audio_scale::SlotClockRing::new(FT4_BUFFER_CAP, FT4_SAMPLE_RATE_HZ),
             last_decoded_slot: 0,
             params: DecodeParams::default(),
         }
     }
 
-    /// Number of samples currently buffered. For diagnostics / tests.
-    pub fn buffered_samples(&self) -> usize {
-        self.buf.len()
+    /// Configure upstream demodulator + blanker group delay (in 12 kHz output
+    /// samples) for exact UTC slot alignment.
+    pub fn set_group_delay_samples(&mut self, delay_samples: f64) {
+        self.ring.set_group_delay_samples(delay_samples);
     }
 
-    /// The trailing [`FT4_SLOT_WINDOW_SAMPLES`] samples (a copy), or `None`
-    /// if the buffer is short. Does **not** mark any slot decoded — a
-    /// diagnostic view over the same window `snapshot_for_slot` would slice.
+    /// Number of samples currently buffered. For diagnostics / tests.
+    pub fn buffered_samples(&self) -> usize {
+        self.ring.len()
+    }
+
+    /// The trailing `n` samples (a copy), or fewer if the buffer is short.
     pub fn buf_trailing(&self, n: usize) -> Vec<f32> {
-        let start = self.buf.len().saturating_sub(n);
-        self.buf[start..].to_vec()
+        self.ring.trailing(n)
     }
 
     /// Append a block of raw decimated `f32` audio (the demod's pre-AGC
     /// output), in arrival order. A `Vec` copy + cap trim. Never blocks on
     /// a decode.
     pub fn add_samples(&mut self, samples: &[f32]) {
-        if samples.is_empty() {
-            return;
-        }
-        self.buf.extend_from_slice(samples);
-        if self.buf.len() > FT4_BUFFER_CAP {
-            let drop = self.buf.len() - FT4_BUFFER_CAP;
-            self.buf.drain(..drop);
-        }
+        self.ring.push(samples);
     }
 
-    /// Snapshot the trailing [`FT4_SLOT_WINDOW_SAMPLES`] samples (a copy —
-    /// the demod thread may be appending while the caller holds the lock)
-    /// and the decode parameters, *marking* `slot_ms` as decoded. Returns
-    /// `None` if the slot was already decoded or the buffer is still short
-    /// of a full 7.5 s window.
-    ///
-    /// Returns the owned window (ready for [`decode_window`]) plus the
-    /// parameters to decode with. Call while holding the mutex, then decode
-    /// off-lock.
+    /// Snapshot the UTC-aligned [`FT4_SLOT_WINDOW_SAMPLES`] samples ending at
+    /// `slot_ms` (falling back to the trailing window for offline/synthetic
+    /// callers) and mark `slot_ms` as decoded.
     fn snapshot_for_slot(&mut self, slot_ms: u64) -> Option<(Vec<f32>, DecodeParams)> {
         if self.last_decoded_slot == slot_ms {
             return None;
         }
-        if self.buf.len() < FT4_SLOT_WINDOW_SAMPLES {
-            return None;
-        }
-        let start = self.buf.len() - FT4_SLOT_WINDOW_SAMPLES;
-        let window = self.buf[start..].to_vec();
+        let window = self.ring.snapshot_slot(slot_ms, FT4_SLOT_WINDOW_SAMPLES)?;
         self.last_decoded_slot = slot_ms;
         Some((window, self.params))
     }
@@ -372,7 +358,7 @@ fn decode_window(
     // [`super::audio_scale`] for the rationale; the one pass over the
     // window is a tiny fraction of the decode cost that follows.
     let mut window = window.to_vec();
-    let gain = crate::receiver::audio_scale::peak_normalize(&mut window);
+    let gain = crate::receiver::audio_scale::robust_normalize(&mut window);
     if std::env::var_os("HL2_DEBUG").is_some() {
         let db = if gain > 0.0 && gain.is_finite() {
             20.0 * gain.log10()
@@ -380,8 +366,8 @@ fn decode_window(
             0.0
         };
         eprintln!(
-            "[aud] ft4 slot={slot_ms} peaknorm={db:+.1} dB (peak→{:.3}, pre-AGC into decoder)",
-            crate::receiver::audio_scale::PEAK_TARGET
+            "[aud] ft4 slot={slot_ms} robustnorm={db:+.1} dB (p98→{:.3}, pre-AGC into decoder)",
+            crate::receiver::audio_scale::ROBUST_P98_TARGET
         );
     }
     let samples: Vec<i16> = window
@@ -395,7 +381,8 @@ fn decode_window(
         params.freq_max,
         params.sync_min,
         params.max_cand,
-    );
+    )
+    .sic_rounds(3);
     let out = req.decode();
     let mut msgs = Vec::with_capacity(out.results.len());
     for r in &out.results {
@@ -427,7 +414,7 @@ mod tests {
     fn window_caps_at_10s() {
         let mut d = Ft4Decoder::new();
         d.add_samples(&silence(12 * 12_000)); // 12 s — over the 10 s cap
-        assert_eq!(d.buf.len(), 10 * 12_000);
+        assert_eq!(d.buffered_samples(), 10 * 12_000);
     }
 
     #[test]
@@ -436,7 +423,7 @@ mod tests {
         let tap = Ft4Tap::from_shared(d.clone());
         tap.append(&[0.1, -0.2, 0.3, -0.4, 0.5, -0.6]);
         tap.append(&[1.0]);
-        let got = d.lock().unwrap().buf.clone();
+        let got = d.lock().unwrap().buf_trailing(16);
         assert_eq!(got, vec![0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 1.0]);
     }
 
@@ -526,6 +513,43 @@ mod tests {
             (first.freq_hz - 1_500.0).abs() < 4.0,
             "freq_hz {} should be ~1500 Hz",
             first.freq_hz
+        );
+    }
+
+    /// Overlapping FT4 signals separated by 15 Hz (inside the 83 Hz occupied
+    /// bandwidth) with a 15 dB amplitude ratio must both decode via
+    /// `.sic_rounds(3)`.
+    #[test]
+    fn overlapping_ft4_signals_both_decode_via_sic() {
+        use mfsk_core::ft4::encode::{message_to_tones, tones_to_f32};
+        use mfsk_core::msg::wsjt77::pack77;
+
+        let strong = tones_to_f32(
+            &message_to_tones(&pack77("CQ", "W1AW", "FN31").expect("pack")),
+            1_500.0,
+            0.5,
+        );
+        let weak = tones_to_f32(
+            &message_to_tones(&pack77("CQ", "K9XYZ", "EN52").expect("pack")),
+            1_515.0,
+            0.09,
+        );
+
+        let mut window = vec![0f32; FT4_SLOT_WINDOW_SAMPLES];
+        let off = 6_000usize;
+        for (i, (&s, &w)) in strong.iter().zip(weak.iter()).enumerate() {
+            if off + i < window.len() {
+                window[off + i] = s + w;
+            }
+        }
+        let msgs = decode_window(&window, 22_500, &DecodeParams::default()).expect("decode");
+        assert!(
+            msgs.iter().any(|m| m.text.contains("W1AW")),
+            "missing strong FT4 signal in {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m.text.contains("K9XYZ")),
+            "SIC failed to recover weak overlapping FT4 signal in {msgs:?}"
         );
     }
 }

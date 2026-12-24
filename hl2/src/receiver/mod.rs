@@ -27,18 +27,47 @@
 //! without touching the byte layout. The only seam that meets the wire is
 //! the abstract (not socket-specific) `BasebandSource`.
 
-/// Peak normalisation for the digital-mode decode windows (FT8/FT4/JS8).
-#[cfg(any(feature = "ft8", feature = "ft4", feature = "js8"))]
+/// Peak normalisation + sample-clock UTC slot ring for digital decoders.
+#[cfg(any(
+    feature = "ft8",
+    feature = "ft4",
+    feature = "js8",
+    feature = "wspr",
+    feature = "fst4",
+    feature = "q65"
+))]
 pub mod audio_scale;
 /// Auto-decode registry: which digital modes are present + their known freqs.
-#[cfg(any(feature = "ft8", feature = "ft4", feature = "js8"))]
+#[cfg(any(
+    feature = "ft8",
+    feature = "ft4",
+    feature = "js8",
+    feature = "wspr",
+    feature = "fst4",
+    feature = "q65"
+))]
 pub mod auto;
+/// Opt-in automatic AD9866 LNA gain controller (`no_std`-compatible).
+pub mod auto_lna;
 /// Bounded, drop-oldest complex I/Q ring the EP6 pump writes into (pump
 /// plumbing). `no_std`-capable (only `alloc` + `num-complex`); the
 /// multi-reader `Arc<Mutex<..>>` view is an additive `std`-only layer the
 /// fan-out hands out.
 #[cfg(feature = "dsp")]
 pub mod baseband_ring;
+/// Shared Overlap-Save FFT channelizer for multi-mode skimming.
+#[cfg(all(
+    feature = "std",
+    any(
+        feature = "ft8",
+        feature = "ft4",
+        feature = "js8",
+        feature = "wspr",
+        feature = "fst4",
+        feature = "q65"
+    )
+))]
+pub mod channelizer;
 /// Wideband CW skimmer (STFT detector + DeepCW neural decoder). `cw` feature
 /// (opt-in; links the AGPL-3.0-only `hl2-deepcw`).
 #[cfg(feature = "cw")]
@@ -48,6 +77,9 @@ pub mod demod;
 /// `Arc<Mutex<..>>` multi-reader view is an additive `std`-only layer.
 #[cfg(feature = "dsp")]
 pub mod fanout;
+/// FST4 slot decoder (`mfsk-core`). `fst4` feature.
+#[cfg(feature = "fst4")]
+pub mod fst4;
 /// FT4 slot decoder (`mfsk-core`). `ft4` feature.
 #[cfg(feature = "ft4")]
 pub mod ft4;
@@ -57,13 +89,18 @@ pub mod ft8;
 /// JS8Call decoder (`rustfft`). `js8` feature.
 #[cfg(feature = "js8")]
 pub mod js8;
+/// Q65 slot decoder (`mfsk-core`). `q65` feature.
+#[cfg(feature = "q65")]
+pub mod q65;
 pub mod sink;
 pub mod source;
-/// WSJT-family spot (PSK Reporter) extraction — the shared FT8/FT4 free-text
-/// grammar. (JS8 has its own varicode selector in `js8::decoder`.) Present
-/// iff a WSJT mode (FT8 or FT4) is enabled, since those need `hl2-common`.
-#[cfg(any(feature = "ft8", feature = "ft4"))]
+/// WSJT-family spot (PSK Reporter) extraction — the shared FT8/FT4/FST4/Q65
+/// free-text grammar.
+#[cfg(any(feature = "ft8", feature = "ft4", feature = "fst4", feature = "q65"))]
 pub mod spot;
+/// WSPR-2 slot decoder (`mfsk-core`). `wspr` feature.
+#[cfg(feature = "wspr")]
+pub mod wspr;
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -72,22 +109,55 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// Auto-decode registry + per-mode known-frequency tables (whichever modes are
 /// enabled; the API iterates `AUTO_MODES` to build slot decoders).
-#[cfg(any(feature = "ft8", feature = "ft4", feature = "js8"))]
+#[cfg(any(
+    feature = "ft8",
+    feature = "ft4",
+    feature = "js8",
+    feature = "wspr",
+    feature = "fst4",
+    feature = "q65"
+))]
 pub use auto::{AUTO_MODES, AutoMode};
+pub use auto_lna::{AutoLna, wideband_peak_dbfs};
 #[cfg(feature = "dsp")]
 pub use baseband_ring::{BASEBAND_RING_CAP, BasebandRing};
+#[cfg(all(
+    feature = "std",
+    any(
+        feature = "ft8",
+        feature = "ft4",
+        feature = "js8",
+        feature = "wspr",
+        feature = "fst4",
+        feature = "q65"
+    )
+))]
+pub use channelizer::{CHAN_OUT_RATE_HZ, ChannelSpec, FftChannelizer};
 pub use demod::AudioEngine;
 pub use demod::{
-    AmCore, AmDemodulator, DemodCore, Demodulator, F32Fir, F32FirState, IqBlock, Nco,
-    PolyphaseDecimator, RawSampleTap, SsbCore, SsbDemodulator, StandardDemod, make_demod,
+    AmCore, AmDemodulator, DemodCore, Demodulator, F32Fir, F32FirState, ImpulseBlanker, IqBlock,
+    Nco, PolyphaseDecimator, RawSampleTap, SsbCore, SsbDemodulator, StandardDemod, make_demod,
     make_demod_tap,
 };
-/// Digital-mode core (FT8/FT4/JS8 share one USB/12 kHz core), present only when
-/// at least one digital mode is enabled.
-#[cfg(any(feature = "ft8", feature = "ft4", feature = "js8"))]
+/// Digital-mode core (12 kHz Complex Weaver USB), present only when at least
+/// one digital mode is enabled.
+#[cfg(any(
+    feature = "ft8",
+    feature = "ft4",
+    feature = "js8",
+    feature = "wspr",
+    feature = "fst4",
+    feature = "q65"
+))]
 pub use demod::{DigitalCore, DigitalDemodulator};
 #[cfg(feature = "dsp")]
 pub use fanout::BasebandFanout;
+#[cfg(feature = "fst4")]
+pub use fst4::{
+    FST4_DEFAULT_SLOT_MS, FST4_SAMPLE_RATE_HZ, Fst4Decoder, Fst4Message, Fst4Period, Fst4Tap,
+    SharedDecoder as Fst4SharedDecoder, closed_slot_for as fst4_closed_slot_for,
+    decode_closed_slot as fst4_decode_closed_slot, shared as fst4_shared,
+};
 #[cfg(feature = "ft4")]
 pub use ft4::{
     FT4_SAMPLE_RATE_HZ, FT4_SLOT_MS, FT4_SLOT_WINDOW_SAMPLES, Ft4Decoder, Ft4Message, Ft4Tap,
@@ -103,6 +173,19 @@ pub use ft8::{
 pub use js8::decoder::{
     JS8_BUFFER_CAP, JS8_SAMPLE_RATE_HZ, JS8_SAMPLES_PER_SEC, Js8Decoder, Js8Message, Js8Tap,
     js8_step, shared as js8_shared,
+};
+#[cfg(feature = "q65")]
+pub use q65::{
+    Q65_DEFAULT_SLOT_MS, Q65_SAMPLE_RATE_HZ, Q65Decoded, Q65Decoder, Q65Period, Q65Tap,
+    SharedDecoder as Q65SharedDecoder, closed_slot_for as q65_closed_slot_for,
+    decode_closed_slot as q65_decode_closed_slot, shared as q65_shared,
+};
+#[cfg(feature = "wspr")]
+pub use wspr::{
+    SharedDecoder as WsprSharedDecoder, WSPR_SAMPLE_RATE_HZ, WSPR_SLOT_MS,
+    WSPR_SLOT_WINDOW_SAMPLES, WsprDecoded, WsprDecoder, WsprTap,
+    closed_slot_for as wspr_closed_slot_for, decode_closed_slot as wspr_decode_closed_slot,
+    shared as wspr_shared,
 };
 /// Shared FT4 decoder handle ([`Arc<Mutex<Ft4Decoder>>`]), held by both the
 /// demod tap and the API's decode task (cf. [`SharedDecoder`] for FT8).
@@ -171,6 +254,15 @@ pub enum Mode {
     /// ([`Ft4Decoder`]) on a 7.5 s slot. Requires the `ft4` feature.
     #[cfg(feature = "ft4")]
     Ft4,
+    /// WSPR-2: USB/12 kHz pipeline decoded on a 120 s slot. Requires `wspr`.
+    #[cfg(feature = "wspr")]
+    Wspr,
+    /// FST4: USB/12 kHz pipeline decoded on a 60 s slot. Requires `fst4`.
+    #[cfg(feature = "fst4")]
+    Fst4,
+    /// Q65: USB/12 kHz pipeline decoded on a 30 s slot. Requires `q65`.
+    #[cfg(feature = "q65")]
+    Q65,
 }
 
 impl Mode {
@@ -191,6 +283,12 @@ impl Mode {
             Mode::Js8 => 3_000,
             #[cfg(feature = "ft4")]
             Mode::Ft4 => 3_000,
+            #[cfg(feature = "wspr")]
+            Mode::Wspr => 3_000,
+            #[cfg(feature = "fst4")]
+            Mode::Fst4 => 3_000,
+            #[cfg(feature = "q65")]
+            Mode::Q65 => 3_000,
         }
     }
 
@@ -209,6 +307,12 @@ impl Mode {
             Mode::Js8 => Some(Sideband::Usb),
             #[cfg(feature = "ft4")]
             Mode::Ft4 => Some(Sideband::Usb),
+            #[cfg(feature = "wspr")]
+            Mode::Wspr => Some(Sideband::Usb),
+            #[cfg(feature = "fst4")]
+            Mode::Fst4 => Some(Sideband::Usb),
+            #[cfg(feature = "q65")]
+            Mode::Q65 => Some(Sideband::Usb),
         }
     }
 }

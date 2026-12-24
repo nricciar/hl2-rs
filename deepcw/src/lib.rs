@@ -33,7 +33,7 @@ mod morse;
 mod pool;
 mod spectrogram;
 
-pub use ctc::{BLANK, CHARS, CharSpan, Decoded, FrameSpan};
+pub use ctc::{BLANK, CHARS, CharSpan, Decoded, FrameSpan, beam_search, greedy};
 pub use model::{Decoder, Error, Window, preload};
 pub use morse::encode as morse_encode;
 pub use pool::{Job, Pool, Reply, shared_pool};
