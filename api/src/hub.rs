@@ -39,8 +39,8 @@ use hl2::receiver::{
 };
 use hl2::{DEFAULT_LNA_GAIN_DB, Hl2, Hl2Event, discover};
 use hl2_common::{
-    AutoMonitor, ClientCmd, DecodeLog, DiscoveryInfo, SampleFormat, ServerResponse, SharedState,
-    SpectrumSource, SpotSink, VrxCfg, VrxMode, VrxState,
+    AutoMonitor, Band, ClientCmd, DecodeLog, DiscoveryInfo, FilterBank, RadioConfig, SampleFormat,
+    ServerResponse, SharedState, SpectrumSource, SpotSink, VrxCfg, VrxMode, VrxState,
 };
 
 /// Map `hl2::receiver::AutoMode` (the auto-decode registry in `hl2`) to
@@ -195,6 +195,9 @@ struct Session {
     pub tuning: BTreeMap<u8, u32>,
     pub lna_gain_db: i8,
     pub oc_bits: u8,
+    /// The band row currently driving `oc_bits` (set by
+    /// [`Radio::apply_filters`]).
+    pub active_band: Option<Band>,
     pub device: DiscoveryInfo,
     /// Virtual receivers, one per (user, slot).
     vrx: std::collections::BTreeMap<(ClientId, u8), VrxTask>,
@@ -504,6 +507,8 @@ impl Session {
             speed_hz,
             lna_gain_db: self.lna_gain_db,
             oc_bits: self.oc_bits,
+            filter_bank: FilterBank::default(), // filled by `Radio::state_view`
+            active_band: self.active_band,
             spectrum_source: src.clone(),
             state_at,
             spectrum_center_hz: spectrum_center(&self.tuning, src),
@@ -628,6 +633,21 @@ fn slot_busy_msg(slot: u8, freq_hz: u32) -> String {
     )
 }
 
+/// The highest tuned frequency (Hz): the largest non-zero slot NCO or any
+/// `extra` absolute frequency (receivers, auto-decode targets). `None` when
+/// nothing is tuned.
+fn highest_tuned_hz(
+    tuning: &BTreeMap<u8, u32>,
+    extra: impl IntoIterator<Item = u32>,
+) -> Option<u32> {
+    tuning
+        .values()
+        .copied()
+        .chain(extra)
+        .filter(|&f| f != 0)
+        .max()
+}
+
 /// The state of a radio with no session (stopped / never started).
 fn idle_state(state_at: u64, src: &SpectrumSource, speed_hz: u32) -> SharedState {
     let mut st = SharedState::new(0);
@@ -693,6 +713,10 @@ pub struct Radio {
     /// threads hold a clone and follow it, see `follow_speed`) and the EP6
     /// spectrum span. Settable while stopped; used at the next Start.
     speed_hz: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Band → RX relay table used by [`Radio::apply_filters`] to pick the
+    /// open-collector mask from the highest tuned frequency. Survives Stop;
+    /// seeded by `Start { config }`, replaced by `SetFilterBank`.
+    filter_bank: std::sync::Arc<std::sync::Mutex<FilterBank>>,
 }
 
 impl Radio {
@@ -718,6 +742,7 @@ impl Radio {
             speed_hz: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
                 SharedState::DEFAULT_SPEED_HZ as u64,
             )),
+            filter_bank: std::sync::Arc::new(std::sync::Mutex::new(FilterBank::default())),
         }
     }
 
@@ -815,6 +840,7 @@ impl Radio {
             );
         }
         retire(drained);
+        self.apply_filters().await;
         self.state_rev
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = self.fanout.send(WsEvent::Changed);
@@ -847,6 +873,7 @@ impl Radio {
             ),
             None => (idle_state(rev, src, speed_hz), None),
         };
+        st.filter_bank = *self.filter_bank.lock().unwrap();
         st.radio = Some(self.addr.to_string());
         (st, ctrl)
     }
@@ -868,14 +895,17 @@ impl Radio {
             ClientCmd::Discover
             | ClientCmd::Select { .. }
             | ClientCmd::SetSpectrumSource { .. } => self.state_cmd(id).await,
-            ClientCmd::Start { initial_tuning } => self.start_cmd(id, initial_tuning).await,
+            ClientCmd::Start {
+                initial_tuning,
+                config,
+            } => self.start_cmd(id, initial_tuning, config).await,
             ClientCmd::Stop => self.stop_cmd(id).await,
             ClientCmd::Tune { slot, freq_hz } => self.tune_cmd(id, *slot, *freq_hz).await,
             ClientCmd::TuneVrx { slot, freq_hz } => {
                 self.tune_vrx_cmd(id, *slot, *freq_hz, client).await
             }
             ClientCmd::SetLnaGain { gain_db } => self.set_lna_gain_cmd(id, *gain_db).await,
-            ClientCmd::SetOcBits { oc_bits } => self.set_oc_bits_cmd(id, *oc_bits).await,
+            ClientCmd::SetFilterBank { bank } => self.set_filter_bank_cmd(id, bank).await,
             ClientCmd::SetSpeed { speed_hz } => self.set_speed_cmd(id, *speed_hz).await,
             ClientCmd::SetVrx { cfg } => self.set_vrx_cmd(id, cfg, client).await,
             ClientCmd::SetVrxMute { slot, muted } => {
@@ -894,8 +924,57 @@ impl Radio {
                 took.as_secs_f32()
             );
         }
+        // Anything that can move a tuned frequency (or the table itself)
+        // re-derives the filter relays.
+        if matches!(
+            cmd,
+            ClientCmd::Start { .. }
+                | ClientCmd::Tune { .. }
+                | ClientCmd::TuneVrx { .. }
+                | ClientCmd::SetVrx { .. }
+                | ClientCmd::SetVrxOff { .. }
+                | ClientCmd::AutoDecode { .. }
+                | ClientCmd::SetFilterBank { .. }
+        ) {
+            self.apply_filters().await;
+        }
         let _ = self.fanout.send(WsEvent::Changed);
         resp
+    }
+
+    /// Pick the RX open-collector relays from the filter table: the band of
+    /// the **highest** tuned frequency (any slot NCO, receiver or
+    /// auto-decode target) selects the row. Nothing tuned → all relays off.
+    /// Runs under the session lock so concurrent lanes can't apply a stale
+    /// mask after a newer one.
+    async fn apply_filters(&self) {
+        let bank = *self.filter_bank.lock().unwrap();
+        let mut guard = self.session.lock().await;
+        let Some(s) = guard.as_mut().filter(|s| s.started) else {
+            return;
+        };
+        let extra = s
+            .vrx
+            .iter()
+            .filter_map(|((_, slot), v)| {
+                let nco = *s.tuning.get(slot)? as i64;
+                u32::try_from(nco + v.state.offset_hz as i64).ok()
+            })
+            .chain(s.auto.values().flatten().map(|t| t.freq_hz))
+            .collect::<Vec<_>>();
+        let band = highest_tuned_hz(&s.tuning, extra).map(Band::for_freq);
+        let mask = band.map_or(0, |b| bank.rx_mask(b));
+        s.active_band = band;
+        if s.oc_bits != mask {
+            if std::env::var("HL2_DEBUG").is_ok() {
+                eprintln!(
+                    "[HUB] oc bits → 0x{mask:02x} ({})",
+                    band.map_or("none", Band::label)
+                );
+            }
+            s.ctrl.set_oc_bits(mask).await;
+            s.oc_bits = s.ctrl.oc_bits().await;
+        }
     }
 
     /// Snapshot the shared radio state (no per-user view). Command handlers
@@ -909,6 +988,7 @@ impl Radio {
         &self,
         id: u64,
         initial_tuning: &Option<BTreeMap<u8, u32>>,
+        config: &Option<RadioConfig>,
     ) -> ServerResponse {
         {
             let guard = self.session.lock().await;
@@ -919,6 +999,17 @@ impl Radio {
                     return ServerResponse::ok(id, &state);
                 }
             }
+        }
+
+        // The starting user's settings win: speed must be in place before
+        // `start_with_speed`, the table before `apply_filters`.
+        if let Some(cfg) = config {
+            let bits = hl2::protocol::speed_bits_for_khz(cfg.speed_hz / 1000);
+            self.speed_hz.store(
+                hz_for_speed_bits(bits) as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            *self.filter_bank.lock().unwrap() = cfg.filter_bank;
         }
 
         let (state0, _) = self.snapshot().await;
@@ -949,6 +1040,11 @@ impl Radio {
                         lg.push(device.clone());
                     }
                 }
+                if let Some(cfg) = config {
+                    if let Err(e) = ctrl.set_lna_gain(cfg.lna_gain_db).await {
+                        eprintln!("start: set LNA {} dB failed: {e}", cfg.lna_gain_db);
+                    }
+                }
                 let mut session = Session {
                     ctrl: ctrl.clone(),
                     started: true,
@@ -957,6 +1053,7 @@ impl Radio {
                     tuning: BTreeMap::new(),
                     lna_gain_db: ctrl.lna_gain().await,
                     oc_bits: ctrl.oc_bits().await,
+                    active_band: None,
                     device,
                     vrx: std::collections::BTreeMap::new(),
                     auto: std::collections::BTreeMap::new(),
@@ -1235,37 +1332,12 @@ impl Radio {
         ServerResponse::ok(id, &st)
     }
 
-    async fn set_oc_bits_cmd(&self, id: u64, oc_bits: u8) -> ServerResponse {
-        if std::env::var("HL2_DEBUG").is_ok() {
-            eprintln!("[HUB] set oc bits → 0x{oc_bits:02x}");
-        }
-        let ctrl = {
-            let guard = self.session.lock().await;
-            guard.as_ref().and_then(|s| {
-                if s.started {
-                    Some(s.ctrl.clone())
-                } else {
-                    None
-                }
-            })
-        };
-        let (state0, _) = self.snapshot().await;
-
-        match ctrl {
-            Some(c) => {
-                c.set_oc_bits(oc_bits).await;
-                let active = c.oc_bits().await;
-                {
-                    let mut guard = self.session.lock().await;
-                    if let Some(s) = guard.as_mut() {
-                        s.oc_bits = active;
-                    }
-                }
-                let (state, _) = self.snapshot().await;
-                ServerResponse::ok(id, &state)
-            }
-            None => ServerResponse::err(id, &state0, "HL2 not started"),
-        }
+    /// Replace the band → relay table (accepted while stopped; kept for the
+    /// next Start). `handle_cmd` re-applies the relays afterwards.
+    async fn set_filter_bank_cmd(&self, id: u64, bank: &FilterBank) -> ServerResponse {
+        *self.filter_bank.lock().unwrap() = *bank;
+        let (state, _) = self.snapshot().await;
+        ServerResponse::ok(id, &state)
     }
 
     /// Create / update / destroy the virtual receiver for one RX slot.
@@ -3177,6 +3249,27 @@ mod tests {
         assert!(!by_ip(2).in_service);
         assert!(by_ip(3).in_service && by_ip(3).is_sending);
         assert!(by_ip(4).in_service);
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    #[test]
+    fn highest_tuned_picks_max_nonzero() {
+        let mut t = BTreeMap::new();
+        assert_eq!(highest_tuned_hz(&t, []), None);
+        t.insert(1, 7_074_000);
+        t.insert(2, 0); // unset slot is ignored
+        assert_eq!(highest_tuned_hz(&t, []), Some(7_074_000));
+        t.insert(3, 14_074_000);
+        assert_eq!(highest_tuned_hz(&t, [7_100_000]), Some(14_074_000));
+        // A receiver offset above every NCO wins.
+        assert_eq!(highest_tuned_hz(&t, [14_160_000]), Some(14_160_000));
+        let band = highest_tuned_hz(&t, []).map(Band::for_freq);
+        assert_eq!(band, Some(Band::B20));
+        assert_eq!(FilterBank::default().rx_mask(band.unwrap()), 0x48);
     }
 }
 

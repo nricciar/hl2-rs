@@ -10,7 +10,7 @@ use yew::prelude::*;
 use crate::audio::Audio;
 use crate::canvas;
 use crate::client::{WsClient, parse_audio, parse_binary};
-use hl2_common::{CH_AUDIO, CH_WIDEBAND};
+use hl2_common::{Band, CH_AUDIO, CH_WIDEBAND, FilterBank, RadioConfig};
 
 /// The user's desired config for one RX slot's receiver.
 ///
@@ -200,6 +200,11 @@ fn client_id() -> String {
     ID.with(|s| s.clone())
 }
 
+/// `localStorage` keys for the radio settings (`RadioConfig` JSON): one per
+/// radio MAC, plus the last saved settings as the fallback for new radios.
+const RADIO_CFG_PREFIX: &str = "hl2.radio.";
+const RADIO_CFG_LAST: &str = "hl2.radio.last";
+
 fn load_client_id() -> String {
     const KEY: &str = "hl2.client";
     let valid = |v: &str| {
@@ -245,6 +250,12 @@ struct Shared {
     /// RX open-collector filter-bank relay mask (LSB-first: bit 0 = relay/F1 …
     /// bit 6 = relay/F7).
     oc_bits: RefCell<u8>,
+    /// The server's live band → relay table (`SharedState.filter_bank`).
+    filter_bank: RefCell<FilterBank>,
+    /// The band row currently driving the relays (`SharedState.active_band`).
+    active_band: RefCell<Option<Band>>,
+    /// The Radio settings dialog is open.
+    settings_open: RefCell<bool>,
     floor: RefCell<f64>,
     ceil: RefCell<f64>,
     /// `true` = the panadapter/waterfall dB scale is tracked automatically
@@ -339,6 +350,9 @@ impl Shared {
             adc_overload_events: RefCell::new(0),
             clip_base: RefCell::new(0),
             oc_bits: RefCell::new(0),
+            filter_bank: RefCell::new(FilterBank::default()),
+            active_band: RefCell::new(None),
+            settings_open: RefCell::new(false),
             floor: RefCell::new(-85.0),
             ceil: RefCell::new(-15.0),
             floor_auto: RefCell::new(true),
@@ -480,6 +494,8 @@ impl Shared {
             }
             *sh.adc_overload_events.borrow_mut() = events;
             *sh.oc_bits.borrow_mut() = resp.state.oc_bits;
+            *sh.filter_bank.borrow_mut() = resp.state.filter_bank;
+            *sh.active_band.borrow_mut() = resp.state.active_band;
             // Mirror the per-slot NCO map so the frequency heading can show
             // the currently selected source's tune (see `freq_for`).
             *sh.tuning.borrow_mut() = resp.state.tuning.clone();
@@ -798,11 +814,102 @@ impl Shared {
         }
     }
 
-    fn send_oc_bits(sh: &Rc<Self>, oc_bits: u8) {
-        let msg = format!(r#"{{"id":6,"cmd":"setocbits","data":{{"oc_bits":{oc_bits}}}}}"#);
+    /// Replace the server's band → relay table; it re-derives the relays.
+    fn send_filter_bank(sh: &Rc<Self>, bank: &FilterBank) {
+        let bank = serde_json::to_string(bank).unwrap_or_default();
+        let msg = format!(r#"{{"id":6,"cmd":"setfilterbank","data":{{"bank":{bank}}}}}"#);
         if let Some(c) = sh.client.borrow().as_ref() {
             let _ = c.send_text(&msg);
         }
+    }
+
+    /// `localStorage` key for the selected radio's settings: per MAC, so
+    /// each radio keeps its own filter board's table. `None` when the radio
+    /// isn't in the discovery list (then only the "last used" key applies).
+    fn radio_cfg_key(&self) -> Option<String> {
+        let ip = self.active_device.borrow().clone()?;
+        let devs = self.devices.borrow();
+        let d = devs.iter().find(|d| dev_ip(d) == ip)?;
+        let mac: String = d.mac.iter().map(|b| format!("{b:02x}")).collect();
+        Some(format!("{RADIO_CFG_PREFIX}{mac}"))
+    }
+
+    /// This browser's saved settings for the selected radio (what `Start`
+    /// applies): per-radio key, else the last saved settings, else defaults.
+    fn stored_cfg(&self) -> RadioConfig {
+        let Some(st) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) else {
+            return RadioConfig::default();
+        };
+        let read = |k: &str| {
+            st.get_item(k)
+                .ok()
+                .flatten()
+                .and_then(|v| serde_json::from_str::<RadioConfig>(&v).ok())
+        };
+        self.radio_cfg_key()
+            .and_then(|k| read(&k))
+            .or_else(|| read(RADIO_CFG_LAST))
+            .unwrap_or_default()
+    }
+
+    fn save_cfg(&self, cfg: &RadioConfig) {
+        let Some(st) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) else {
+            return;
+        };
+        let Ok(v) = serde_json::to_string(cfg) else {
+            return;
+        };
+        if let Some(k) = self.radio_cfg_key() {
+            let _ = st.set_item(&k, &v);
+        }
+        let _ = st.set_item(RADIO_CFG_LAST, &v);
+    }
+
+    /// The settings the dialog shows: the radio's live values while it runs,
+    /// otherwise this browser's saved ones (applied at the next Start).
+    fn view_cfg(&self) -> RadioConfig {
+        if *self.started.borrow() {
+            RadioConfig {
+                speed_hz: *self.speed_hz.borrow(),
+                lna_gain_db: *self.lna.borrow(),
+                filter_bank: *self.filter_bank.borrow(),
+            }
+        } else {
+            self.stored_cfg()
+        }
+    }
+
+    /// Change a setting from the dialog: saved in this browser and, while
+    /// the radio runs, pushed to it (any user may override the live value).
+    fn edit_cfg(sh: &Rc<Self>, f: impl FnOnce(&mut RadioConfig)) {
+        let before = sh.view_cfg();
+        let mut cfg = before;
+        f(&mut cfg);
+        sh.save_cfg(&cfg);
+        if *sh.started.borrow() {
+            if cfg.lna_gain_db != before.lna_gain_db {
+                *sh.lna.borrow_mut() = cfg.lna_gain_db;
+                // New gain → new clip-hold window.
+                Shared::reset_clip_hold(sh);
+                Shared::send_lna(sh, cfg.lna_gain_db);
+            }
+            if cfg.speed_hz != before.speed_hz {
+                *sh.speed_hz.borrow_mut() = cfg.speed_hz;
+                Shared::send_speed(sh, cfg.speed_hz);
+            }
+            if cfg.filter_bank != before.filter_bank {
+                *sh.filter_bank.borrow_mut() = cfg.filter_bank;
+                Shared::send_filter_bank(sh, &cfg.filter_bank);
+            }
+        }
+        sh.notify();
+    }
+
+    /// `start` carrying this browser's saved settings: whoever turns the
+    /// radio on configures it.
+    fn start_msg(&self) -> String {
+        let cfg = serde_json::to_string(&self.stored_cfg()).unwrap_or_else(|_| "null".into());
+        format!(r#"{{"id":2,"cmd":"start","data":{{"initial_tuning":null,"config":{cfg}}}}}"#)
     }
 
     fn send_lna(sh: &Rc<Self>, gain_db: i8) {
@@ -1318,47 +1425,184 @@ fn step_and_send(sh: &Rc<Shared>, f: impl Fn(u32) -> u32) {
     sh.notify();
 }
 
-fn oc_box_row(current: u8, sh: Rc<Shared>) -> Html {
+/// One J16 pin of the filter table as a compact toggle chip (same look as
+/// the old F1…F7 relay chips). Pin N (1-based) is bit N−1 of the mask.
+fn pin_chip(
+    pin: u8,
+    on: bool,
+    disabled: bool,
+    title: String,
+    onclick: Callback<MouseEvent>,
+) -> Html {
+    let class = match (on, disabled) {
+        (true, false) => "ochip pin on",
+        (false, false) => "ochip pin",
+        (true, true) => "ochip pin on disabled",
+        (false, true) => "ochip pin disabled",
+    };
     html! {
-        <div class="oc-toggles">
-            {(0..7u8)
-                .map(|i| oc_box(i, current, sh.clone()))
-                .collect::<Html>()}
-        </div>
+        <button type="button" {class} {title} {disabled} aria-pressed={on.to_string()} {onclick}>
+            {pin.to_string()}
+        </button>
     }
 }
 
-/// One RX filter-bank relay (F1…F7) as a compact toggle. Relay N (1-based)
-/// drives bit (N−1) of the open-collector mask. Toggling it independently
-/// sets/clears that bit and re-sends the whole mask; the server re-asserts
-/// the mask in every keep-alive and echoes it back so all tabs converge.
-fn oc_box(bit: u8, current: u8, sh: Rc<Shared>) -> Html {
-    let mask_bit = 1u8 << bit;
-    let checked = current & mask_bit != 0;
-    let relay = (bit + 1).to_string();
-    let sh_clone = sh.clone();
+/// The Radio settings dialog: LNA, DDC speed and the band → filter table
+/// (RX pins live; TX pins shown but disabled until TX exists).
+fn radio_settings(sh: Rc<Shared>, speed_sel: NodeRef, dialog_ref: NodeRef) -> Html {
+    let cfg = sh.view_cfg();
+    let started = *sh.started.borrow();
+    let active_band = if started {
+        *sh.active_band.borrow()
+    } else {
+        None
+    };
+    let lna_pct = ((cfg.lna_gain_db as f32) + 12.0) / 60.0 * 100.0;
+    let close = {
+        let sh = sh.clone();
+        Callback::from(move |_: MouseEvent| {
+            *sh.settings_open.borrow_mut() = false;
+            sh.notify();
+        })
+    };
+    let on_key = {
+        let sh = sh.clone();
+        Callback::from(move |e: KeyboardEvent| {
+            if e.key() == "Escape" {
+                *sh.settings_open.borrow_mut() = false;
+                sh.notify();
+            }
+        })
+    };
+    let sh_lna = sh.clone();
+    let sh_speed = sh.clone();
+    let sh_reset = sh.clone();
+    let rows = Band::ALL
+        .iter()
+        .map(|&band| {
+            let i = band.index();
+            let rx = cfg.filter_bank.rx[i];
+            let tx = cfg.filter_bank.tx[i];
+            let rx_chips = (0..7u8)
+                .map(|bit| {
+                    let sh = sh.clone();
+                    let pin = bit + 1;
+                    pin_chip(
+                        pin,
+                        rx & (1 << bit) != 0,
+                        false,
+                        format!("{} RX: J16 pin {pin}", band.label()),
+                        Callback::from(move |_| {
+                            Shared::edit_cfg(&sh, |c| c.filter_bank.rx[i] ^= 1 << bit);
+                        }),
+                    )
+                })
+                .collect::<Html>();
+            let tx_chips = (0..7u8)
+                .map(|bit| {
+                    pin_chip(
+                        bit + 1,
+                        tx & (1 << bit) != 0,
+                        true,
+                        "TX not supported yet".to_string(),
+                        Callback::noop(),
+                    )
+                })
+                .collect::<Html>();
+            let active = active_band == Some(band);
+            html! {
+                <tr class={if active { "fb-row active" } else { "fb-row" }}>
+                    <th scope="row" class="fb-band"
+                        title={if active { "Driving the filter relays now (highest tuned frequency)" } else { "" }}>
+                        {band.label()}
+                        {if active { html! { <span class="fb-live">{"LIVE"}</span> } } else { Html::default() }}
+                    </th>
+                    <td class="fb-cell"><div class="fb-pins">{rx_chips}</div></td>
+                    <td class="fb-cell fb-tx"><div class="fb-pins">{tx_chips}</div></td>
+                </tr>
+            }
+        })
+        .collect::<Html>();
+
     html! {
-        <label class={if checked { "ochip on" } else { "ochip" }} title={format!("filter bank relay F{relay}")}>
-            <input
-                type="checkbox"
-                checked={checked}
-                onchange={Callback::from(move |e: web_sys::Event| {
-                    if let Some(dom) = e.target() {
-                        if let Ok(cx) = dom.dyn_into::<HtmlInputElement>() {
-                            let new_mask = if cx.checked() {
-                                *sh_clone.oc_bits.borrow() | mask_bit
-                            } else {
-                                *sh_clone.oc_bits.borrow() & !mask_bit
-                            };
-                            *sh_clone.oc_bits.borrow_mut() = new_mask;
-                            Shared::send_oc_bits(&sh_clone, new_mask);
-                            sh_clone.notify();
-                        }
-                    }
-                })}
-            />
-            {"F"}{relay}
-        </label>
+        <div class="settings-backdrop" onclick={close.clone()}>
+            <div class="settings-dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title"
+                tabindex="-1" ref={dialog_ref}
+                onkeydown={on_key}
+                onclick={Callback::from(|e: MouseEvent| e.stop_propagation())}>
+                <div class="settings-head">
+                    <h2 id="settings-title">{"Radio settings"}</h2>
+                    <span class="settings-note">
+                        {if started { "Live: changes apply to the radio for everyone and are saved in this browser." }
+                         else { "Radio off: saved in this browser and applied when you turn the radio on." }}
+                    </span>
+                    <button type="button" class="settings-close" aria-label="Close" onclick={close}>{"✕"}</button>
+                </div>
+
+                <section class="settings-section">
+                    <h3>{"Receive"}</h3>
+                    <div class="fpanel-block">
+                        <span class="fpanel-label">{"LNA"}</span>
+                        <input type="range" min="-12" max="48" step="1"
+                            value={cfg.lna_gain_db.to_string()}
+                            style={format!("--fill: {}%", lna_pct)}
+                            class="lna-slider"
+                            aria-label="LNA gain (dB)"
+                            oninput={Callback::from(move |e: web_sys::InputEvent| {
+                                if let Some(inp) = e.target_dyn_into::<HtmlInputElement>() {
+                                    let v: i8 = inp.value().parse::<i8>().unwrap_or(6).clamp(-12, 48);
+                                    Shared::edit_cfg(&sh_lna, |c| c.lna_gain_db = v);
+                                }
+                            })}/>
+                        <span class="lna-val">{format!("{:+} dB", cfg.lna_gain_db)}</span>
+                    </div>
+                    <div class="fpanel-block">
+                        <span class="fpanel-label">{"DDC speed"}</span>
+                        // Value set after each render by `sync_select`.
+                        <select
+                            ref={speed_sel}
+                            aria-label="Per-receiver DDC decode speed"
+                            onchange={Callback::from(move |e: web_sys::Event| {
+                                if let Some(sel) = e.target_dyn_into::<HtmlSelectElement>() {
+                                    let v: u32 = sel.value().parse::<u32>().unwrap_or(192000);
+                                    Shared::edit_cfg(&sh_speed, |c| c.speed_hz = v);
+                                }
+                            })}>
+                            <option value="48000">{"48 kHz"}</option>
+                            <option value="96000">{"96 kHz"}</option>
+                            <option value="192000">{"192 kHz"}</option>
+                            <option value="384000">{"384 kHz"}</option>
+                        </select>
+                    </div>
+                </section>
+
+                <section class="settings-section">
+                    <h3>{"Filter bank"}</h3>
+                    <p class="settings-help">
+                        {"The relays follow the band of the highest frequency any receiver is tuned to. Frequencies between bands use the next band up."}
+                    </p>
+                    <table class="fb-table">
+                        <thead>
+                            <tr>
+                                <th scope="col">{"Band"}</th>
+                                <th scope="col">{"J16 receive pins"}</th>
+                                <th scope="col" class="fb-tx">{"J16 transmit pins"}</th>
+                            </tr>
+                        </thead>
+                        <tbody>{rows}</tbody>
+                    </table>
+                    <div class="settings-actions">
+                        <button type="button" class="btn btn-sm btn-outline-secondary"
+                            title="Restore the default filter table"
+                            onclick={Callback::from(move |_| {
+                                Shared::edit_cfg(&sh_reset, |c| c.filter_bank = FilterBank::default());
+                            })}>
+                            {"Reset filters to defaults"}
+                        </button>
+                    </div>
+                </section>
+            </div>
+        </div>
     }
 }
 
@@ -1671,9 +1915,23 @@ pub fn app() -> Html {
         let mode_sel = mode_sel.clone();
         let sh = sh.clone();
         use_effect(move || {
-            sync_select(&speed_sel, &sh.speed_hz.borrow().to_string());
+            sync_select(&speed_sel, &sh.view_cfg().speed_hz.to_string());
             let slot = *sh.vrx_slot.borrow();
             sync_select(&mode_sel, sh.cfg_for(slot).mode.as_str());
+        });
+    }
+
+    // Focus the settings dialog when it opens so Esc closes it.
+    let dialog_ref = use_node_ref();
+    {
+        let dialog_ref = dialog_ref.clone();
+        let open = *sh.settings_open.borrow();
+        use_effect_with(open, move |open| {
+            if *open {
+                if let Some(el) = dialog_ref.cast::<web_sys::HtmlElement>() {
+                    let _ = el.focus();
+                }
+            }
         });
     }
 
@@ -1709,14 +1967,13 @@ pub fn app() -> Html {
     let sh7 = sh.clone();
     let sh8 = sh.clone();
     let sh10 = sh.clone();
-    let sh12 = sh.clone();
     let sh13 = sh.clone();
     let sh14 = sh.clone();
     let sh15 = sh.clone();
     let sh16 = sh.clone();
     let sh17 = sh.clone();
     let sh18 = sh.clone();
-    let sh30 = sh.clone();
+    let sh_gear = sh.clone();
     let sh19 = sh.clone();
     let sh21 = sh.clone();
     let sh29 = sh.clone();
@@ -1907,18 +2164,6 @@ pub fn app() -> Html {
         Html::default()
     };
 
-    // The RX filter-bank relay checkboxes. Relay N (1-based) drives bit
-    // (N-1) of the open-collector mask. Each box independently toggles its own
-    // bit and sends a `setocbits` command; the server re-asserts the resulting
-    // mask in every subsequent keep-alive (≤40 ms) and echoes it back in the
-    // shared state
-    let oc_cur = *sh12.oc_bits.borrow();
-    let oc_row: Html = oc_box_row(oc_cur, sh12.clone());
-    // Current LNA gain (dB), mirrored from the server — value for the slider
-    // and the dB readout.
-    let lna_cur: i8 = *sh10.lna.borrow();
-    // LNA slider fill position (−12…48 → 0…100 %) for the gradient track.
-    let lna_pct = ((lna_cur as f32) + 12.0) / 60.0 * 100.0;
     let clips = sh10
         .adc_overload_events
         .borrow()
@@ -1957,6 +2202,11 @@ pub fn app() -> Html {
 
     html! {
             <div class={format!("app{offline_class}")}>
+                {if *sh.settings_open.borrow() {
+                    radio_settings(sh.clone(), speed_sel.clone(), dialog_ref.clone())
+                } else {
+                    Html::default()
+                }}
                 <div class="headrow">
                     <h1>{"Hermes Lite 2"}
                         <span id="notifications">
@@ -2045,7 +2295,7 @@ pub fn app() -> Html {
                              let on = cx.checked();
                              if let Some(c) = sh2.client.borrow().as_ref() {
                                  let msg = if on {
-                                     r#"{"id":2,"cmd":"start","data":{"initial_tuning":null}}"#.to_string()
+                                     sh2.start_msg()
                                  } else {
                                      r#"{"id":3,"cmd":"stop"}"#.to_string()
                                  };
@@ -2059,6 +2309,15 @@ pub fn app() -> Html {
                  })} />
         </div>
         <label for="site_state" class="form-check-label">{ "on" }</label>
+        <button type="button" class="gear-btn ms-3" title="Radio settings"
+            aria-label="Radio settings"
+            onclick={Callback::from(move |_| {
+                let open = !*sh_gear.settings_open.borrow();
+                *sh_gear.settings_open.borrow_mut() = open;
+                sh_gear.notify();
+            })}>
+            {"⚙"}
+        </button>
     </div>
                     </div>
 
@@ -2068,6 +2327,7 @@ pub fn app() -> Html {
                   <div class="controls-grid">
                       <div class="col-left">
                            {freq_stepper(sh.clone(), freq, started, sh.spectrum_source.borrow().is_none())}
+                      </div>
 
                            // EP4 has no virtual receiver / audio, so the
                            // mode / BW / gain / volume controls don't apply and
@@ -2200,89 +2460,7 @@ pub fn app() -> Html {
                         </button>
                       </div>
                   </div>
-                      </div>
                       <div class="col-right">
-                          <div class={if online && started { "fpanel" } else { "fpanel idle" }}>
-                              <div class="fpanel-block">
-                                  <span class="fpanel-label">{"RX filter bank"}</span>
-                                  {oc_row}
-                              </div>
-                              <div class="fpanel-sep"></div>
-                              <div class="fpanel-block">
-                                  <span class="fpanel-label">{"LNA"}</span>
-                                  <input type="range" min="-12" max="48" step="1"
-                                      value={lna_cur.to_string()}
-                                      style={format!("--fill: {}%", lna_pct)}
-                                      class="lna-slider"
-                                      aria-label="LNA gain (dB)"
-                                      oninput={Callback::from(move |e: web_sys::InputEvent| {
-                                          if let Some(inp) = e.target_dyn_into::<HtmlInputElement>() {
-                                              let v: i8 = inp.value().parse::<i8>().unwrap_or(6).clamp(-12, 48);
-                                              *sh10.lna.borrow_mut() = v;
-                                              // New gain → new clip-hold window.
-                                              Shared::reset_clip_hold(&sh10);
-                                              if *sh10.started.borrow() {
-                                                  Shared::send_lna(&sh10, v);
-                                              }
-                                          }
-                                          sh10.notify();
-                                      })}/>
-                                   <span class="lna-val">{format!("{:+} dB", lna_cur)}</span>
-                               </div>
-                               <div class="fpanel-sep"></div>
-                               <div class="fpanel-block">
-                                   <span class="fpanel-label">{"DDC speed"}</span>
-                                   // Value set after each render by `sync_select`
-                                   // (see the top of `app`), not `value=`/`selected=`.
-                                   <select
-                                       ref={speed_sel.clone()}
-                                       aria-label="Per-receiver DDC decode speed"
-                                       onchange={Callback::from(move |e: web_sys::Event| {
-                                           if let Some(sel) = e.target_dyn_into::<HtmlSelectElement>() {
-                                               let v: u32 = sel.value().parse::<u32>().unwrap_or(192000);
-                                               // Sent even while stopped; the server
-                                               // stores it for the next Start.
-                                               *sh30.speed_hz.borrow_mut() = v;
-                                               Shared::send_speed(&sh30, v);
-                                               sh30.notify();
-                                           }
-                                       })}>
-                                       <option value="48000">{"48 kHz"}</option>
-                                       <option value="96000">{"96 kHz"}</option>
-                                       <option value="192000">{"192 kHz"}</option>
-                                       <option value="384000">{"384 kHz"}</option>
-                                   </select>
-                               </div>
-                               <div class="fpanel-sep"></div>
-                               <div class="fpanel-block">
-                                   <span class="fpanel-label">{"Radio"}</span>
-                                   // Clip hold: latches red with a count of ADC
-                                   // overload events until clicked or the LNA
-                                   // gain changes.
-                                   <button type="button"
-                                       class={if clips > 0 { "hw-badge err" } else { "hw-badge ok" }}
-                                       title="ADC overloads since you last cleared this (click) or changed the LNA gain"
-                                       onclick={Callback::from(move |_| {
-                                           Shared::reset_clip_hold(&sh_clip);
-                                           sh_clip.notify();
-                                       })}>
-                                       {if clips > 0 { format!("CLIP ×{clips}") } else { "ADC OK".to_string() }}
-                                   </button>
-                                   // 55 °C is a soft "running warm" threshold, not
-                                   // a hardware limit.
-                                   <span class={match temperature_c {
-                                           Some(t) if t >= 55.0 => "lna-val hw-warn",
-                                           _ => "lna-val",
-                                       }}
-                                       title="Board temperature">
-                                       {match temperature_c {
-                                           Some(t) => format!("{t:.0} °C"),
-                                           None => "-- °C".to_string(),
-                                       }}
-                                   </span>
-                               </div>
-                           </div>
-
                             // S-meter / SWR gauge — driven by the *virtual
                             // receiver's* signal level + noise floor, so it has
                             // no meaning on EP4 (no receiver, no audio). Hide
@@ -2324,7 +2502,35 @@ pub fn app() -> Html {
                         // Auto decode on its own row so a long monitor list
                         // (3 modes x multiple bands) can't wrap the Floor/Ceil
                         // inputs onto a different line from the Auto scale box.
-                         <div class="row autodecode-row">{auto_row.clone()}</div>
+                         <div class="row autodecode-row">
+                           <div class="autodecode-main">{auto_row.clone()}</div>
+                           // Radio health, always visible: ADC clip hold
+                           // (latches red with a count of overload events
+                           // until clicked or the LNA gain changes) + board
+                           // temperature (55 °C is a soft "running warm"
+                           // threshold, not a hardware limit).
+                           <div class="hw-status">
+                               <span class={match temperature_c {
+                                       Some(t) if t >= 55.0 => "lna-val hw-warn",
+                                       _ => "lna-val",
+                                   }}
+                                   title="Board temperature">
+                                   {match temperature_c {
+                                       Some(t) => format!("{t:.0} °C"),
+                                       None => "-- °C".to_string(),
+                                   }}
+                               </span>
+                               <button type="button"
+                                   class={if clips > 0 { "hw-badge err" } else { "hw-badge ok" }}
+                                   title="ADC overloads since you last cleared this (click) or changed the LNA gain"
+                                   onclick={Callback::from(move |_| {
+                                       Shared::reset_clip_hold(&sh_clip);
+                                       sh_clip.notify();
+                                   })}>
+                                   {if clips > 0 { format!("CLIP ×{clips}") } else { "ADC OK".to_string() }}
+                               </button>
+                           </div>
+                         </div>
                          <div class="row scale-row">
                            <label class="autobox">
                              <input
