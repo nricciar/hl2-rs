@@ -51,87 +51,16 @@
 //!
 //! This module is pure + allocation-free: [`compute_s_meter`] reads a `u16`
 //! magnitude array plus the passband span and returns `(level_db,
-//! floor_db)`. No `f32`, no state. The caller (the `run_spectral` loop in
-//! `hub.rs`) invokes it per FFT frame when the displayed source is an
-//! active EP6 slot, and pushes the result into a [`MeterState`] that
-//! `Session::shared_state` picks up lock-free.
+//! floor_db)`. No `f32`, no state. The caller (each WebSocket connection,
+//! `ws.rs::View::meter`) invokes it per forwarded EP6 frame for *that
+//! user's* receiver on the displayed slot and stores the result in its view;
+//! the connection's rendered `SharedState` carries it.
 //!
 //! The demod's pre-AGC `RawSampleTap` seam still carries the FT8/JS8/FT4
 //! decoders in the same frame, exactly as before (see §16.3a / §16.3c).
 //! The S-meter no longer hangs off that seam — it is a *consumer of the
 //! spectrum stream*, which is the single correct source of the band floor
 //! for every mode.
-
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// A published S-meter reading: the currently-displayed slot together with
-/// its level + floor (dB relative to full-scale). Both values are stored as
-/// IEEE-754 bit patterns of `f64` in `AtomicU64` so `Session::shared_state`
-/// can read them lock-free on any command path (`welcome`, `get_state`,
-/// the ~100 ms `run_levels` re-broadcast).
-///
-/// * `slot` is the EP6 RX whose EP6 baseband we're displaying (1-based).
-///   `0` = "no active slot / EP4 wideband", the meter is idle.
-/// * `level` is the *peak* spectral magnitude inside the passband, dB.
-/// * `floor` is the *band noise floor* (25th percentile of the whole
-///   display), dB. `level − floor` is the S margin.
-///
-/// Both level and floor default to `-120` dB. The UI treats non-finite
-/// (or `-120`) as "silent — gauge at its bottom".
-#[derive(Debug)]
-pub struct MeterState {
-    slot: AtomicU64,
-    level: AtomicU64,
-    floor: AtomicU64,
-}
-
-const NEGATIVE_120_BITS: u64 = (-120.0f64).to_bits();
-
-impl MeterState {
-    pub fn new() -> Self {
-        Self {
-            slot: AtomicU64::new(0),
-            level: AtomicU64::new(NEGATIVE_120_BITS),
-            floor: AtomicU64::new(NEGATIVE_120_BITS),
-        }
-    }
-
-    /// Publish a fresh reading for `slot`. `level_db` / `floor_db` should
-    /// already be in dB relative to full scale (see [`compute_s_meter`]).
-    /// A `slot` of `0` invalidates the reading (slot = "none").
-    pub fn set(&self, slot: u8, level_db: f64, floor_db: f64) {
-        self.slot.store(slot as u64, Ordering::Relaxed);
-        self.level.store(level_db.to_bits(), Ordering::Relaxed);
-        self.floor.store(floor_db.to_bits(), Ordering::Relaxed);
-    }
-
-    /// Lock-free read for `Session::shared_state`. Returns `(slot,
-    /// level_db, floor_db)`. A `slot` of `0` means the display is not an
-    /// EP6 slot — the caller should not include the slot in
-    /// `vrx_levels` / `vrx_floors`.
-    pub fn read(&self) -> (u8, f64, f64) {
-        let slot = self.slot.load(Ordering::Relaxed) as u8;
-        let lev = f64::from_bits(self.level.load(Ordering::Relaxed));
-        let fl = f64::from_bits(self.floor.load(Ordering::Relaxed));
-        let lev = if lev.is_finite() && lev > -140.0 {
-            lev
-        } else {
-            -120.0
-        };
-        let fl = if fl.is_finite() && fl > -140.0 {
-            fl
-        } else {
-            -120.0
-        };
-        (slot, lev, fl)
-    }
-}
-
-impl Default for MeterState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 /// Convert a u16 magnitude to dB relative to full scale (65_535).
 /// A zero magnitude maps to `−120 dB` (a "silent bin").
@@ -150,9 +79,8 @@ fn mag_to_db(m: u16) -> f64 {
 /// (`canvas::draw_vrx_passband`) rather than assuming everything is centred
 /// on the tune.
 ///
-/// Round-trips to `u32` for atomic storage in `hub.rs`; the hub stores the
-/// *shape* (not the wire mode's disc), so this enum is the single source of
-/// truth for "which side of the tune is the passband on".
+/// The single source of truth for "which side of the tune is the passband
+/// on".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PassbandShape {
     /// Passband is `[centre, centre + bw]`: USB voice, and the digital modes
@@ -162,27 +90,6 @@ pub enum PassbandShape {
     Lower,
     /// Passband is `[centre − bw, centre + bw]`: AM (DSB-FC), FM, NFM (both).
     Centered,
-}
-
-impl PassbandShape {
-    /// Stable on-wire `u32` (used to store in the hub's `AtomicU32`).
-    pub const fn as_u32(self) -> u32 {
-        match self {
-            PassbandShape::Upper => 1,
-            PassbandShape::Lower => 2,
-            PassbandShape::Centered => 3,
-        }
-    }
-    /// Reconstruct from a stored `u32`. Unknown values fall back to
-    /// [`PassbandShape::Centered`] (symmetric — the most conservative
-    /// reading for an unrecognised mode).
-    pub const fn from_u32(v: u32) -> Self {
-        match v {
-            1 => PassbandShape::Upper,
-            2 => PassbandShape::Lower,
-            _ => PassbandShape::Centered,
-        }
-    }
 }
 
 /// Map a wire receiver mode to its [`PassbandShape`] — the *single* place
