@@ -1,6 +1,12 @@
-//! The `RadioHub` is Rocket's shared `State` — the single owner of the HL2
-//! session. `Hl2` is `Arc`-based inside, so the hub is what lets many
-//! websocket clients drive one physical radio.
+//! The `RadioHub` is Rocket's shared `State`: the manager of every HL2 the
+//! server knows about. Each radio is a [`Radio`] that owns its own HL2 session,
+//! spectrum pipeline and receivers. Several radios can run at once. A
+//! WebSocket connection *views* one radio (see `ClientCmd::Select`), and
+//! switching which radio a connection views never stops anything: a started
+//! radio keeps running until someone sends it `Stop`.
+//!
+//! `Hl2` is `Arc`-based inside, so a `Radio` is what lets many websocket
+//! clients drive one physical radio.
 //!
 //! # Roles
 //! * **Lazily start** the radio (ensure-running) on first `Start`.
@@ -50,22 +56,44 @@ fn auto_to_vrx_mode(m: AutoMode) -> VrxMode {
     }
 }
 
+/// A user (one browser): the `?client=` id its connections present. All of
+/// a user's tabs share its virtual receivers.
+pub type ClientId = std::sync::Arc<str>;
+
+/// Number of spectrum sources a radio can compute: index 0 = EP4 wideband,
+/// 1..=4 = EP6 RX1..RX4 (see [`src_key`]).
+pub const SPECTRUM_SOURCES: usize = 5;
+
+/// Index of a spectrum source in a radio's demand table / frame tags.
+pub fn src_key(src: &SpectrumSource) -> usize {
+    match src {
+        SpectrumSource::Ep4 => 0,
+        SpectrumSource::Ep6 { slot } => (*slot).clamp(1, (SPECTRUM_SOURCES - 1) as u8) as usize,
+    }
+}
+
 /// One fan-out event as delivered to a single websocket subscriber.
 #[derive(Debug, Clone)]
 pub enum WsEvent {
-    /// A JSON response / status snapshot.
-    Json(ServerResponse),
-    /// A wideband spectrum frame (server → client binary channel).
-    Wideband { seq: u32, mags: Vec<u16> },
-    /// A post-demod audio frame from one virtual receiver (server → client
-    /// binary channel on `CH_AUDIO`). `samples` are `i16` mono at `rate_hz`,
-    /// demodulated from the RX slot `slot`. Several receivers' audio share
-    /// the channel; the client routes each block by `slot`.
+    /// The radio's state changed: every connection viewing it re-renders its
+    /// own (per-user) `SharedState` and sends it.
+    Changed,
+    /// A spectrum frame for source `src` (see [`src_key`]). Connections
+    /// forward only frames for the source they display.
+    Wideband {
+        src: u8,
+        mags: std::sync::Arc<Vec<u16>>,
+    },
+    /// A post-demod audio frame from one user's virtual receiver (server →
+    /// client binary channel on `CH_AUDIO`). `samples` are `i16` mono at
+    /// `rate_hz`, demodulated from RX slot `slot`. Forwarded only to the
+    /// connections of `owner`.
     Audio {
+        owner: ClientId,
         slot: u8,
         seq: u32,
         rate_hz: u16,
-        samples: Vec<i16>,
+        samples: std::sync::Arc<Vec<i16>>,
     },
     /// A batch of decoded digital-mode messages (server → client JSON text
     /// frame `{"cmd":"log","data":[…]}`), for **any** digital mode (FT8 /
@@ -73,7 +101,12 @@ pub enum WsEvent {
     /// client never branches on mode to receive a log batch. Sent at most
     /// once per wall-clock slot (FT8 15 s / FT4 7.5 s) or JS8 readiness
     /// tick, and only when the decoder produced ≥ 1 CRC-passing row.
-    Log(DecodeLog),
+    /// `owner: None` = a shared auto-decoder (everyone viewing the radio);
+    /// `Some(user)` = that user's own digital-mode receiver (owner only).
+    Log {
+        owner: Option<ClientId>,
+        log: DecodeLog,
+    },
 }
 
 /// The hub → WebSocket fan-out, split into two broadcast lanes so bulk media
@@ -116,7 +149,7 @@ impl Fanout {
         ev: WsEvent,
     ) -> Result<usize, tokio::sync::broadcast::error::SendError<WsEvent>> {
         match ev {
-            WsEvent::Json(_) | WsEvent::Log(_) => self.control.send(ev),
+            WsEvent::Changed | WsEvent::Log { .. } => self.control.send(ev),
             WsEvent::Wideband { .. } | WsEvent::Audio { .. } => self.stream.send(ev),
         }
     }
@@ -163,19 +196,15 @@ struct Session {
     pub lna_gain_db: i8,
     pub oc_bits: u8,
     pub device: DiscoveryInfo,
-    vrx: std::collections::BTreeMap<u8, VrxTask>,
+    /// Virtual receivers, one per (user, slot).
+    vrx: std::collections::BTreeMap<(ClientId, u8), VrxTask>,
     /// Per-slot auto-decode pipelines: `(slot) -> [ AutoTask ]`. One
     /// [`AutoTask`] per (mode, in-window frequency) — see
-    /// [`RadioHub::auto_decode_cmd`]. Populated by `AutoDecode { enabled:
+    /// [`Radio::auto_decode_cmd`]. Populated by `AutoDecode { enabled:
     /// true }` and torn down by `AutoDecode { enabled: false }`, `Tune`
     /// (the UI locks the NCO while auto is on, but a stray Tune still
     /// tears it down — the UI re-enables), or `Stop`.
     auto: std::collections::BTreeMap<u8, Vec<AutoTask>>,
-    /// The S-meter reading (level + floor, dB, and which slot they are for).
-    /// Written by `run_spectral` (which already runs the band FFT) and read
-    /// by `shared_state` into `vrx_levels` / `vrx_floors`. See
-    /// `api/src/meter.rs` and PROTOCOL.md §16.3e.
-    meter: std::sync::Arc<crate::meter::MeterState>,
 }
 
 /// A running virtual-receiver pipeline, demodulating one RX slot (optionally
@@ -183,6 +212,9 @@ struct Session {
 struct VrxTask {
     /// The currently active receiver configuration, echoed in
     pub state: VrxState,
+    /// Live `offset_hz` (target − NCO), read by the decode threads so decode
+    /// rows and PSK spots follow in-place offset moves.
+    offset: std::sync::Arc<std::sync::atomic::AtomicI32>,
     pub buf: BufSinkHandle,
     /// Stop flag shared with the demod std thread. Set on stop/torn-down.
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -409,20 +441,59 @@ impl std::ops::Drop for VrxTask {
 }
 
 impl Session {
-    fn shared_state(&self, state_at: u64, src: &SpectrumSource, speed_hz: u32) -> SharedState {
-        // The S-meter (signal level + noise floor, both in dB relative to
-        // full-scale) for the currently-displayed EP6 slot, written by the
-        // `run_spectral` band-FFT loop and read here into the shared
-        // contract's `vrx_levels` / `vrx_floors`. A slot of `0` (EP4 wideband
-        // or no vrx running) means "no reading" — the UI parks the gauge at
-        // its bottom.
+    /// What occupies `slot`'s window, as absolute frequency spans: every
+    /// receiver (except `exclude`'s) and every running auto-decode target.
+    /// Empty while the slot is untuned (nothing can be "kept" in a window
+    /// that doesn't exist yet).
+    fn slot_spans(&self, slot: u8, exclude: Option<&ClientId>) -> Vec<Span> {
+        let Some(nco) = self.tuning.get(&slot).copied().filter(|n| *n != 0) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for ((owner, sl), v) in &self.vrx {
+            if *sl == slot && exclude != Some(owner) {
+                out.push(Span {
+                    center: nco as i64 + v.state.offset_hz as i64,
+                    half: v.state.bw_hz.max(1) as i64,
+                });
+            }
+        }
+        for t in self.auto.get(&slot).into_iter().flatten() {
+            out.push(Span {
+                center: t.freq_hz as i64,
+                half: AUTO_TARGET_HALF_HZ,
+            });
+        }
+        out
+    }
+
+    /// The state as seen by `client` (its own receivers in `vrx`, everyone
+    /// else's in `other_vrx`) displaying `src`, with that connection's
+    /// S-meter `level` = `(slot, level dB, floor dB)`. `client: None` puts
+    /// every receiver in `other_vrx`.
+    fn shared_state(
+        &self,
+        state_at: u64,
+        src: &SpectrumSource,
+        speed_hz: u32,
+        client: Option<&ClientId>,
+        level: Option<(u8, f64, f64)>,
+    ) -> SharedState {
         let status = self.ctrl.status();
-        let (slot, lev, fl) = self.meter.read();
         let mut vrx_levels = std::collections::BTreeMap::new();
         let mut vrx_floors = std::collections::BTreeMap::new();
-        if slot != 0 {
+        if let Some((slot, lev, fl)) = level {
             vrx_levels.insert(slot, lev);
             vrx_floors.insert(slot, fl);
+        }
+        let mut vrx = BTreeMap::new();
+        let mut other_vrx: BTreeMap<u8, Vec<VrxState>> = BTreeMap::new();
+        for ((owner, slot), t) in &self.vrx {
+            if client == Some(owner) {
+                vrx.insert(*slot, t.state);
+            } else {
+                other_vrx.entry(*slot).or_default().push(t.state);
+            }
         }
         SharedState {
             started: self.started,
@@ -437,11 +508,13 @@ impl Session {
             state_at,
             spectrum_center_hz: spectrum_center(&self.tuning, src),
             spectrum_span_hz: spectrum_span(src, speed_hz),
-            vrx: self.vrx.values().map(|t| (t.state.slot, t.state)).collect(),
+            vrx,
+            other_vrx,
             vrx_levels,
             vrx_floors,
             temperature_c: status.temperature_c(),
             adc_overload_events: status.adc_overload_events,
+            radio: None, // filled by `Radio::snapshot`
             auto_monitors: self
                 .auto
                 .iter()
@@ -462,6 +535,110 @@ impl Session {
     }
 }
 
+/// Half-width (Hz) an auto-decode target needs inside its slot's window:
+/// a digital sub-band is ~3 kHz above the dial, kept on both sides so a
+/// window edge never clips it.
+const AUTO_TARGET_HALF_HZ: i64 = 3_000;
+/// Half-width (Hz) assumed for my receiver when it does not exist yet.
+const DEFAULT_RX_HALF_HZ: i64 = 3_000;
+
+/// An absolute frequency span that must stay inside a slot's EP6 window:
+/// `center ± half` Hz.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Span {
+    center: i64,
+    half: i64,
+}
+
+/// What a tune request does to a slot's (shared) NCO.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum NcoPlan {
+    /// Leave the NCO; the request fits the current window.
+    Keep,
+    /// Move the NCO here; everyone (and the request) fits around it.
+    Move(u32),
+    /// No NCO keeps everyone in the window.
+    Refuse,
+}
+
+fn fits(nco: i64, half_window: i64, sp: &Span) -> bool {
+    (sp.center - nco).abs() + sp.half <= half_window
+}
+
+/// The "existing receivers have priority" rule for putting `me` on a slot
+/// whose window (±`half_window` around `cur`) is shared with `others`:
+///
+/// * nobody else there (or the slot is untuned) → the NCO follows me;
+/// * I fit in the current window → keep it (only my offset moves);
+/// * everyone (me included) fits around some NCO → move it to the middle;
+/// * otherwise refuse.
+fn plan_nco(cur: Option<u32>, half_window: u32, others: &[Span], me: Span) -> NcoPlan {
+    let hw = half_window as i64;
+    let to_nco = |c: i64| c.clamp(0, u32::MAX as i64) as u32;
+    let cur = cur.filter(|n| *n != 0);
+    if others.is_empty() || cur.is_none() {
+        return if cur == Some(to_nco(me.center)) {
+            NcoPlan::Keep
+        } else {
+            NcoPlan::Move(to_nco(me.center))
+        };
+    }
+    let n = cur.unwrap_or(0) as i64;
+    if fits(n, hw, &me) && others.iter().all(|o| fits(n, hw, o)) {
+        return NcoPlan::Keep;
+    }
+    let lo = others
+        .iter()
+        .chain(std::iter::once(&me))
+        .map(|s| s.center - s.half)
+        .min()
+        .unwrap_or(me.center);
+    let hi = others
+        .iter()
+        .chain(std::iter::once(&me))
+        .map(|s| s.center + s.half)
+        .max()
+        .unwrap_or(me.center);
+    if hi - lo <= 2 * hw {
+        NcoPlan::Move(to_nco((lo + hi) / 2))
+    } else {
+        NcoPlan::Refuse
+    }
+}
+
+/// Move a running receiver's offset in place (no rebuild), keeping bw/gain.
+fn set_vrx_offset(v: &mut VrxTask, offset_hz: i32) {
+    if v.state.offset_hz == offset_hz {
+        return;
+    }
+    v.state.offset_hz = offset_hz;
+    v.offset
+        .store(offset_hz, std::sync::atomic::Ordering::Relaxed);
+    *v.retune_req.lock().unwrap() = Some(RetuneReq {
+        offset_hz,
+        bw_hz: v.state.bw_hz,
+        gain_db: v.state.gain_db,
+    });
+}
+
+fn slot_busy_msg(slot: u8, freq_hz: u32) -> String {
+    format!(
+        "RX{slot} is shared: {:.3} MHz would push another receiver or an auto-decoder out of its window",
+        freq_hz as f64 / 1e6
+    )
+}
+
+/// The state of a radio with no session (stopped / never started).
+fn idle_state(state_at: u64, src: &SpectrumSource, speed_hz: u32) -> SharedState {
+    let mut st = SharedState::new(0);
+    st.speed_hz = speed_hz;
+    st.lna_gain_db = DEFAULT_LNA_GAIN_DB;
+    st.spectrum_source = src.clone();
+    st.state_at = state_at;
+    st.spectrum_span_hz = spectrum_span(src, speed_hz);
+    st
+}
+
 /// The NCO the currently-selected spectrum source is centred on, in Hz.
 fn spectrum_center(tuning: &BTreeMap<u8, u32>, src: &SpectrumSource) -> Option<u32> {
     match src {
@@ -479,49 +656,32 @@ fn spectrum_span(src: &SpectrumSource, speed_hz: u32) -> u32 {
     }
 }
 
+/// One physical HL2 the server manages: its session (when started), fan-out,
+/// spectrum pipeline and receivers. Lives in [`RadioHub::radios`] from the
+/// first time it is selected or started, and keeps running across client
+/// selection changes.
 #[derive(Clone)]
-pub struct RadioHub {
+pub struct Radio {
     cfg: HubConfig,
-    hint: Option<IpAddr>,
+    /// The radio's IP; `start_cmd` connects here.
+    addr: IpAddr,
     session: std::sync::Arc<Mutex<Option<Session>>>,
-    /// Last discovery result; always present, independent of whether a
-    /// session is live.
+    /// Last discovery result, shared with the [`RadioHub`] (start folds the
+    /// in-service device identity back in).
     last_devices: std::sync::Arc<Mutex<Vec<DiscoveryInfo>>>,
     fanout: std::sync::Arc<Fanout>,
     task: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
-    /// Monotonic revision, bumped once per applied command. Stamped into
+    /// Monotonic revision, bumped once per applied command. Shared by every
+    /// radio so it stays monotonic when a client switches radios. Stamped into
     /// `SharedState::state_at` so UI clients can discard out-of-order
     /// snapshots (last-writer-wins without a lock).
     state_rev: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// The periodic "S-meter" re-broadcast task — started alongside
-    /// `run_spectral` on `Start`, aborted on `Stop`. Sends a
-    /// `ServerResponse::welcome` (which carries `vrx_levels`) on a ~100 ms
-    /// cadence so the UI's per-slot gauges don't wait for the next command
-    /// to see a new meter value. Idle when no vrx is running (we check the
-    /// map's length and skip the broadcast; the demod's own emission is
-    /// the write-side, so the read-side is free to tick faster than that
-    /// — the atomic's value just doesn't change).
-    levels_task: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
-    /// Which stream feeds the spectrum pipeline.
-    spectrum_source: std::sync::Arc<std::sync::Mutex<SpectrumSource>>,
-    /// Bumped every time `spectrum_source` is replaced so the accumulator in
-    /// `run_spectral` knows to discard samples from the previous source.
-    spectrum_rev: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// The S-meter reading for the *currently displayed* slot, written by
-    /// the `run_spectral` loop (which already runs the band FFT) and read by
-    /// `Session::shared_state` into `vrx_levels` / `vrx_floors`. See
-    /// `api/src/meter.rs` and PROTOCOL.md §16.3e. Live for the whole process
-    /// so a fresh client's `welcome` still carries the last reading.
-    meter: std::sync::Arc<crate::meter::MeterState>,
-    /// The channel-select bandwidth (Hz) of the running virtual receiver on
-    /// the displayed slot, written by `set_vrx` / `ensure_vrx` and read by
-    /// `run_spectral` to size the S-meter's passband window. `0` = no vrx.
-    passband_bw: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// Which side(s) of the tune the running receiver's passband occupies,
-    /// as a [`VrxMode`] discriminant (`0` = Usb, `1` = Lsb, …). Written by
-    /// `set_vrx` and read by `run_spectral` to select the S-meter's
-    /// [`crate::meter::PassbandShape`].
-    passband_mode: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// How many connections display each spectrum source (indexed by
+    /// [`src_key`]). `run_spectral` only computes sources with demand > 0.
+    spectrum_demand: std::sync::Arc<std::sync::Mutex<[usize; SPECTRUM_SOURCES]>>,
+    /// Open connections per user viewing this radio. When a user's count
+    /// drops to 0 its virtual receivers are torn down (`drop_user`).
+    viewers: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<ClientId, usize>>>,
     /// PSK Reporter sink (spot queue + station identity + send bookkeeping),
     /// shared with the `pskrep_hook` UDP send task. The hub appends
     /// spot-able FT8/JS8 decodes into it (see `spawn_ft8_decode` /
@@ -535,29 +695,25 @@ pub struct RadioHub {
     speed_hz: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
-impl RadioHub {
-    pub fn new(
+impl Radio {
+    fn new(
         cfg: HubConfig,
-        hint: Option<IpAddr>,
+        addr: IpAddr,
+        last_devices: std::sync::Arc<Mutex<Vec<DiscoveryInfo>>>,
+        state_rev: std::sync::Arc<std::sync::atomic::AtomicU64>,
         pskrep: crate::pskrep_hook::SharedPsk,
     ) -> Self {
         let fanout = Fanout::new();
         Self {
             cfg,
-            hint,
+            addr,
             session: std::sync::Arc::new(Mutex::new(None)),
-            last_devices: std::sync::Arc::new(Mutex::new(Vec::new())),
+            last_devices,
             fanout: std::sync::Arc::new(fanout),
             task: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            state_rev: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            levels_task: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            spectrum_source: std::sync::Arc::new(std::sync::Mutex::new(SpectrumSource::default())),
-            spectrum_rev: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            meter: std::sync::Arc::new(crate::meter::MeterState::new()),
-            passband_bw: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            passband_mode: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
-                crate::meter::PassbandShape::Centered.as_u32(),
-            )),
+            state_rev,
+            spectrum_demand: std::sync::Arc::new(std::sync::Mutex::new([0; SPECTRUM_SOURCES])),
+            viewers: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pskrep,
             speed_hz: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
                 SharedState::DEFAULT_SPEED_HZ as u64,
@@ -569,65 +725,163 @@ impl RadioHub {
         self.fanout.subscribe()
     }
 
-    /// Snapshot the current shared state + last-discovered devices, and
-    /// broadcast a `ServerResponse::welcome` to every connected client.
-    ///
-    /// Called once per WebSocket connection so a freshly-opened tab immediately
-    /// sees the authoritative radio state (started?, tuning, LNA) instead of
-    /// relying on the spectrum stream implying "started". Also usable on
-    /// reconnect after a network blip.
-    pub async fn push_welcome(&self) {
-        let resp = self.welcome_response().await;
-        let _ = self.fanout.send(WsEvent::Json(resp));
+    /// The radio's IP.
+    pub fn addr(&self) -> IpAddr {
+        self.addr
     }
 
-    /// The current authoritative state as a `ServerResponse::welcome`
-    /// (state + devices), without broadcasting it. `ws.rs` sends this to a
-    /// single client whose control lane lagged.
-    pub async fn welcome_response(&self) -> ServerResponse {
-        let (st, _) = self.snapshot().await;
-        let mut devices = self.last_devices.lock().await.clone();
-        // Guarantee the in-service radio is listed even if the last
-        // Discover run *excluded* it (the hardware is streaming and does not
-        // respond to a broadcast).
-        if let Some(svc) = current_in_service(self).await {
-            devices = merge_devices(devices, Some(svc));
+    /// `true` while this radio has a started session.
+    pub async fn is_started(&self) -> bool {
+        self.session
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|s| s.started)
+    }
+
+    /// A connection of `client` starts viewing this radio, displaying `src`.
+    pub fn join(&self, client: &ClientId, src: &SpectrumSource) {
+        *self
+            .viewers
+            .lock()
+            .unwrap()
+            .entry(client.clone())
+            .or_insert(0) += 1;
+        self.spectrum_demand.lock().unwrap()[src_key(src)] += 1;
+    }
+
+    /// A connection of `client` that displayed `src` stops viewing this
+    /// radio. The user's receivers go when its last connection leaves.
+    pub fn leave(&self, client: &ClientId, src: &SpectrumSource) {
+        {
+            let mut d = self.spectrum_demand.lock().unwrap();
+            let k = src_key(src);
+            d[k] = d[k].saturating_sub(1);
         }
-        let resp = ServerResponse::welcome(&st).with_devices(devices);
+        let gone = {
+            let mut v = self.viewers.lock().unwrap();
+            match v.get_mut(client) {
+                Some(n) if *n > 1 => {
+                    *n -= 1;
+                    false
+                }
+                Some(_) => {
+                    v.remove(client);
+                    true
+                }
+                None => false,
+            }
+        };
+        if gone {
+            let me = self.clone();
+            let client = client.clone();
+            tokio::spawn(async move { me.drop_user(&client).await });
+        }
+    }
+
+    /// A connection switches the spectrum source it displays.
+    pub fn move_demand(&self, from: &SpectrumSource, to: &SpectrumSource) {
+        let mut d = self.spectrum_demand.lock().unwrap();
+        let (a, b) = (src_key(from), src_key(to));
+        d[a] = d[a].saturating_sub(1);
+        d[b] += 1;
+    }
+
+    /// Tear down every receiver of `client`, unless it came back meanwhile
+    /// (a page reload reconnects before this runs).
+    async fn drop_user(&self, client: &ClientId) {
+        let drained: Vec<VrxTask> = {
+            let mut guard = self.session.lock().await;
+            if self.viewers.lock().unwrap().contains_key(client) {
+                return;
+            }
+            match guard.as_mut() {
+                Some(s) => {
+                    let keys: Vec<(ClientId, u8)> =
+                        s.vrx.keys().filter(|(c, _)| c == client).cloned().collect();
+                    keys.into_iter().filter_map(|k| s.vrx.remove(&k)).collect()
+                }
+                None => Vec::new(),
+            }
+        };
+        if drained.is_empty() {
+            return;
+        }
         if std::env::var("HL2_DEBUG").is_ok() {
             eprintln!(
-                "[HUB] welcome: started={} lna={} state_at={}",
-                st.started, st.lna_gain_db, st.state_at
+                "[HUB] user {client} left {}: {} vrx torn down",
+                self.addr,
+                drained.len()
             );
         }
-        resp
+        retire(drained);
+        self.state_rev
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.fanout.send(WsEvent::Changed);
     }
 
-    /// Apply a command and broadcast the JSON response to all subscribers.
-    ///
-    /// The response is the same for every client (shared state + status), so
-    /// fanning out through the broadcast channel is correct and simpler than a
-    /// per-client reply channel.
-    pub async fn handle_cmd(&self, id: u64, cmd: &ClientCmd) {
+    /// The state as one connection sees it: `client`'s receivers, the
+    /// `src` it displays and its S-meter `level`.
+    pub async fn render(
+        &self,
+        client: &ClientId,
+        src: &SpectrumSource,
+        level: Option<(u8, f64, f64)>,
+    ) -> SharedState {
+        self.state_view(Some(client), src, level).await.0
+    }
+
+    async fn state_view(
+        &self,
+        client: Option<&ClientId>,
+        src: &SpectrumSource,
+        level: Option<(u8, f64, f64)>,
+    ) -> (SharedState, Option<Hl2>) {
+        let rev = self.state_rev.load(std::sync::atomic::Ordering::Relaxed);
+        let speed_hz = self.speed_hz.load(std::sync::atomic::Ordering::Relaxed) as u32;
+        let guard = self.session.lock().await;
+        let (mut st, ctrl) = match guard.as_ref() {
+            Some(s) => (
+                s.shared_state(rev, src, speed_hz, client, level),
+                Some(s.ctrl.clone()),
+            ),
+            None => (idle_state(rev, src, speed_hz), None),
+        };
+        st.radio = Some(self.addr.to_string());
+        (st, ctrl)
+    }
+
+    /// Apply a command for `client` and return its response. Every
+    /// connection viewing the radio is told to re-render (`Changed`); the
+    /// caller sends the response (re-rendered for the requester) back.
+    pub async fn handle_cmd(&self, id: u64, cmd: &ClientCmd, client: &ClientId) -> ServerResponse {
         if std::env::var("HL2_DEBUG").is_ok() {
-            eprintln!("[HUB] cmd id={id} : {cmd:?}");
+            eprintln!("[HUB] cmd id={id} client={client} : {cmd:?}");
         }
         let _prev_rev = self
             .state_rev
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let t0 = std::time::Instant::now();
         let resp = match cmd {
-            ClientCmd::Discover => self.discover_cmd(id).await,
+            // Connection- / manager-level commands are handled in `ws.rs` /
+            // `RadioHub::dispatch`; answer with the state rather than panic.
+            ClientCmd::Discover
+            | ClientCmd::Select { .. }
+            | ClientCmd::SetSpectrumSource { .. } => self.state_cmd(id).await,
             ClientCmd::Start { initial_tuning } => self.start_cmd(id, initial_tuning).await,
             ClientCmd::Stop => self.stop_cmd(id).await,
             ClientCmd::Tune { slot, freq_hz } => self.tune_cmd(id, *slot, *freq_hz).await,
+            ClientCmd::TuneVrx { slot, freq_hz } => {
+                self.tune_vrx_cmd(id, *slot, *freq_hz, client).await
+            }
             ClientCmd::SetLnaGain { gain_db } => self.set_lna_gain_cmd(id, *gain_db).await,
             ClientCmd::SetOcBits { oc_bits } => self.set_oc_bits_cmd(id, *oc_bits).await,
-            ClientCmd::SetSpectrumSource { source } => self.set_spectrum_source(id, source).await,
             ClientCmd::SetSpeed { speed_hz } => self.set_speed_cmd(id, *speed_hz).await,
-            ClientCmd::SetVrx { cfg } => self.set_vrx_cmd(id, cfg).await,
-            ClientCmd::SetVrxMute { slot, muted } => self.set_vrx_mute_cmd(id, *slot, *muted).await,
-            ClientCmd::SetVrxOff { slot } => self.set_vrx_off_cmd(id, *slot).await,
+            ClientCmd::SetVrx { cfg } => self.set_vrx_cmd(id, cfg, client).await,
+            ClientCmd::SetVrxMute { slot, muted } => {
+                self.set_vrx_mute_cmd(id, *slot, *muted, client).await
+            }
+            ClientCmd::SetVrxOff { slot } => self.set_vrx_off_cmd(id, *slot, client).await,
             ClientCmd::State => self.state_cmd(id).await,
             ClientCmd::AutoDecode { slot, enabled } => {
                 self.auto_decode_cmd(id, *slot, *enabled).await
@@ -640,126 +894,15 @@ impl RadioHub {
                 took.as_secs_f32()
             );
         }
-
-        let _ = self.fanout.send(WsEvent::Json(resp));
+        let _ = self.fanout.send(WsEvent::Changed);
+        resp
     }
 
-    /// Periodically re-broadcast the current `SharedState` (wrapping in
-    /// `ServerResponse::welcome`) so the UI's per-slot S-meter / gauge is
-    /// kept alive between commands.
-    ///
-    /// The demod thread is the *writer* of `vrx_levels` (one atomic per
-    /// vrx, updated every audio emit); nothing else changes the value, so
-    /// the only thing the UI ever sees moving between commands is this
-    /// meter. Commands (Start / Tune / SetVrx / …) each broadcast a fresh
-    /// snapshot, but the meter itself only changes as audio streams — hence
-    /// this ~100 ms tick, which is fast enough for a needle to feel alive
-    /// but slow enough to be negligible CPU (a single snapshot + one
-    /// `BroadcastChannel::send` per tick).
-    ///
-    /// It also carries the radio status (board temperature, ADC overload
-    /// event count) and broadcasts whenever either changes, even with no vrx.
-    ///
-    /// We skip the broadcast when there is no vrx (nothing to show) and when
-    /// the level map hasn't changed since the last tick (no point re-sending
-    /// an identical snapshot — the UI would re-apply the same numbers). The
-    /// comparison is against the *previous* tick's map, not a global "ever
-    /// seen" cache, so a single vrx whose level is stable still produces
-    /// periodic traffic (a needle that should be frozen IS frozen, which is
-    /// the correct visual).
-    ///
-    /// Runs for the life of a session (started in `Start`, aborted in
-    /// `Stop`) — see `levels_task`.
-    async fn run_levels(&self) {
-        let mut tick = tokio::time::interval(tokio::time::Duration::from_millis(100));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut last: BTreeMap<u8, f64> = BTreeMap::new();
-        // Radio status as last broadcast: (whole °C, overload events). Whole
-        // degrees so sensor jitter doesn't force a broadcast every tick.
-        let mut last_status: (Option<i32>, u32) = (None, 0);
-        loop {
-            let _ = tick.tick().await;
-            let (state, _) = self.snapshot().await;
-            let status_key = (
-                state.temperature_c.map(|t| t.round() as i32),
-                state.adc_overload_events,
-            );
-            if state.vrx.is_empty() {
-                last.clear();
-            }
-            let levels_changed = !state.vrx.is_empty() && state.vrx_levels != last;
-            if !levels_changed && status_key == last_status {
-                continue;
-            }
-            last = state.vrx_levels.clone();
-            last_status = status_key;
-            let resp = ServerResponse::welcome(&state);
-            let _ = self.fanout.send(WsEvent::Json(resp));
-        }
-    }
-
-    /// Snapshot the current shared state (release the session lock first).
-    ///
-    /// The snapshot is stamped with the current `state_rev`, so a command that
-    /// bumped the revision before its snapshot produces a strictly-newer state
-    /// than any earlier command's response.
+    /// Snapshot the shared radio state (no per-user view). Command handlers
+    /// use it for their responses; `ws.rs` re-renders the state for the
+    /// requesting connection before sending.
     async fn snapshot(&self) -> (SharedState, Option<Hl2>) {
-        let rev = self.state_rev.load(std::sync::atomic::Ordering::Relaxed);
-        let src = self.spectrum_source.lock().unwrap().clone();
-        let speed_hz = self.speed_hz.load(std::sync::atomic::Ordering::Relaxed) as u32;
-        let span_hz = spectrum_span(&src, speed_hz);
-        let guard = self.session.lock().await;
-        match guard.as_ref() {
-            Some(s) => (s.shared_state(rev, &src, speed_hz), Some(s.ctrl.clone())),
-            None => (
-                SharedState {
-                    started: false,
-                    rx_count: 0,
-                    tuning: BTreeMap::new(),
-                    sample_format: SampleFormat::Sample16,
-                    adc_sample_rate_hz: 76_800_000,
-                    speed_hz,
-                    lna_gain_db: DEFAULT_LNA_GAIN_DB,
-                    oc_bits: 0,
-                    spectrum_source: src,
-                    state_at: rev,
-                    spectrum_center_hz: None,
-                    spectrum_span_hz: span_hz,
-                    vrx: std::collections::BTreeMap::new(),
-                    auto_monitors: std::collections::BTreeMap::new(),
-                    vrx_levels: std::collections::BTreeMap::new(),
-                    vrx_floors: std::collections::BTreeMap::new(),
-                    temperature_c: None,
-                    adc_overload_events: 0,
-                },
-                None,
-            ),
-        }
-    }
-
-    /// Switch which stream (EP4 wideband vs. a specific slot's EP6 baseband)
-    /// feeds the spectrum pipeline.
-    pub async fn set_spectrum_source(&self, id: u64, source: &SpectrumSource) -> ServerResponse {
-        if std::env::var("HL2_DEBUG").is_ok() {
-            eprintln!("[HUB] set spectrum source → {source:?}");
-        }
-        *self.spectrum_source.lock().unwrap() = source.clone();
-        self.spectrum_rev
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (state, _) = self.snapshot().await;
-        ServerResponse::ok(id, &state)
-    }
-
-    async fn discover_cmd(&self, id: u64) -> ServerResponse {
-        let found = discover().await;
-        let devices = convert_devices(found);
-        // Fold the radio we're currently serving back in if it is missing
-        // (the hardware will not answer a discovery broadcast while in use).
-        let in_service = current_in_service(self).await;
-        let devices = merge_devices(devices, in_service);
-        *self.last_devices.lock().await = devices.clone();
-        let (state, _) = self.snapshot().await;
-        ServerResponse::ok(id, &state).with_devices(devices)
+        self.state_view(None, &SpectrumSource::Ep4, None).await
     }
 
     async fn start_cmd(
@@ -771,45 +914,15 @@ impl RadioHub {
             let guard = self.session.lock().await;
             if let Some(s) = guard.as_ref() {
                 if s.started {
-                    let rev = self.state_rev.load(std::sync::atomic::Ordering::Relaxed);
-                    let src = self.spectrum_source.lock().unwrap().clone();
-                    let speed_hz = self.speed_hz.load(std::sync::atomic::Ordering::Relaxed) as u32;
-                    let state = s.shared_state(rev, &src, speed_hz);
+                    drop(guard);
+                    let (state, _) = self.snapshot().await;
                     return ServerResponse::ok(id, &state);
                 }
             }
         }
 
         let (state0, _) = self.snapshot().await;
-
-        // Resolve the target address: hint, else first discovered.
-        let mut addr = self.hint;
-        if addr.is_none() {
-            let found = discover().await;
-            let devices = convert_devices(found.clone());
-            *self.last_devices.lock().await = devices;
-            addr = found.into_iter().next().map(|(a, _)| a.ip());
-        }
-        let addr = match addr {
-            Some(a) => a,
-            None => {
-                let devices = self.last_devices.lock().await.clone();
-                if let Some(ip) = devices.first().and_then(|d| {
-                    d.addr
-                        .split(':')
-                        .next()
-                        .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
-                }) {
-                    ip
-                } else {
-                    return ServerResponse::err(
-                        id,
-                        &state0,
-                        "no HL2 discovered and no IP hint configured",
-                    );
-                }
-            }
-        };
+        let addr = self.addr;
 
         let speed_hz = self.speed_hz.load(std::sync::atomic::Ordering::Relaxed) as u32;
         match Hl2::start_with_speed(addr, speed_hz).await {
@@ -847,7 +960,6 @@ impl RadioHub {
                     device,
                     vrx: std::collections::BTreeMap::new(),
                     auto: std::collections::BTreeMap::new(),
-                    meter: self.meter.clone(),
                 };
 
                 if let Some(t) = initial_tuning {
@@ -868,37 +980,10 @@ impl RadioHub {
                 }
                 let cfg = self.cfg;
                 let fanout = self.fanout.clone();
-                let src = self.spectrum_source.clone();
-                let src_rev = self.spectrum_rev.clone();
-                let meter = self.meter.clone();
-                let passband_bw = self.passband_bw.clone();
-                let passband_mode = self.passband_mode.clone();
-                let speed_hz = self.speed_hz.clone();
-                let handle = tokio::spawn(async move {
-                    run_spectral(
-                        cfg,
-                        ev_rx,
-                        fanout,
-                        src,
-                        src_rev,
-                        meter,
-                        passband_bw,
-                        passband_mode,
-                        speed_hz,
-                    )
-                    .await
-                });
+                let demand = self.spectrum_demand.clone();
+                let handle =
+                    tokio::spawn(async move { run_spectral(cfg, ev_rx, fanout, demand).await });
                 *self.task.lock().unwrap() = Some(handle);
-
-                // Start the periodic S-meter re-broadcast task.
-                if let Some(old) = self.levels_task.lock().unwrap().take() {
-                    old.abort();
-                }
-                let levels_handle = tokio::spawn({
-                    let self2 = self.clone();
-                    async move { self2.run_levels().await }
-                });
-                *self.levels_task.lock().unwrap() = Some(levels_handle);
 
                 let (state, _) = self.snapshot().await;
                 ServerResponse::ok(id, &state)
@@ -964,9 +1049,6 @@ impl RadioHub {
             if let Some(t) = self.task.lock().unwrap().take() {
                 t.abort();
             }
-            if let Some(t) = self.levels_task.lock().unwrap().take() {
-                t.abort();
-            }
 
             // Phase 2 — outside the session lock. Stop each vrx pipeline
             // (each stops its decode threads + demod thread) and then each
@@ -985,77 +1067,135 @@ impl RadioHub {
         ServerResponse::ok(id, &state)
     }
 
+    /// Raw NCO tune. The NCO is shared: refused when any receiver (anyone's)
+    /// or running auto-decode target would leave the new window. Receivers
+    /// keep their absolute frequency; auto-decoders are rebuilt around it.
     async fn tune_cmd(&self, id: u64, slot: u8, freq_hz: u32) -> ServerResponse {
-        let ctrl = {
+        let (state0, _) = self.snapshot().await;
+        if !state0.started {
+            return ServerResponse::err(id, &state0, "HL2 not started");
+        }
+        let half = (self.speed_hz.load(std::sync::atomic::Ordering::Relaxed) / 2) as i64;
+        let blocked = {
             let guard = self.session.lock().await;
-            guard.as_ref().and_then(|s| {
-                if s.started {
-                    Some(s.ctrl.clone())
-                } else {
-                    None
-                }
+            guard.as_ref().is_some_and(|s| {
+                s.slot_spans(slot, None)
+                    .iter()
+                    .any(|sp| !fits(freq_hz as i64, half, sp))
             })
         };
-        let (state0, _) = self.snapshot().await;
-
-        // Does this tune *activate* the slot (i.e. it wasn't active before)?
-        // We capture the pre-tune state now so the predicate is stable by
-        // the time `h.tune` has run and registered the slot in the
-        // `BasebandFanout` (side effect of `Hl2::tune`; see the
-        // `Hl2::is_slot_active` doc). If the slot was already active and
-        // this is a plain retune, the fan-out retains the same ring `Arc`
-        // across `register_slot` calls, so any vrx running on this slot
-        // still points at the right ring and needs no re-spawn.
-        let activates = match &ctrl {
-            Some(c) => !c.is_slot_active(slot),
-            None => false,
-        };
-
-        match ctrl {
-            Some(c) => match c.tune(slot, freq_hz).await {
-                Ok(()) => {
-                    // Phase 1 — under the session lock, update the tuning map
-                    // and (if auto-decode is on for this slot) extract the
-                    // auto pipelines out of the map. Holding the lock here is
-                    // fine — we don't do any thread joins inside.
-                    //
-                    // Phase 2 — outside the lock, stop (join threads) the
-                    // extracted pipelines. Without this split a Tune on a
-                    // slot with auto-decode on would hold the session lock
-                    // for the duration of up to 3 * ~1-3 s decode-thread
-                    // joins (one per mode, one per in-window frequency),
-                    // blocking every other command.
-                    let mut auto_drained: Vec<AutoTask> = Vec::new();
-                    {
-                        let mut guard = self.session.lock().await;
-                        if let Some(s) = guard.as_mut() {
-                            s.tuning.insert(slot, freq_hz);
-                            // Safety net: a Tune on a slot that has auto-decode
-                            // on (stray client / UI race) invalidates the
-                            // (NCO, target) pairs the decoders were built
-                            // against. Tear the slot's auto pipelines down;
-                            // the UI re-enables (its checkbox mirrors
-                            // `auto_monitors`, which now lacks the slot).
-                            if let Some(v) = s.auto.remove(&slot) {
-                                auto_drained = v;
-                            }
-                        }
-                    }
-                    let torn = auto_drained.len();
-                    retire(auto_drained);
-                    if torn > 0 && std::env::var("HL2_DEBUG").is_ok() {
-                        eprintln!("[HUB] {torn} auto pipeline(s) torn down (Tune slot={slot})");
-                    }
-                    if activates {
-                        self.rebind_vrx_on_activate(slot).await;
-                    }
-                    let (state, _) = self.snapshot().await;
-                    ServerResponse::ok(id, &state)
-                }
-                Err(e) => ServerResponse::err(id, &state0, e.to_string()),
-            },
-            None => ServerResponse::err(id, &state0, "HL2 not started"),
+        if blocked {
+            return ServerResponse::err(id, &state0, slot_busy_msg(slot, freq_hz));
         }
+        match self.retune_slot(slot, freq_hz).await {
+            Ok(()) => {
+                let (state, _) = self.snapshot().await;
+                ServerResponse::ok(id, &state)
+            }
+            Err(e) => ServerResponse::err(id, &state0, e),
+        }
+    }
+
+    /// Put `client`'s receiver on `slot` at `freq_hz` (absolute), moving the
+    /// shared NCO only as [`plan_nco`] allows.
+    async fn tune_vrx_cmd(
+        &self,
+        id: u64,
+        slot: u8,
+        freq_hz: u32,
+        client: &ClientId,
+    ) -> ServerResponse {
+        let (state0, _) = self.snapshot().await;
+        if !state0.started {
+            return ServerResponse::err(id, &state0, "HL2 not started");
+        }
+        let half = (self.speed_hz.load(std::sync::atomic::Ordering::Relaxed) / 2) as u32;
+        let (nco, others, my_bw) = {
+            let guard = self.session.lock().await;
+            match guard.as_ref() {
+                Some(s) => (
+                    s.tuning.get(&slot).copied(),
+                    s.slot_spans(slot, Some(client)),
+                    s.vrx
+                        .get(&(client.clone(), slot))
+                        .map(|v| v.state.bw_hz as i64),
+                ),
+                None => (None, Vec::new(), None),
+            }
+        };
+        let me = Span {
+            center: freq_hz as i64,
+            half: my_bw.unwrap_or(DEFAULT_RX_HALF_HZ).max(1),
+        };
+        match plan_nco(nco, half, &others, me) {
+            NcoPlan::Refuse => {
+                return ServerResponse::err(id, &state0, slot_busy_msg(slot, freq_hz));
+            }
+            NcoPlan::Keep => {}
+            NcoPlan::Move(m) => {
+                if let Err(e) = self.retune_slot(slot, m).await {
+                    return ServerResponse::err(id, &state0, e);
+                }
+            }
+        }
+        // Place my receiver at the requested frequency inside the window.
+        {
+            let mut guard = self.session.lock().await;
+            if let Some(s) = guard.as_mut() {
+                let nco = s.tuning.get(&slot).copied().unwrap_or(freq_hz);
+                let off = (freq_hz as i64 - nco as i64) as i32;
+                if let Some(v) = s.vrx.get_mut(&(client.clone(), slot)) {
+                    set_vrx_offset(v, off);
+                }
+            }
+        }
+        let (state, _) = self.snapshot().await;
+        ServerResponse::ok(id, &state)
+    }
+
+    /// Move `slot`'s NCO to `nco_hz`: every receiver on the slot keeps its
+    /// absolute frequency (offsets shift in place), a newly activated slot's
+    /// receivers are re-bound to its dedicated ring, and the slot's
+    /// auto-decoders (built NCO-relative) are rebuilt for the new window.
+    async fn retune_slot(&self, slot: u8, nco_hz: u32) -> Result<(), String> {
+        let (ctrl, old) = {
+            let guard = self.session.lock().await;
+            match guard.as_ref().filter(|s| s.started) {
+                Some(s) => (s.ctrl.clone(), s.tuning.get(&slot).copied()),
+                None => return Err("HL2 not started".into()),
+            }
+        };
+        if old == Some(nco_hz) {
+            return Ok(());
+        }
+        // Captured before `tune` registers the slot (see `Hl2::is_slot_active`).
+        let activates = !ctrl.is_slot_active(slot);
+        ctrl.tune(slot, nco_hz).await.map_err(|e| e.to_string())?;
+        let had_auto = {
+            let mut guard = self.session.lock().await;
+            let Some(s) = guard.as_mut() else {
+                return Ok(());
+            };
+            s.tuning.insert(slot, nco_hz);
+            if let Some(old) = old.filter(|o| *o != 0) {
+                for ((_, sl), v) in s.vrx.iter_mut() {
+                    if *sl == slot {
+                        let abs = old as i64 + v.state.offset_hz as i64;
+                        set_vrx_offset(v, (abs - nco_hz as i64) as i32);
+                    }
+                }
+            }
+            s.auto.contains_key(&slot)
+        };
+        if activates {
+            self.rebind_vrx_on_activate(slot).await;
+        }
+        if had_auto {
+            // Rebuilds the slot's set around the new NCO (same command path
+            // as the user toggling it on).
+            let _ = self.auto_decode_cmd(0, slot, true).await;
+        }
+        Ok(())
     }
 
     async fn set_lna_gain_cmd(&self, id: u64, gain_db: i8) -> ServerResponse {
@@ -1129,7 +1269,12 @@ impl RadioHub {
     }
 
     /// Create / update / destroy the virtual receiver for one RX slot.
-    async fn set_vrx_cmd(&self, id: u64, cfg: &Option<VrxCfg>) -> ServerResponse {
+    async fn set_vrx_cmd(
+        &self,
+        id: u64,
+        cfg: &Option<VrxCfg>,
+        client: &ClientId,
+    ) -> ServerResponse {
         if std::env::var("HL2_DEBUG").is_ok() {
             eprintln!("[HUB] set vrx → {cfg:?}");
         }
@@ -1137,7 +1282,8 @@ impl RadioHub {
         let started = state0.started;
 
         match cfg.as_ref() {
-            // Global off: tear down every slot's pipeline.
+            // "All my receivers off": tear down every slot's pipeline of
+            // this user only.
             None => {
                 // Phase 1 — extract all vrx pipelines under the lock. Phase 2
                 // — stop (join threads) them outside the lock, so other
@@ -1146,7 +1292,9 @@ impl RadioHub {
                 {
                     let mut guard = self.session.lock().await;
                     if let Some(s) = guard.as_mut() {
-                        vrx_drained = std::mem::take(&mut s.vrx).into_values().collect();
+                        let mine: Vec<(ClientId, u8)> =
+                            s.vrx.keys().filter(|(c, _)| c == client).cloned().collect();
+                        vrx_drained = mine.into_iter().filter_map(|k| s.vrx.remove(&k)).collect();
                     }
                 }
                 let torn = vrx_drained.len();
@@ -1189,7 +1337,7 @@ impl RadioHub {
                     let mut result: Option<bool> = None;
                     if let Some(s) = guard.as_mut() {
                         if s.ctrl.is_slot_active(c.slot) {
-                            if let Some(v) = s.vrx.get_mut(&c.slot) {
+                            if let Some(v) = s.vrx.get_mut(&(client.clone(), c.slot)) {
                                 if v.state.mode == c.mode {
                                     let already = v.state.bw_hz == c.bw_hz
                                         && (v.state.gain_db - c.gain_db).abs() < 1e-6
@@ -1201,6 +1349,10 @@ impl RadioHub {
                                             gain_db: c.gain_db,
                                         });
                                         v.state.offset_hz = c.offset_hz;
+                                        v.offset.store(
+                                            c.offset_hz,
+                                            std::sync::atomic::Ordering::Relaxed,
+                                        );
                                         v.state.bw_hz = c.bw_hz;
                                         v.state.gain_db = c.gain_db;
                                     }
@@ -1213,12 +1365,6 @@ impl RadioHub {
                 };
                 if let Some(already) = in_place_done {
                     if !already {
-                        // The mode is unchanged, so the passband shape (for
-                        // the spectrum overlay) is the same family — just
-                        // update the bandwidth so the overlay matches the
-                        // new tuning.
-                        self.passband_bw
-                            .store(c.bw_hz as u64, std::sync::atomic::Ordering::Relaxed);
                         if std::env::var("HL2_DEBUG").is_ok() {
                             eprintln!(
                                 "[HUB] vrx retuned in-place (slot={} offset={} bw={} gain={:.1}dB)",
@@ -1237,7 +1383,7 @@ impl RadioHub {
                 {
                     let mut guard = self.session.lock().await;
                     if let Some(s) = guard.as_mut() {
-                        old_vrx = s.vrx.remove(&c.slot);
+                        old_vrx = s.vrx.remove(&(client.clone(), c.slot));
                     }
                 }
                 if let Some(v) = old_vrx {
@@ -1253,6 +1399,7 @@ impl RadioHub {
                     Some(ring) => match spawn_vrx(
                         ring,
                         self.fanout.clone(),
+                        client.clone(),
                         c,
                         self.session.clone(),
                         self.pskrep.clone(),
@@ -1264,7 +1411,7 @@ impl RadioHub {
                             {
                                 let mut guard = self.session.lock().await;
                                 if let Some(s) = guard.as_mut() {
-                                    s.vrx.insert(c.slot, vrx);
+                                    s.vrx.insert((client.clone(), c.slot), vrx);
                                 }
                             }
                             if std::env::var("HL2_DEBUG").is_ok() {
@@ -1273,11 +1420,6 @@ impl RadioHub {
                                     c.slot, c.offset_hz
                                 );
                             }
-                            self.passband_bw
-                                .store(c.bw_hz as u64, std::sync::atomic::Ordering::Relaxed);
-                            let shape = crate::meter::shape_for_mode(&c.mode);
-                            self.passband_mode
-                                .store(shape.as_u32(), std::sync::atomic::Ordering::Relaxed);
                             let (state, _) = self.snapshot().await;
                             ServerResponse::ok(id, &state)
                         }
@@ -1293,14 +1435,20 @@ impl RadioHub {
     }
 
     /// Mute / unmute the virtual receiver on one RX slot without rebuilding
-    async fn set_vrx_mute_cmd(&self, id: u64, slot: u8, muted: bool) -> ServerResponse {
+    async fn set_vrx_mute_cmd(
+        &self,
+        id: u64,
+        slot: u8,
+        muted: bool,
+        client: &ClientId,
+    ) -> ServerResponse {
         if std::env::var("HL2_DEBUG").is_ok() {
             eprintln!("[HUB] set vrx mute → slot={slot} muted={muted}");
         }
         {
             let mut guard = self.session.lock().await;
             if let Some(s) = guard.as_mut() {
-                if let Some(vrx) = s.vrx.get_mut(&slot) {
+                if let Some(vrx) = s.vrx.get_mut(&(client.clone(), slot)) {
                     vrx.muted.store(muted, std::sync::atomic::Ordering::Relaxed);
                     vrx.state.muted = muted;
                 }
@@ -1311,7 +1459,7 @@ impl RadioHub {
     }
 
     /// Tear down the virtual receiver on one RX slot
-    async fn set_vrx_off_cmd(&self, id: u64, slot: u8) -> ServerResponse {
+    async fn set_vrx_off_cmd(&self, id: u64, slot: u8, client: &ClientId) -> ServerResponse {
         if std::env::var("HL2_DEBUG").is_ok() {
             eprintln!("[HUB] set vrx off → slot={slot}");
         }
@@ -1319,7 +1467,7 @@ impl RadioHub {
         {
             let mut guard = self.session.lock().await;
             if let Some(s) = guard.as_mut() {
-                old_vrx = s.vrx.remove(&slot);
+                old_vrx = s.vrx.remove(&(client.clone(), slot));
             }
         }
         if let Some(v) = old_vrx {
@@ -1369,47 +1517,48 @@ impl RadioHub {
     /// long enough to do the map operations (`VrxTask::stop` can block for
     /// up to one decoder burst, ~1-3 s, on the decode-thread join).
     async fn rebind_vrx_on_activate(&self, slot: u8) {
-        // Extract the slot's existing vrx under the lock, reading its config
-        // and mute intent out (we're about to drop the `VrxTask`, so we
-        // must carry both forward for the replacement). Mirrors the
-        // extract-under-lock start of `set_vrx_cmd`'s rebuild path — except
-        // that `set_vrx_cmd` rebuilds from an explicit operator request, so
-        // the mute intent re-asserts via a follow-up `setvrxmute` the UI
-        // already sends; here we must preserve the prior state directly so
-        // the new vrx comes up in the operator's mute mode.
-        let mut old_vrx: Option<VrxTask> = None;
-        let mut cfg: Option<hl2_common::VrxCfg> = None;
-        let mut kept_muted: bool = false;
-        {
+        // Extract every user's receiver on this slot under the lock, keeping
+        // each one's config and mute intent for its replacement.
+        let old: Vec<((ClientId, u8), VrxTask)> = {
             let mut guard = self.session.lock().await;
-            if let Some(s) = guard.as_mut() {
-                if let Some(v) = s.vrx.remove(&slot) {
-                    kept_muted = v.muted.load(std::sync::atomic::Ordering::Relaxed);
-                    cfg = Some(hl2_common::VrxCfg {
-                        slot: v.state.slot,
-                        offset_hz: v.state.offset_hz,
-                        mode: v.state.mode,
-                        bw_hz: v.state.bw_hz,
-                        gain_db: v.state.gain_db,
-                    });
-                    old_vrx = Some(v);
+            match guard.as_mut() {
+                Some(s) => {
+                    let keys: Vec<(ClientId, u8)> = s
+                        .vrx
+                        .keys()
+                        .filter(|(_, sl)| *sl == slot)
+                        .cloned()
+                        .collect();
+                    keys.into_iter()
+                        .filter_map(|k| s.vrx.remove(&k).map(|v| (k, v)))
+                        .collect()
                 }
+                None => Vec::new(),
             }
-        }
-        // Nothing to re-bind — no vrx was running on this slot. `set_vrx`
-        // will spawn one (now that the slot is activated, it picks up the
-        // correct dedicated ring).
-        let Some(cfg) = cfg else {
-            return;
         };
-        // Stop the old pipeline off the lock. `muted` has already been
-        // captured; the new vrx will be set back to it after `spawn_vrx`.
-        if let Some(v) = old_vrx {
-            retire(v);
+        if old.is_empty() {
+            return;
         }
-        // Resolve the slot's *current* ring. Now that the tune has run (and
-        // this is only called on activation transitions), this is the
-        // slot's dedicated ring, not the fallback.
+        let mut respawn: Vec<(ClientId, VrxCfg, bool)> = Vec::new();
+        let mut retired: Vec<VrxTask> = Vec::new();
+        for ((owner, _), v) in old {
+            let kept_muted = v.muted.load(std::sync::atomic::Ordering::Relaxed);
+            respawn.push((
+                owner,
+                VrxCfg {
+                    slot: v.state.slot,
+                    offset_hz: v.state.offset_hz,
+                    mode: v.state.mode,
+                    bw_hz: v.state.bw_hz,
+                    gain_db: v.state.gain_db,
+                },
+                kept_muted,
+            ));
+            retired.push(v);
+        }
+        retire(retired);
+        // Now that the tune has run (this is only called on activation),
+        // `baseband_ring(slot)` is the slot's dedicated ring.
         let ring = {
             let guard = self.session.lock().await;
             guard.as_ref().map(|s| s.ctrl.baseband_ring(slot))
@@ -1417,35 +1566,32 @@ impl RadioHub {
         let Some(ring) = ring else {
             return;
         };
-        match spawn_vrx(
-            ring,
-            self.fanout.clone(),
-            &cfg,
-            self.session.clone(),
-            self.pskrep.clone(),
-            self.speed_hz.clone(),
-        )
-        .await
-        {
-            Ok(mut new_vrx) => {
-                // Restore the operator's mute intent onto the fresh task
-                // before the map swap (see the capture above).
-                new_vrx
-                    .muted
-                    .store(kept_muted, std::sync::atomic::Ordering::Relaxed);
-                new_vrx.state.muted = kept_muted;
-                {
+        for (owner, cfg, kept_muted) in respawn {
+            match spawn_vrx(
+                ring.clone(),
+                self.fanout.clone(),
+                owner.clone(),
+                &cfg,
+                self.session.clone(),
+                self.pskrep.clone(),
+                self.speed_hz.clone(),
+            )
+            .await
+            {
+                Ok(mut new_vrx) => {
+                    new_vrx
+                        .muted
+                        .store(kept_muted, std::sync::atomic::Ordering::Relaxed);
+                    new_vrx.state.muted = kept_muted;
                     let mut guard = self.session.lock().await;
                     if let Some(s) = guard.as_mut() {
-                        s.vrx.insert(slot, new_vrx);
+                        s.vrx.insert((owner, slot), new_vrx);
+                    }
+                    if std::env::var("HL2_DEBUG").is_ok() {
+                        eprintln!("[HUB] vrx re-bound for slot={slot} after tune (dedicated ring)");
                     }
                 }
-                if std::env::var("HL2_DEBUG").is_ok() {
-                    eprintln!("[HUB] vrx re-bound for slot={slot} after tune (dedicated ring)");
-                }
-            }
-            Err(e) => {
-                eprintln!("[HUB] vrx rebind after tune slot={slot} failed: {e}");
+                Err(e) => eprintln!("[HUB] vrx rebind after tune slot={slot} failed: {e}"),
             }
         }
     }
@@ -1593,6 +1739,30 @@ impl RadioHub {
     async fn set_speed_cmd(&self, id: u64, req_hz: u32) -> ServerResponse {
         let bits = hl2::protocol::speed_bits_for_khz(req_hz / 1000);
         let speed_hz = hz_for_speed_bits(bits);
+        // A narrower window must still hold every receiver and auto target.
+        let half = (speed_hz / 2) as i64;
+        let blocked: Option<u8> = {
+            let guard = self.session.lock().await;
+            guard.as_ref().and_then(|s| {
+                s.tuning.iter().find_map(|(&slot, &nco)| {
+                    s.slot_spans(slot, None)
+                        .iter()
+                        .any(|sp| !fits(nco as i64, half, sp))
+                        .then_some(slot)
+                })
+            })
+        };
+        if let Some(slot) = blocked {
+            let (state, _) = self.snapshot().await;
+            return ServerResponse::err(
+                id,
+                &state,
+                format!(
+                    "{} kHz is too narrow for the receivers on RX{slot}",
+                    speed_hz / 1000
+                ),
+            );
+        }
         if std::env::var("HL2_DEBUG").is_ok() {
             eprintln!("[HUB] set speed → requested {req_hz} Hz, canonical {speed_hz} Hz");
         }
@@ -1719,11 +1889,11 @@ impl RadioHub {
     }
 }
 
-impl std::fmt::Debug for RadioHub {
+impl std::fmt::Debug for Radio {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RadioHub")
+        f.debug_struct("Radio")
             .field("cfg", &self.cfg)
-            .field("hint", &self.hint)
+            .field("addr", &self.addr)
             .finish_non_exhaustive()
     }
 }
@@ -1789,33 +1959,218 @@ fn session_device(
     }
 }
 
-/// Union of `discovered` and the in-service devices
+/// Union of `discovered` and the in-service devices. Every entry's
+/// `in_service` is recomputed: `true` exactly for the radios in `in_service`.
 fn merge_devices(
     discovered: Vec<DiscoveryInfo>,
-    in_service: Option<DiscoveryInfo>,
+    in_service: Vec<DiscoveryInfo>,
 ) -> Vec<DiscoveryInfo> {
     let mut out = discovered;
-    if let Some(svc) = in_service {
-        let ip = svc.ip;
-        let exists = out.iter().any(|d| d.ip == ip);
-        if !exists {
-            out.push(svc);
-        } else if let Some(ex) = out.iter_mut().find(|d| d.ip == ip) {
+    for d in &mut out {
+        d.in_service = false;
+    }
+    for svc in in_service {
+        if let Some(ex) = out.iter_mut().find(|d| d.ip == svc.ip) {
             ex.in_service = true;
             ex.is_sending = true;
+        } else {
+            out.push(svc);
         }
     }
     out
 }
 
-/// The in-service device snapshot from the hub (or `None` if no session is
-/// started). The hub holds the `Session` in a tokio `Mutex<Option<Session>>`;
-/// we grab a momentary read, clone the `DiscoveryInfo` out, and release.
-async fn current_in_service(hub: &RadioHub) -> Option<DiscoveryInfo> {
-    let guard = hub.session.lock().await;
+/// The in-service device snapshot of one radio (or `None` if it is not
+/// started). Grabs a momentary read of the session lock.
+async fn current_in_service(radio: &Radio) -> Option<DiscoveryInfo> {
+    let guard = radio.session.lock().await;
     guard
         .as_ref()
         .and_then(|s| s.started.then(|| s.device.clone()))
+}
+
+/// The `RadioHub`: Rocket's shared state and the manager of every [`Radio`].
+///
+/// * Keeps the discovered device list and broadcasts it (with `in_service`
+///   set for every started radio) to every connection, whichever radio it
+///   is viewing.
+/// * Creates a [`Radio`] the first time an IP is selected or started; the
+///   entry (and anything running on it) outlives every client's selection.
+/// * Routes each client command to the radio the client's connection has
+///   selected (see `ws.rs`).
+pub struct RadioHub {
+    cfg: HubConfig,
+    hint: Option<IpAddr>,
+    radios: Mutex<BTreeMap<IpAddr, std::sync::Arc<Radio>>>,
+    last_devices: std::sync::Arc<Mutex<Vec<DiscoveryInfo>>>,
+    /// Hub-wide device-list lane. Each connection turns a list into its own
+    /// `welcome` (its selected radio's state + the list).
+    devices_tx: tokio::sync::broadcast::Sender<Vec<DiscoveryInfo>>,
+    state_rev: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pskrep: crate::pskrep_hook::SharedPsk,
+}
+
+impl RadioHub {
+    pub fn new(
+        cfg: HubConfig,
+        hint: Option<IpAddr>,
+        pskrep: crate::pskrep_hook::SharedPsk,
+    ) -> Self {
+        Self {
+            cfg,
+            hint,
+            radios: Mutex::new(BTreeMap::new()),
+            last_devices: std::sync::Arc::new(Mutex::new(Vec::new())),
+            devices_tx: tokio::sync::broadcast::channel(16).0,
+            state_rev: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            pskrep,
+        }
+    }
+
+    /// Subscribe to device-list updates.
+    pub fn subscribe_devices(&self) -> tokio::sync::broadcast::Receiver<Vec<DiscoveryInfo>> {
+        self.devices_tx.subscribe()
+    }
+
+    /// The radio at `ip`, created (stopped) on first use.
+    pub async fn radio(&self, ip: IpAddr) -> std::sync::Arc<Radio> {
+        let mut radios = self.radios.lock().await;
+        radios
+            .entry(ip)
+            .or_insert_with(|| {
+                std::sync::Arc::new(Radio::new(
+                    self.cfg,
+                    ip,
+                    self.last_devices.clone(),
+                    self.state_rev.clone(),
+                    self.pskrep.clone(),
+                ))
+            })
+            .clone()
+    }
+
+    async fn all_radios(&self) -> Vec<std::sync::Arc<Radio>> {
+        self.radios.lock().await.values().cloned().collect()
+    }
+
+    /// The radio a new connection views: the first started radio, else the
+    /// `HL2_ADDR` hint, else the first discovered device, else none.
+    pub async fn default_radio(&self) -> Option<std::sync::Arc<Radio>> {
+        for r in self.all_radios().await {
+            if r.is_started().await {
+                return Some(r);
+            }
+        }
+        if let Some(ip) = self.hint {
+            return Some(self.radio(ip).await);
+        }
+        let first = self.last_devices.lock().await.first().map(device_ip);
+        match first {
+            Some(ip) => Some(self.radio(ip).await),
+            None => None,
+        }
+    }
+
+    /// The radio a `Start` with no selection goes to: the hint, else the
+    /// first device of a fresh discovery, else the last known device.
+    pub async fn start_target(&self) -> Option<std::sync::Arc<Radio>> {
+        if let Some(ip) = self.hint {
+            return Some(self.radio(ip).await);
+        }
+        let found = self.discover_devices().await;
+        let first = found.first().map(device_ip);
+        match first {
+            Some(ip) => Some(self.radio(ip).await),
+            None => None,
+        }
+    }
+
+    /// The device list as clients see it: the last discovery plus every
+    /// started radio (a streaming HL2 does not answer discovery).
+    pub async fn devices(&self) -> Vec<DiscoveryInfo> {
+        let discovered = self.last_devices.lock().await.clone();
+        let mut svc = Vec::new();
+        for r in self.all_radios().await {
+            if let Some(d) = current_in_service(&r).await {
+                svc.push(d);
+            }
+        }
+        merge_devices(discovered, svc)
+    }
+
+    async fn discover_devices(&self) -> Vec<DiscoveryInfo> {
+        let found = convert_devices(discover().await);
+        *self.last_devices.lock().await = found;
+        self.devices().await
+    }
+
+    fn broadcast_devices(&self, devices: Vec<DiscoveryInfo>) {
+        let _ = self.devices_tx.send(devices);
+    }
+
+    /// The state a connection with no radio selected sees.
+    pub fn idle_state(&self, src: &SpectrumSource) -> SharedState {
+        idle_state(
+            self.state_rev.load(std::sync::atomic::Ordering::Relaxed),
+            src,
+            SharedState::DEFAULT_SPEED_HZ,
+        )
+    }
+
+    /// Apply one client command for `client` on the radio its connection
+    /// views, and send the response to `reply` (the requesting connection,
+    /// which re-renders the response's state for itself). Radio commands also
+    /// make every connection viewing that radio re-render (`Changed`).
+    /// `Select` / `SetSpectrumSource` are connection-local and handled by
+    /// `ws.rs` itself.
+    pub async fn dispatch(
+        &self,
+        radio: Option<std::sync::Arc<Radio>>,
+        id: u64,
+        cmd: &ClientCmd,
+        client: &ClientId,
+        reply: &mpsc::UnboundedSender<ServerResponse>,
+    ) {
+        let placeholder = || self.idle_state(&SpectrumSource::Ep4);
+        match cmd {
+            ClientCmd::Discover => {
+                let devices = self.discover_devices().await;
+                let _ = reply
+                    .send(ServerResponse::ok(id, &placeholder()).with_devices(devices.clone()));
+                self.broadcast_devices(devices);
+            }
+            _ => match radio {
+                Some(r) => {
+                    let resp = r.handle_cmd(id, cmd, client).await;
+                    let _ = reply.send(resp);
+                    if matches!(cmd, ClientCmd::Start { .. } | ClientCmd::Stop) {
+                        self.broadcast_devices(self.devices().await);
+                    }
+                }
+                None => {
+                    let _ = reply.send(ServerResponse::err(
+                        id,
+                        &placeholder(),
+                        "no HL2 selected (none discovered and no HL2_ADDR configured)",
+                    ));
+                }
+            },
+        }
+    }
+}
+
+impl std::fmt::Debug for RadioHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RadioHub")
+            .field("cfg", &self.cfg)
+            .field("hint", &self.hint)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The IP of a discovered device.
+fn device_ip(d: &DiscoveryInfo) -> IpAddr {
+    IpAddr::V4(std::net::Ipv4Addr::from(d.ip))
 }
 
 /// Reverse of `hl2::protocol::speed_bits_for_khz`: C1 SPEED bits → Hz.
@@ -1842,6 +2197,7 @@ const VRX_FT8_RATE_HZ: u32 = hl2::receiver::FT8_SAMPLE_RATE_HZ;
 async fn spawn_vrx(
     ring: std::sync::Arc<std::sync::Mutex<hl2::receiver::baseband_ring::BasebandRing>>,
     fanout: std::sync::Arc<Fanout>,
+    owner: ClientId,
     cfg: &VrxCfg,
     session: std::sync::Arc<Mutex<Option<Session>>>,
     pskrep: crate::pskrep_hook::SharedPsk,
@@ -1884,6 +2240,7 @@ async fn spawn_vrx(
         rate_hz,
         muted: false,
     };
+    let offset = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(cfg.offset_hz));
     let ft8_task = ft8_dec.as_ref().map(|dec| {
         spawn_ft8_decode(
             dec.clone(),
@@ -1891,6 +2248,8 @@ async fn spawn_vrx(
             session.clone(),
             cfg.slot,
             state,
+            Some(owner.clone()),
+            offset.clone(),
             pskrep.clone(),
         )
     });
@@ -1901,6 +2260,8 @@ async fn spawn_vrx(
             session.clone(),
             cfg.slot,
             state,
+            Some(owner.clone()),
+            offset.clone(),
             pskrep.clone(),
         )
     });
@@ -1911,6 +2272,8 @@ async fn spawn_vrx(
             session,
             cfg.slot,
             state,
+            Some(owner.clone()),
+            offset.clone(),
             pskrep,
         )
     });
@@ -2026,6 +2389,7 @@ async fn spawn_vrx(
     let muted2 = muted.clone();
     let slot = cfg.slot;
     let rate_u16 = state.rate_hz as u16;
+    let audio_owner = owner.clone();
     let fanout_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(tokio::time::Duration::from_millis(24));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2046,10 +2410,11 @@ async fn spawn_vrx(
                 continue;
             }
             let frame = WsEvent::Audio {
+                owner: audio_owner.clone(),
                 slot,
                 seq,
                 rate_hz: rate_u16,
-                samples,
+                samples: std::sync::Arc::new(samples),
             };
             let _ = fanout2.send(frame);
             seq = seq.wrapping_add(1);
@@ -2058,6 +2423,7 @@ async fn spawn_vrx(
 
     Ok(VrxTask {
         state,
+        offset,
         buf,
         stop,
         muted,
@@ -2119,6 +2485,10 @@ async fn spawn_auto(
                     session.clone(),
                     slot,
                     synthetic_vrx_state(slot, nco_hz, freq_hz, auto_mode),
+                    None,
+                    std::sync::Arc::new(std::sync::atomic::AtomicI32::new(
+                        freq_hz as i32 - nco_hz as i32,
+                    )),
                     pskrep.clone(),
                 )),
             )
@@ -2136,6 +2506,10 @@ async fn spawn_auto(
                     session.clone(),
                     slot,
                     synthetic_vrx_state(slot, nco_hz, freq_hz, auto_mode),
+                    None,
+                    std::sync::Arc::new(std::sync::atomic::AtomicI32::new(
+                        freq_hz as i32 - nco_hz as i32,
+                    )),
                     pskrep.clone(),
                 )),
             )
@@ -2153,6 +2527,10 @@ async fn spawn_auto(
                     session.clone(),
                     slot,
                     synthetic_vrx_state(slot, nco_hz, freq_hz, auto_mode),
+                    None,
+                    std::sync::Arc::new(std::sync::atomic::AtomicI32::new(
+                        freq_hz as i32 - nco_hz as i32,
+                    )),
                     pskrep,
                 )),
             )
@@ -2304,6 +2682,8 @@ fn spawn_ft8_decode(
     session: std::sync::Arc<Mutex<Option<Session>>>,
     vrx_slot: u8,
     vrx: VrxState,
+    owner: Option<ClientId>,
+    offset: std::sync::Arc<std::sync::atomic::AtomicI32>,
     pskrep: crate::pskrep_hook::SharedPsk,
 ) -> DecodeTask {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2355,9 +2735,14 @@ fn spawn_ft8_decode(
                         if std::env::var("HL2_DEBUG").is_ok() {
                             eprintln!("[HUB] ft8 slot {slot} decoded {n} row(s)");
                         }
+                        let mut vrx = vrx;
+                        vrx.offset_hz = offset.load(std::sync::atomic::Ordering::Relaxed);
                         let rf_hz = rf_for_vrx(&session, vrx_slot, vrx.offset_hz);
                         let (log, spotted) = on_decodes(&msgs, vrx, rf_hz, &pskrep);
-                        let _ = fanout.send(WsEvent::Log(log));
+                        let _ = fanout.send(WsEvent::Log {
+                            owner: owner.clone(),
+                            log,
+                        });
                         if spotted > 0 && std::env::var("HL2_DEBUG").is_ok() {
                             eprintln!("[HUB] ft8 slot {slot}: {spotted} spot(s) queued");
                         }
@@ -2463,6 +2848,8 @@ fn spawn_ft4_decode(
     session: std::sync::Arc<Mutex<Option<Session>>>,
     vrx_slot: u8,
     vrx: VrxState,
+    owner: Option<ClientId>,
+    offset: std::sync::Arc<std::sync::atomic::AtomicI32>,
     pskrep: crate::pskrep_hook::SharedPsk,
 ) -> DecodeTask {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2511,9 +2898,14 @@ fn spawn_ft4_decode(
                         if std::env::var("HL2_DEBUG").is_ok() {
                             eprintln!("[HUB] ft4 slot {slot} decoded {n} row(s)");
                         }
+                        let mut vrx = vrx;
+                        vrx.offset_hz = offset.load(std::sync::atomic::Ordering::Relaxed);
                         let rf_hz = rf_for_vrx(&session, vrx_slot, vrx.offset_hz);
                         let (log, spotted) = on_decodes(&msgs, vrx, rf_hz, &pskrep);
-                        let _ = fanout.send(WsEvent::Log(log));
+                        let _ = fanout.send(WsEvent::Log {
+                            owner: owner.clone(),
+                            log,
+                        });
                         if spotted > 0 && std::env::var("HL2_DEBUG").is_ok() {
                             eprintln!("[HUB] ft4 slot {slot}: {spotted} spot(s) queued");
                         }
@@ -2558,6 +2950,8 @@ fn spawn_js8_decode(
     session: std::sync::Arc<Mutex<Option<Session>>>,
     vrx_slot: u8,
     vrx: VrxState,
+    owner: Option<ClientId>,
+    offset: std::sync::Arc<std::sync::atomic::AtomicI32>,
     pskrep: crate::pskrep_hook::SharedPsk,
 ) -> DecodeTask {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2599,6 +2993,8 @@ fn spawn_js8_decode(
                         if std::env::var("HL2_DEBUG").is_ok() {
                             eprintln!("[HUB] js8 step decoded {n} frame(s)");
                         }
+                        let mut vrx = vrx;
+                        vrx.offset_hz = offset.load(std::sync::atomic::Ordering::Relaxed);
                         let rf_hz = rf_for_vrx(&session, vrx_slot, vrx.offset_hz);
                         let (log, spotted) = on_decodes(&msgs, vrx, rf_hz, &pskrep);
                         if spotted > 0 && std::env::var("HL2_DEBUG").is_ok() {
@@ -2608,7 +3004,10 @@ fn spawn_js8_decode(
                         // gone (or lagged) the send returns `Err`, and
                         // that's fine — dedup / re-arm is in the decoder,
                         // not in us, so no retry.
-                        let _ = fanout.send(WsEvent::Log(log));
+                        let _ = fanout.send(WsEvent::Log {
+                            owner: owner.clone(),
+                            log,
+                        });
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -2626,11 +3025,14 @@ fn spawn_js8_decode(
     }
 }
 
-/// The spectrum pipeline. Reads `Hl2Event`s from the Hl2 pump; accumulates
-/// raw samples into one FFT window, computes the magnitude spectrum,
-/// max-pools into `cfg.wideband_bins` linear bins. The most-recently-computed
-/// frame is held in `latest` and re-broadcast to every subscriber at most
-/// once every `BROADCAST_INTERVAL_MS`
+/// The spectrum pipeline. Reads `Hl2Event`s from the Hl2 pump and, for
+/// every spectrum source somebody is displaying (`demand[src_key] > 0`:
+/// EP4 wideband and/or any of the EP6 RX slots), accumulates one FFT
+/// window, computes the magnitude spectrum and max-pools it into
+/// `cfg.wideband_bins` linear bins. Sources nobody displays cost nothing.
+/// The most recent frame per source is broadcast at most once every
+/// `BROADCAST_INTERVAL_MS`, tagged with its source; each connection forwards
+/// only its own source's frames (and computes its own S-meter from them).
 ///
 /// Exits when the pump's channel closes.
 const BROADCAST_INTERVAL_MS: u64 = 33; // ~30 fps
@@ -2638,123 +3040,89 @@ async fn run_spectral(
     cfg: HubConfig,
     mut ev_rx: mpsc::UnboundedReceiver<Hl2Event>,
     fanout: std::sync::Arc<Fanout>,
-    spectrum_source: std::sync::Arc<std::sync::Mutex<SpectrumSource>>,
-    spectrum_rev: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    meter: std::sync::Arc<crate::meter::MeterState>,
-    passband_bw: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    passband_mode: std::sync::Arc<std::sync::atomic::AtomicU32>,
-    speed_hz: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    demand: std::sync::Arc<std::sync::Mutex<[usize; SPECTRUM_SOURCES]>>,
 ) {
-    let n_fft = cfg.accumulate_blocks * IQ_PAIRS_PER_BLOCK;
     use num_complex::Complex;
+    let n_fft = cfg.accumulate_blocks * IQ_PAIRS_PER_BLOCK;
 
-    // Hann window over one FFT window (identical for both sources since the
-    // window length is fixed at `n_fft`).
-    let mut window = vec![0.0f32; n_fft];
-    for (i, v) in window.iter_mut().enumerate() {
-        *v = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / n_fft as f32).cos());
-    }
+    // Hann window, applied as samples are accumulated.
+    let window: Vec<f32> = (0..n_fft)
+        .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / n_fft as f32).cos()))
+        .collect();
 
-    // Accumulator of complex I/Q samples (re,im pairs) ready for one FFT.
-    let mut acc: Vec<Complex<f32>> = Vec::with_capacity(n_fft);
+    let mut acc: [Vec<Complex<f32>>; SPECTRUM_SOURCES] = Default::default();
+    let mut latest: [Option<std::sync::Arc<Vec<u16>>>; SPECTRUM_SOURCES] = Default::default();
     let mut buf: Vec<Complex<f32>> = Vec::with_capacity(n_fft);
-    let mut mags: Vec<u16> = Vec::with_capacity(cfg.wideband_bins);
 
     let mut planner = FftPlanner::new();
     let fft = planner.plan_fft_forward(n_fft);
 
-    // The `spectrum_rev` value we last saw; if it has a different value when
-    // we're about to accept a frame, the accumulator may contain samples from
-    // the previous (now-mismatched) source and must be discarded.
-    let mut seen_src_rev = spectrum_rev.load(std::sync::atomic::Ordering::Relaxed);
-    // Monotonic counter of completed FFT frames, used as the frame sequence
-    // tag (the EP6 baseband pump exposes no per-chunk seq, so we synthesize
-    // one).
-    let mut frame_seq: u32 = 0;
-
-    // Latest-computed frame, awaited by the broadcast tick below.
-    let mut latest: Option<(u32, Vec<u16>)> = None;
+    // Take one FFT window off the front of `acc`: remove DC, FFT, pool to
+    // display bins.
+    let mut frame = |acc: &mut Vec<Complex<f32>>| -> Vec<u16> {
+        let n = n_fft.min(acc.len());
+        buf.clear();
+        buf.extend_from_slice(&acc[..n]);
+        acc.drain(..n);
+        if n > 0 {
+            let (mut re, mut im) = (0.0f32, 0.0f32);
+            for x in buf.iter() {
+                re += x.re;
+                im += x.im;
+            }
+            let (re, im) = (re / n as f32, im / n as f32);
+            for x in buf.iter_mut() {
+                x.re -= re;
+                x.im -= im;
+            }
+        }
+        fft.process(buf.as_mut_slice());
+        let mut mags = Vec::with_capacity(cfg.wideband_bins);
+        display_mags_into(&buf, cfg.wideband_bins, &mut mags);
+        mags
+    };
+    let push = |acc: &mut Vec<Complex<f32>>, re: f32, im: f32| {
+        let w = window[acc.len() % n_fft];
+        acc.push(Complex::new(re * w, im * w));
+    };
 
     let mut tick = tokio::time::interval(tokio::time::Duration::from_millis(BROADCAST_INTERVAL_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    // Push one accumulated value (either the real value for EP4 or the complex
-    // I/Q pair for EP6) into the accumulator, applying the Hann taper.
-    let _ = &window;
-    macro_rules! push_iq {
-        ($re:expr, $im:expr) => {{
-            // We flush the moment `acc.len() == n_fft`, so no sample is ever
-            // seen past position `n_fft-1` while `acc.len() < n_fft`.
-            let idx = acc.len() % n_fft;
-            acc.push(Complex::new($re * window[idx], $im * window[idx]));
-        }};
-    }
-
-    macro_rules! finish_frame {
-        () => {{
-            let n = n_fft.min(acc.len());
-            buf.clear();
-            buf.extend_from_slice(&acc[..n]);
-            acc.drain(..n);
-
-            if n > 0 {
-                let mut re_sum = 0.0f32;
-                let mut im_sum = 0.0f32;
-                for x in buf.iter() {
-                    re_sum += x.re;
-                    im_sum += x.im;
-                }
-                let re_mean = re_sum / n as f32;
-                let im_mean = im_sum / n as f32;
-                for x in buf.iter_mut() {
-                    x.re -= re_mean;
-                    x.im -= im_mean;
-                }
-            }
-
-            fft.process(buf.as_mut_slice());
-
-            display_mags_into(&buf, cfg.wideband_bins, &mut mags);
-
-            let seq = frame_seq;
-            frame_seq = frame_seq.wrapping_add(1);
-            latest = Some((seq, mags.clone()));
-        }};
-    }
-
-    'outer: loop {
+    loop {
         tokio::select! {
             biased; // Keep up with the pump first; broadcast is best-effort.
 
             res = ev_rx.recv() => {
-                let Some(ev) = res else { break 'outer };
-
-                let cur_src = spectrum_source.lock().unwrap().clone();
-                let cur_rev = spectrum_rev.load(std::sync::atomic::Ordering::Relaxed);
-                if cur_rev != seen_src_rev {
-                    acc.clear();
-                    seen_src_rev = cur_rev;
+                let Some(ev) = res else { break };
+                let want = *demand.lock().unwrap();
+                // A source nobody displays any more starts clean next time.
+                for k in 0..SPECTRUM_SOURCES {
+                    if want[k] == 0 && !acc[k].is_empty() {
+                        acc[k].clear();
+                        latest[k] = None;
+                    }
                 }
-
                 match ev {
-                    Hl2Event::Block(b) if matches!(cur_src, SpectrumSource::Ep4) => {
-                        for &s in &b.samples {
-                            let v = s as f32 / 32768.0;
-                            push_iq!(v, 0.0);
+                    Hl2Event::Block(b) if want[0] > 0 => {
+                        for &v in &b.samples {
+                            push(&mut acc[0], v as f32 / 32768.0, 0.0);
                         }
-                        if acc.len() >= n_fft {
-                            finish_frame!();
+                        if acc[0].len() >= n_fft {
+                            latest[0] = Some(std::sync::Arc::new(frame(&mut acc[0])));
                         }
                     }
                     Hl2Event::Baseband(bc) => {
-                        if let SpectrumSource::Ep6 { slot } = &cur_src {
-                            if let Some(iq) = bc.per_rx.get(slot.wrapping_sub(1) as usize) {
-                                for &c in iq {
-                                    push_iq!(c.re, c.im);
-                                }
-                                if acc.len() >= n_fft {
-                                    finish_frame!();
-                                }
+                        for k in 1..SPECTRUM_SOURCES {
+                            if want[k] == 0 {
+                                continue;
+                            }
+                            let Some(iq) = bc.per_rx.get(k - 1) else { continue };
+                            for &c in iq {
+                                push(&mut acc[k], c.re, c.im);
+                            }
+                            if acc[k].len() >= n_fft {
+                                latest[k] = Some(std::sync::Arc::new(frame(&mut acc[k])));
                             }
                         }
                     }
@@ -2768,48 +3136,121 @@ async fn run_spectral(
             }
 
             _ = tick.tick() => {
-                if let Some((seq, mags)) = latest.take() {
-                    // S-meter: for an EP6 (per-slot) display, the band
-                    // spectrum's *quietest bins* are the noise floor and the
-                    // *passband peak* is the signal — both mode-agnostic
-                    // (see `crate::meter::compute_s_meter`). The passband
-                    // window is the running receiver's channel bandwidth
-                    // mapped to display bins.
-                    {
-                        let cur_src = spectrum_source.lock().unwrap().clone();
-                        if let SpectrumSource::Ep6 { slot } = cur_src {
-                            let bw_hz = passband_bw.load(std::sync::atomic::Ordering::Relaxed);
-                            if bw_hz > 0 {
-                                // Each display bin spans `(span / bins)` Hz
-                                // (full-bandwidth baseband, `span` ≈ source
-                                // rate). The passband in display bins =
-                                // bw / bin_span.
-                                let span_hz = spectrum_span(
-                                    &SpectrumSource::Ep6 { slot },
-                                    speed_hz.load(std::sync::atomic::Ordering::Relaxed) as u32,
-                                ) as f64;
-                                let bin_span = span_hz / mags.len() as f64;
-                                let width = if bin_span > 0.0 {
-                                    ((bw_hz as f64 / bin_span) as usize).max(1)
-                                } else {
-                                    1
-                                };
-                                let shape = crate::meter::PassbandShape::from_u32(
-                                    passband_mode.load(std::sync::atomic::Ordering::Relaxed),
-                                );
-                                let (lev, fl) =
-                                    crate::meter::compute_s_meter(&mags, width, shape, 25);
-                                meter.set(slot, lev, fl);
-                            } else {
-                                meter.set(0, -120.0, -120.0);
-                            }
-                        } else {
-                            meter.set(0, -120.0, -120.0);
-                        }
+                for (k, slot) in latest.iter_mut().enumerate() {
+                    if let Some(mags) = slot.take() {
+                        let _ = fanout.send(WsEvent::Wideband { src: k as u8, mags });
                     }
-                    let _ = fanout.send(WsEvent::Wideband { seq, mags });
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(last: u8, in_service: bool) -> DiscoveryInfo {
+        DiscoveryInfo {
+            mac: [0; 6],
+            gateware_major: 0,
+            gateware_minor: 0,
+            board_id: 6,
+            rx_count: 4,
+            is_sending: false,
+            sample_16bit: true,
+            ip: [10, 0, 0, last],
+            addr: format!("10.0.0.{last}:1024"),
+            in_service,
+        }
+    }
+
+    #[test]
+    fn merge_marks_every_started_radio_in_service() {
+        // .2 was started earlier (stale `in_service` in the discovery cache)
+        // and has since been stopped; .3 and .4 are running now, .4 is not
+        // answering discovery because it is streaming.
+        let discovered = vec![dev(2, true), dev(3, false)];
+        let out = merge_devices(discovered, vec![dev(3, true), dev(4, true)]);
+        let by_ip = |n: u8| out.iter().find(|d| d.ip[3] == n).unwrap();
+        assert_eq!(out.len(), 3);
+        assert!(!by_ip(2).in_service);
+        assert!(by_ip(3).in_service && by_ip(3).is_sending);
+        assert!(by_ip(4).in_service);
+    }
+}
+
+#[cfg(test)]
+mod nco_tests {
+    use super::*;
+
+    const HW: u32 = 96_000; // 192 kHz DDC → ±96 kHz window
+
+    fn sp(center: i64, half: i64) -> Span {
+        Span { center, half }
+    }
+
+    #[test]
+    fn alone_the_nco_follows_me() {
+        assert_eq!(
+            plan_nco(Some(7_074_000), HW, &[], sp(14_074_000, 3_000)),
+            NcoPlan::Move(14_074_000)
+        );
+        // Untuned slot: the first tune sets it even if (stale) others exist.
+        assert_eq!(
+            plan_nco(None, HW, &[sp(7_074_000, 3_000)], sp(7_100_000, 3_000)),
+            NcoPlan::Move(7_100_000)
+        );
+        assert_eq!(
+            plan_nco(Some(7_074_000), HW, &[], sp(7_074_000, 3_000)),
+            NcoPlan::Keep
+        );
+    }
+
+    #[test]
+    fn shared_slot_keeps_nco_when_i_fit() {
+        let others = [sp(7_074_000, 3_000)];
+        assert_eq!(
+            plan_nco(Some(7_074_000), HW, &others, sp(7_150_000, 3_000)),
+            NcoPlan::Keep
+        );
+    }
+
+    #[test]
+    fn shared_slot_moves_nco_when_everyone_fits() {
+        let others = [sp(7_074_000, 3_000)];
+        // 7.200 is outside 7.074 ± 96 k, but 7.071..7.203 spans 132 kHz < 192 kHz.
+        assert_eq!(
+            plan_nco(Some(7_074_000), HW, &others, sp(7_200_000, 3_000)),
+            NcoPlan::Move((7_071_000 + 7_203_000) / 2)
+        );
+    }
+
+    #[test]
+    fn shared_slot_refuses_when_no_nco_fits() {
+        let others = [sp(7_074_000, 3_000)];
+        assert_eq!(
+            plan_nco(Some(7_074_000), HW, &others, sp(14_074_000, 3_000)),
+            NcoPlan::Refuse
+        );
+        // An auto-decode target pins the window just like a receiver.
+        let auto = [
+            sp(7_074_000, AUTO_TARGET_HALF_HZ),
+            sp(7_078_000, AUTO_TARGET_HALF_HZ),
+        ];
+        assert_eq!(
+            plan_nco(Some(7_074_000), HW, &auto, sp(7_300_000, 3_000)),
+            NcoPlan::Refuse
+        );
+    }
+
+    #[test]
+    fn spectrum_source_keys() {
+        assert_eq!(src_key(&SpectrumSource::Ep4), 0);
+        assert_eq!(src_key(&SpectrumSource::Ep6 { slot: 1 }), 1);
+        assert_eq!(src_key(&SpectrumSource::Ep6 { slot: 4 }), 4);
+        // Out-of-range slots clamp instead of indexing out of bounds.
+        assert_eq!(src_key(&SpectrumSource::Ep6 { slot: 9 }), 4);
+        assert_eq!(src_key(&SpectrumSource::Ep6 { slot: 0 }), 1);
     }
 }

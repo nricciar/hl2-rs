@@ -186,7 +186,40 @@ fn ws_url() -> String {
         "ws"
     };
     let host = l.host().unwrap_or_else(|_| "localhost:8080".into());
-    format!("{proto}://{host}/api/ws")
+    format!("{proto}://{host}/api/ws?client={}", client_id())
+}
+
+/// This browser's user id: persisted in `localStorage` so every tab and
+/// every reload is the same user (and gets the same virtual receivers back).
+/// Falls back to a per-page id when storage is unavailable (private mode,
+/// blocked site data).
+fn client_id() -> String {
+    thread_local! {
+        static ID: String = load_client_id();
+    }
+    ID.with(|s| s.clone())
+}
+
+fn load_client_id() -> String {
+    const KEY: &str = "hl2.client";
+    let valid = |v: &str| {
+        (8..=64).contains(&v.len()) && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    };
+    let storage = web_sys::window().and_then(|w| w.local_storage().ok().flatten());
+    if let Some(st) = &storage {
+        if let Ok(Some(v)) = st.get_item(KEY) {
+            if valid(&v) {
+                return v;
+            }
+        }
+    }
+    let id: String = (0..4)
+        .map(|_| format!("{:08x}", (js_sys::Math::random() * u32::MAX as f64) as u32))
+        .collect();
+    if let Some(st) = storage {
+        let _ = st.set_item(KEY, &id);
+    }
+    id
 }
 
 struct Shared {
@@ -227,7 +260,13 @@ struct Shared {
     timers: RefCell<Vec<Closure<dyn FnMut()>>>,
     rearming: RefCell<bool>,
     devices: RefCell<Vec<hl2_common::DiscoveryInfo>>,
+    /// The radio (dotted-quad IP) this tab views. Mirrored from the server's
+    /// `SharedState.radio`, or set locally by a device click (see
+    /// [`Shared::select_radio`]).
     active_device: RefCell<Option<String>>,
+    /// `true` between a local `select` and the first state for that radio:
+    /// snapshots still in flight from the previous radio are ignored.
+    pending_select: RefCell<bool>,
     last_state_at: RefCell<u64>,
     /// User's spectrum source. `None` means "EP4 — wideband". `Some(slot)`
     /// means "EP6 slot N".
@@ -243,8 +282,14 @@ struct Shared {
     /// The RX slot (1-based) the virtual-receiver panel is currently targeting
     /// Defaults to RX1.
     vrx_slot: RefCell<u8>,
-    /// Active virtual receivers
+    /// This user's virtual receivers (server-side, mirrored).
     vrx: RefCell<std::collections::BTreeMap<u8, hl2_common::VrxState>>,
+    /// Other users' receivers on this radio, by slot (they pin the NCO).
+    other_vrx: RefCell<BTreeMap<u8, Vec<hl2_common::VrxState>>>,
+    /// The absolute frequency this user wants to listen to per slot. The
+    /// slot's NCO is shared; the server places our receiver at this
+    /// frequency (offset from the NCO) via `tunevrx`.
+    my_freq: RefCell<BTreeMap<u8, u32>>,
     /// Auto-decode monitors (headless), keyed by RX slot, mirrored from
     /// `SharedState.auto_monitors`. Presence of a slot = auto decode is on
     /// for that slot; the `Vec` carries the (mode, target-frequency) readout.
@@ -306,6 +351,7 @@ impl Shared {
             rearming: RefCell::new(false),
             devices: RefCell::new(Vec::new()),
             active_device: RefCell::new(None),
+            pending_select: RefCell::new(false),
             last_state_at: RefCell::new(0),
             spectrum_source: RefCell::new(Some(1)),
             spectrum_center_hz: RefCell::new(None),
@@ -313,6 +359,8 @@ impl Shared {
             audio: Audio::new(),
             vrx_slot: RefCell::new(1),
             vrx: RefCell::new(std::collections::BTreeMap::new()),
+            other_vrx: RefCell::new(BTreeMap::new()),
+            my_freq: RefCell::new(BTreeMap::new()),
             auto_monitors: RefCell::new(std::collections::BTreeMap::new()),
             vrx_cfg: RefCell::new(std::collections::BTreeMap::new()),
             vrx_levels: RefCell::new(std::collections::BTreeMap::new()),
@@ -357,8 +405,30 @@ impl Shared {
             Err(_) => return,
         };
 
+        // Which radio does this snapshot describe? The server runs several;
+        // this tab views one. A snapshot for another radio is either stale
+        // (sent before our `select` took effect) or the server telling us
+        // which radio we are on (connect / Start with nothing selected).
+        let mut radio_changed = false;
+        let mut other_radio = false;
+        if let Some(r) = &resp.state.radio {
+            let cur = sh.active_device.borrow().clone();
+            if *sh.pending_select.borrow() {
+                if cur.as_deref() == Some(r.as_str()) {
+                    *sh.pending_select.borrow_mut() = false;
+                    radio_changed = true;
+                } else {
+                    other_radio = true;
+                }
+            } else if cur.as_deref() != Some(r.as_str()) {
+                sh.reset_for_radio_switch();
+                *sh.active_device.borrow_mut() = Some(r.clone());
+                radio_changed = true;
+            }
+        }
+
         // Apply the embedded state only if it isn't stale.
-        let fresh = resp.state.state_at >= *sh.last_state_at.borrow();
+        let fresh = !other_radio && resp.state.state_at >= *sh.last_state_at.borrow();
         if fresh {
             *sh.last_state_at.borrow_mut() = resp.state.state_at;
 
@@ -395,8 +465,8 @@ impl Shared {
                 if !already_set {
                     // Default start frequency: RX1 at 14.074 MHz. Server-side
                     // this registers the RX1 slot in the fanout
-                    sh.tuning.borrow_mut().insert(1, 14_074_000);
-                    Shared::send_tune(sh, 1, 14_074_000);
+                    sh.my_freq.borrow_mut().insert(1, 14_074_000);
+                    Shared::send_tune_vrx(sh, 1, 14_074_000);
                 }
             }
 
@@ -431,6 +501,14 @@ impl Shared {
             if *sh.floor_auto.borrow() && next_source != prev_source {
                 *sh.auto_recenter.borrow_mut() = true;
             }
+            if radio_changed {
+                // Follow the new radio's displayed slot so the active tab
+                // (and therefore `reconcile_vrx`'s notion of "active")
+                // matches what this radio is showing.
+                if let Some(slot) = next_source {
+                    *sh.vrx_slot.borrow_mut() = slot;
+                }
+            }
             *sh.spectrum_center_hz.borrow_mut() = resp.state.spectrum_center_hz;
             *sh.spectrum_span_hz.borrow_mut() = resp.state.spectrum_span_hz;
             // Mirror the per-slot virtual receivers (audio) so the control
@@ -438,6 +516,22 @@ impl Shared {
             // entry is a full `VrxState` (slot / offset / mode / bw / gain /
             // rate / muted), keyed by RX slot.
             *sh.vrx.borrow_mut() = resp.state.vrx.clone();
+            *sh.other_vrx.borrow_mut() = resp.state.other_vrx.clone();
+            // Where the server actually put our receivers is the truth.
+            {
+                let mut mf = sh.my_freq.borrow_mut();
+                for (slot, v) in resp.state.vrx.iter() {
+                    if let Some(&nco) = resp.state.tuning.get(slot).filter(|n| **n != 0) {
+                        mf.insert(*slot, (nco as i64 + v.offset_hz as i64).max(0) as u32);
+                    }
+                }
+            }
+            if radio_changed {
+                // Adopt the receivers this radio is already running as our
+                // intent, so `reconcile_vrx` below leaves them exactly as
+                // they are instead of muting / tearing them down.
+                sh.seed_vrx_cfg_from_server();
+            }
             // Mirror the per-slot signal-level meters (dB FS); these come in
             // with *every* fresh `SharedState` — including the periodic
             // `welcome` re-broadcast the hub sends on a ~100 ms tick while
@@ -477,12 +571,15 @@ impl Shared {
                         .join(".")
                 })
                 .collect();
-            // Keep the current selection if it is still present; otherwise
-            // default to the first discovered radio.
-            if !ips.contains(&sh.active_device.borrow().clone().unwrap_or_default()) {
-                *sh.active_device.borrow_mut() = ips.into_iter().next();
-            }
             *sh.devices.borrow_mut() = devs.clone();
+            // The server picks this tab's radio on connect (`state.radio`).
+            // Only when it had none to pick (nothing discovered yet) do we
+            // select the first discovered radio ourselves.
+            if sh.active_device.borrow().is_none() {
+                if let Some(ip) = ips.into_iter().next() {
+                    Shared::select_radio(sh, ip);
+                }
+            }
         }
 
         if let Some(err) = &resp.error {
@@ -590,7 +687,84 @@ impl Shared {
         if changed {
             sh.notify();
         }
+        // After a reconnect, go back to the radio this tab was viewing (the
+        // server would otherwise pick its default for the new connection).
+        let ip = sh.active_device.borrow().clone();
+        if let Some(ip) = ip {
+            *sh.pending_select.borrow_mut() = true;
+            Shared::send_select(sh, &ip);
+        }
         Shared::send_discover(sh);
+    }
+
+    fn send_select(sh: &Rc<Self>, ip: &str) {
+        let msg =
+            serde_json::json!({ "id": 17u64, "cmd": "select", "data": { "ip": ip } }).to_string();
+        if let Some(c) = sh.client.borrow().as_ref() {
+            let _ = c.send_text(&msg);
+        }
+    }
+
+    /// View (and control) another radio. The server keeps the radio we are
+    /// leaving running exactly as it is; this only switches what this tab
+    /// shows and which radio its commands go to.
+    fn select_radio(sh: &Rc<Self>, ip: String) {
+        if sh.active_device.borrow().as_deref() == Some(ip.as_str()) {
+            return;
+        }
+        sh.reset_for_radio_switch();
+        *sh.active_device.borrow_mut() = Some(ip.clone());
+        *sh.pending_select.borrow_mut() = true;
+        Shared::send_select(sh, &ip);
+        sh.notify();
+    }
+
+    /// Forget everything this tab cached about the previous radio, so its
+    /// local intent (receiver configs, mute choices, start edge) can never
+    /// be applied to the next one, and its waterfall / decodes don't mix in.
+    fn reset_for_radio_switch(&self) {
+        self.vrx_cfg.borrow_mut().clear();
+        self.vrx.borrow_mut().clear();
+        self.other_vrx.borrow_mut().clear();
+        self.my_freq.borrow_mut().clear();
+        self.vrx_levels.borrow_mut().clear();
+        self.vrx_floor_db.borrow_mut().clear();
+        self.auto_monitors.borrow_mut().clear();
+        self.history.borrow_mut().clear();
+        self.latest.borrow_mut().clear();
+        self.decode_log.borrow_mut().clear();
+        *self.clip_base.borrow_mut() = 0;
+        *self.started_prev.borrow_mut() = false;
+        *self.started_local.borrow_mut() = false;
+        *self.auto_recenter.borrow_mut() = true;
+    }
+
+    /// Seed the per-slot receiver intent from what the server is running,
+    /// so a freshly selected radio's receivers are adopted untouched.
+    fn seed_vrx_cfg_from_server(&self) {
+        let running = self.vrx.borrow().clone();
+        let mut cfg = self.vrx_cfg.borrow_mut();
+        for (slot, v) in running {
+            let mode = match v.mode {
+                hl2_common::VrxMode::Usb => VrxModeChoice::Usb,
+                hl2_common::VrxMode::Lsb => VrxModeChoice::Lsb,
+                hl2_common::VrxMode::Am => VrxModeChoice::Am,
+                hl2_common::VrxMode::Fm => VrxModeChoice::Fm,
+                hl2_common::VrxMode::FmNarrow => VrxModeChoice::FmNarrow,
+                hl2_common::VrxMode::Ft8 => VrxModeChoice::Ft8,
+                hl2_common::VrxMode::Js8 => VrxModeChoice::Js8,
+                hl2_common::VrxMode::Ft4 => VrxModeChoice::Ft4,
+            };
+            cfg.insert(
+                slot,
+                VrxSlotCfg {
+                    mode,
+                    bw_hz: v.bw_hz,
+                    gain_db: v.gain_db,
+                    muted: v.muted,
+                },
+            );
+        }
     }
 
     fn send_discover(sh: &Rc<Self>) {
@@ -668,7 +842,7 @@ impl Shared {
     /// selector does.
     fn send_vrx(sh: &Rc<Self>, mode: &str, bw_hz: u32, gain_db: f32) {
         let slot = *sh.vrx_slot.borrow();
-        let Some(msg) = vrx_cmd_msg(slot, mode, bw_hz, gain_db) else {
+        let Some(msg) = vrx_cmd_msg(slot, sh.my_offset(slot), mode, bw_hz, gain_db) else {
             return;
         };
         if let Some(c) = sh.client.borrow().as_ref() {
@@ -744,7 +918,7 @@ impl Shared {
         }
         let cfg = hl2_common::VrxCfg {
             slot,
-            offset_hz: 0,
+            offset_hz: self.my_offset(slot),
             mode: match c.mode {
                 VrxModeChoice::Lsb => hl2_common::VrxMode::Lsb,
                 VrxModeChoice::Am => hl2_common::VrxMode::Am,
@@ -885,17 +1059,45 @@ impl Shared {
     /// * **EP4** (raw wideband): no NCO exists, so `0` — the stepper
     ///   additionally gets the `ep4` flag from the caller, forcing the `.off`
     ///   class and a descriptive tooltip.
+    ///
+    /// With a shared NCO this is *our* listening frequency on the slot
+    /// (`my_freq`), falling back to the NCO when we haven't picked one.
     fn freq_for(&self) -> Option<u32> {
-        let tuning = self.tuning.borrow();
         match *self.spectrum_source.borrow() {
-            Some(slot) => Some(tuning.get(&slot).copied().unwrap_or(0)),
+            Some(slot) => Some(
+                self.my_freq
+                    .borrow()
+                    .get(&slot)
+                    .copied()
+                    .unwrap_or_else(|| self.tuning.borrow().get(&slot).copied().unwrap_or(0)),
+            ),
             None => Some(0),
         }
     }
 
-    fn send_tune(sh: &Rc<Self>, slot: u8, freq_hz: u32) {
+    /// Our receiver's offset from the slot's (shared) NCO: where `my_freq`
+    /// sits in the window, else wherever the server has it, else centred.
+    fn my_offset(&self, slot: u8) -> i32 {
+        let nco = self.tuning.borrow().get(&slot).copied().filter(|n| *n != 0);
+        let half = (*self.speed_hz.borrow() / 2) as i64;
+        if let (Some(nco), Some(f)) = (nco, self.my_freq.borrow().get(&slot).copied()) {
+            let off = f as i64 - nco as i64;
+            if off.abs() < half {
+                return off as i32;
+            }
+        }
+        self.vrx
+            .borrow()
+            .get(&slot)
+            .map(|v| v.offset_hz)
+            .unwrap_or(0)
+    }
+
+    /// Put our receiver on `slot` at `freq_hz`; the server moves the shared
+    /// NCO only if every other receiver still fits (else it refuses).
+    fn send_tune_vrx(sh: &Rc<Self>, slot: u8, freq_hz: u32) {
         let msg =
-            format!(r#"{{"id":4,"cmd":"tune","data":{{"slot":{slot},"freq_hz":{freq_hz}}}}}"#);
+            format!(r#"{{"id":4,"cmd":"tunevrx","data":{{"slot":{slot},"freq_hz":{freq_hz}}}}}"#);
         if let Some(c) = sh.client.borrow().as_ref() {
             let _ = c.send_text(&msg);
         }
@@ -990,7 +1192,7 @@ impl Shared {
     }
 }
 
-fn vrx_cmd_msg(slot: u8, mode: &str, bw_hz: u32, gain_db: f32) -> Option<String> {
+fn vrx_cmd_msg(slot: u8, offset_hz: i32, mode: &str, bw_hz: u32, gain_db: f32) -> Option<String> {
     let mode = match mode {
         "lsb" => hl2_common::VrxMode::Lsb,
         "am" => hl2_common::VrxMode::Am,
@@ -1004,7 +1206,7 @@ fn vrx_cmd_msg(slot: u8, mode: &str, bw_hz: u32, gain_db: f32) -> Option<String>
     };
     let cfg = hl2_common::VrxCfg {
         slot,
-        offset_hz: 0, // centred on the tune (one receiver per slot for now)
+        offset_hz,
         mode,
         bw_hz,
         gain_db,
@@ -1067,15 +1269,10 @@ fn freq_stepper(sh: Rc<Shared>, freq: Option<u32>, started: bool, ep4: bool) -> 
         return html! { <div class="fstep off"><span class="fstep-dot">{"— . — — — . — — —"}</span></div> };
     };
     let str_freq = fmt_freq(hz);
-    // Lock the stepper while the *displayed* slot has auto-decode running:
-    // the decoders are built against this NCO, and a `Tune` here would tear
-    // them down on the server.
-    let src = *sh.spectrum_source.borrow();
-    let auto_locked = src.is_some_and(|s| {
-        let am = sh.auto_monitors.borrow();
-        am.get(&s).is_some_and(|v| !v.is_empty())
-    });
-    let enabled = started && !ep4 && !auto_locked;
+    // The NCO is shared and the server arbitrates (a tune that would push
+    // another user's receiver or an auto-decode target out of the window is
+    // refused), so the stepper is never locked client-side.
+    let enabled = started && !ep4;
     let cls = if enabled { "fstep" } else { "fstep off" };
     let mut parts: Vec<Html> = Vec::new();
     for (pos, ch) in str_freq.chars().enumerate() {
@@ -1083,7 +1280,7 @@ fn freq_stepper(sh: Rc<Shared>, freq: Option<u32>, started: bool, ep4: bool) -> 
         let shc_dn = sh.clone();
         let pos_s = pos.to_string();
         parts.push(html! {
-            <span class="fstep-digit" title={if enabled { "hover top half for +1 (carries left) · bottom half for −1 (borrows left); click to step" } else if auto_locked { "auto decode is on — NCO locked (toggle it off to tune)" } else if ep4 { "EP4 (raw wideband) has no NCO — pick an RX slot to tune" } else { "start the radio (On) to tune" }}>
+            <span class="fstep-digit" title={if enabled { "hover top half for +1 (carries left) · bottom half for −1 (borrows left); click to step" } else if ep4 { "EP4 (raw wideband) has no NCO — pick an RX slot to tune" } else { "start the radio (On) to tune" }}>
                 <span class="fstep-half fstep-half-top" role="button"
                       aria-label={format!("increment digit at position {pos_s} by one")}
                       onclick={Callback::from(move |_| step_and_send(&shc_up, move |prev| step_freq(prev, pos, 1)))}></span>
@@ -1114,9 +1311,9 @@ fn step_and_send(sh: &Rc<Shared>, f: impl Fn(u32) -> u32) {
         Some(s) => s,
         None => *sh.tuning.borrow().keys().next().unwrap_or(&1),
     };
-    sh.tuning.borrow_mut().insert(slot, next);
+    sh.my_freq.borrow_mut().insert(slot, next);
     if *sh.started.borrow() {
-        Shared::send_tune(sh, slot, next);
+        Shared::send_tune_vrx(sh, slot, next);
     }
     sh.notify();
 }
@@ -1340,14 +1537,29 @@ fn draw_all(sh: &Shared) {
     // (Mode → tint key via `vrx_mode_str_sideband`: LSB blue, USB/FT8 green,
     // AM amber — a symmetric band about the tune.) On EP4 there is no DDC'd
     // baseband to place them against, so no overlays.
-    let vrx_bands: Vec<(i32, String, u32)> = if folded {
-        Vec::new()
-    } else {
-        sh.vrx
+    let shown = *sh.spectrum_source.borrow();
+    let vrx_bands: Vec<(i32, String, u32)> = match (folded, shown) {
+        (false, Some(slot)) => sh
+            .vrx
             .borrow()
-            .iter()
-            .map(|(_, v)| (v.offset_hz, vrx_mode_str_sideband(v), v.bw_hz))
-            .collect()
+            .get(&slot)
+            .map(|v| vec![(v.offset_hz, vrx_mode_str_sideband(v), v.bw_hz)])
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    // Other users' receivers on the displayed slot, drawn dimmed.
+    let other_bands: Vec<(i32, String, u32)> = match (folded, shown) {
+        (false, Some(slot)) => sh
+            .other_vrx
+            .borrow()
+            .get(&slot)
+            .map(|vs| {
+                vs.iter()
+                    .map(|v| (v.offset_hz, vrx_mode_str_sideband(v), v.bw_hz))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
     };
 
     // Auto-decoder passbands: only for the *displayed* slot, and only when it
@@ -1374,6 +1586,11 @@ fn draw_all(sh: &Shared) {
         canvas::draw_panadapter(
             &pan, &mags, floor, ceil, w as usize, 250, center_hz, span_hz, folded,
         );
+        for (offset, sb, bw) in &other_bands {
+            canvas::draw_other_passband(
+                &pan, sb, *bw, w as usize, 250, center_hz, span_hz, *offset,
+            );
+        }
         for (offset, sb, bw) in &vrx_bands {
             canvas::draw_vrx_passband(&pan, sb, *bw, w as usize, 250, center_hz, span_hz, *offset);
         }
@@ -1387,6 +1604,9 @@ fn draw_all(sh: &Shared) {
         canvas::paint_waterfall(
             &wf, &history, floor, ceil, w as usize, 256, center_hz, span_hz, folded,
         );
+        for (offset, sb, bw) in &other_bands {
+            canvas::draw_other_passband(&wf, sb, *bw, w as usize, 256, center_hz, span_hz, *offset);
+        }
         for (offset, sb, bw) in &vrx_bands {
             canvas::draw_vrx_passband(&wf, sb, *bw, w as usize, 256, center_hz, span_hz, *offset);
         }
@@ -1765,8 +1985,7 @@ pub fn app() -> Html {
                                         let shc = sh.clone();
                                         let ip = ip.clone();
                                         move |_| {
-                                            *shc.active_device.borrow_mut() = Some(ip.clone());
-                                            shc.notify();
+                                            Shared::select_radio(&shc, ip.clone());
                                         }
                                     })}
                                 >
@@ -1805,6 +2024,9 @@ pub fn app() -> Html {
                                          shc.notify();
                                      })}>
                                       {format!("RX{n} ")}
+                                      {if sh21.other_vrx.borrow().get(&n).is_some_and(|v| !v.is_empty()) {
+                                          html! { <span class="rx-shared" title="Other users are listening on this RX: its center frequency only moves if they all stay in range">{"shared"}</span> }
+                                      } else { html! {} }}
                                   </a>
                               </li>
                           }

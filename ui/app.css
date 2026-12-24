@@ -89,6 +89,17 @@ h1 {
    the hub is currently streaming from. Distinct from the selection `.active`
    highlight (which is a user-action state): this one is a server-reported
    capability, and the UI can still be unselected / re-selected freely. */
+.rx-shared {
+    font-size: 0.6rem;
+    padding: 0.02rem 0.28rem;
+    margin-left: 0.15rem;
+    border-radius: 3px;
+    background: rgba(160, 160, 160, 0.14);
+    border: 1px solid rgba(160, 160, 160, 0.3);
+    opacity: 0.85;
+    vertical-align: middle;
+}
+
 .dev-inuse {
     font-size: 0.62rem;
     padding: 0.02rem 0.3rem;

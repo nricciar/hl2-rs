@@ -101,9 +101,16 @@ pub struct SharedState {
     /// Total displayed baseband bandwidth of the current spectrum source
     #[serde(default)]
     pub spectrum_span_hz: u32,
-    /// The active virtual receivers
+    /// **This user's** virtual receivers, keyed by RX slot. Receivers are
+    /// per user (one per user per slot); audio and own-receiver decodes go
+    /// only to their owner.
     #[serde(default)]
     pub vrx: BTreeMap<u8, VrxState>,
+    /// Every *other* user's receivers on this radio, by RX slot (anonymous).
+    /// They pin the slot's NCO: a tune that would push one out of the slot's
+    /// window is refused (see `ClientCmd::TuneVrx`).
+    #[serde(default)]
+    pub other_vrx: BTreeMap<u8, Vec<VrxState>>,
     /// Auto-decode monitors (headless, per-slot). Each entry describes one
     /// (slot, target-frequency) that the server is currently running a
     /// digital-mode decoder on. The UI uses this for the readout + the
@@ -154,6 +161,12 @@ pub struct SharedState {
     /// since X". Republished by the ~100 ms state heartbeat.
     #[serde(default)]
     pub adc_overload_events: u32,
+    /// Which radio this snapshot describes (dotted-quad IP, e.g.
+    /// `"169.254.19.221"`). The server can run several HL2s at once; each WS
+    /// connection views one of them (see [`ClientCmd::Select`]). `None` = the
+    /// connection has no radio selected (nothing discovered / configured).
+    #[serde(default)]
+    pub radio: Option<String>,
 }
 
 impl SharedState {
@@ -178,11 +191,13 @@ impl SharedState {
             spectrum_center_hz: None,
             spectrum_span_hz: 0,
             vrx: BTreeMap::new(),
+            other_vrx: BTreeMap::new(),
             auto_monitors: BTreeMap::new(),
             vrx_levels: BTreeMap::new(),
             vrx_floors: BTreeMap::new(),
             temperature_c: None,
             adc_overload_events: 0,
+            radio: None,
         }
     }
 }
@@ -464,7 +479,7 @@ pub mod spot {
 /// * `Ep4`   — the wideband real sample stream (76.8 MSps, full bandwidth).
 /// * `Ep6(slot)` — the DDC'd complex baseband of one receiver slot, at the
 ///   per-receiver DDC rate programmed at Start. `slot` is 1-based (RX1…RX7).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SpectrumSource {
     /// Raw wideband EP4 stream.
@@ -486,14 +501,27 @@ impl Default for SpectrumSource {
 pub enum ClientCmd {
     /// Run a discovery sweep and reply with the found devices.
     Discover,
+    /// Choose which radio (dotted-quad IP) **this connection** views and
+    /// controls. Every later command on the connection targets it. Never
+    /// starts or stops anything: a radio another connection (or this one,
+    /// earlier) started keeps running until someone sends `Stop` to it.
+    Select { ip: String },
     /// Start the HL2
     Start {
         initial_tuning: Option<BTreeMap<u8, u32>>,
     },
     /// Stop the HL2 (all clients see `started=false`).
     Stop,
-    /// Write the NCO for a single receiver slot.
+    /// Write the NCO for a single receiver slot. The NCO is shared: refused
+    /// if another user's receiver or a running auto-decode target would fall
+    /// outside the slot's new window; other users' receivers keep their
+    /// absolute frequency (their offsets shift).
     Tune { slot: u8, freq_hz: u32 },
+    /// Put **my** receiver on `slot` at absolute frequency `freq_hz`. Alone on
+    /// the slot → the NCO follows (offset 0). Otherwise my receiver's offset
+    /// moves within the current window, or the NCO moves if everyone still
+    /// fits, else the command is refused and nothing changes.
+    TuneVrx { slot: u8, freq_hz: u32 },
     /// Set the RX low-noise-amplifier gain (dB). Range −12…+48
     SetLnaGain { gain_db: i8 },
     /// Set the RX open-collector filter-bank relay mask (LSB-first: bit 0 =
@@ -519,13 +547,11 @@ pub enum ClientCmd {
     /// frequency in the slot's EP6 window (e.g. FT8 @ 7.074 and JS8 @ 7.078
     /// when the NCO is near 7 MHz); when disabled it tears them down.
     ///
-    /// Enabling also locks the slot's NCO in the UI (the stepper is
-    /// disabled while auto is on) so the decoders don't have to be
-    /// rebuilt on every 10 Hz nudge. A `Tune` command on a slot that has
-    /// auto-decode on (from another client, or after a UI race) tears the
-    /// slot's auto-decoders down (the NCO and the built decoders would
-    /// disagree) — the checkbox mirrors `auto_monitors`, so it flips to
-    /// off in the UI; the operator re-enables to rebuild them.
+    /// Auto-decode is **shared** (per radio slot, not per user): anyone can
+    /// toggle it and everyone viewing the radio gets its decodes. Its
+    /// targets pin the slot's NCO like receivers do: a tune that would push
+    /// one out of the window is refused; one that keeps them in rebuilds the
+    /// slot's decoders around the new NCO.
     AutoDecode { slot: u8, enabled: bool },
 }
 
@@ -692,6 +718,52 @@ mod tests {
         let p: ServerResponse = serde_json::from_str(&j).unwrap();
         assert_eq!(p.id, 42);
         assert!(p.ack);
+    }
+
+    #[test]
+    fn tunevrx_cmd_shape() {
+        let c: ClientCmd =
+            serde_json::from_str(r#"{"cmd":"tunevrx","data":{"slot":2,"freq_hz":7074000}}"#)
+                .unwrap();
+        assert_eq!(
+            c,
+            ClientCmd::TuneVrx {
+                slot: 2,
+                freq_hz: 7_074_000
+            }
+        );
+        // `other_vrx` is optional on the wire.
+        let j = serde_json::to_string(&SharedState::new(4)).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&j).unwrap();
+        v.as_object_mut().unwrap().remove("other_vrx");
+        let p: SharedState = serde_json::from_value(v).unwrap();
+        assert!(p.other_vrx.is_empty());
+    }
+
+    #[test]
+    fn select_cmd_shape() {
+        let cmd = r#"{"cmd":"select","data":{"ip":"169.254.19.221"}}"#;
+        let c: ClientCmd = serde_json::from_str(cmd).unwrap();
+        assert_eq!(
+            c,
+            ClientCmd::Select {
+                ip: "169.254.19.221".into()
+            }
+        );
+    }
+
+    #[test]
+    fn shared_state_radio_defaults_to_none() {
+        let mut s = SharedState::new(4);
+        s.radio = Some("10.0.0.2".into());
+        let j = serde_json::to_string(&s).unwrap();
+        let p: SharedState = serde_json::from_str(&j).unwrap();
+        assert_eq!(p.radio.as_deref(), Some("10.0.0.2"));
+        // A snapshot from an older server (no `radio` key) still decodes.
+        let mut v: serde_json::Value = serde_json::from_str(&j).unwrap();
+        v.as_object_mut().unwrap().remove("radio");
+        let p: SharedState = serde_json::from_value(v).unwrap();
+        assert_eq!(p.radio, None);
     }
 
     #[test]

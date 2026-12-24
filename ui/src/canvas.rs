@@ -344,6 +344,41 @@ pub fn draw_vrx_passband(
     span_hz: u32,
     offset_hz: i32,
 ) {
+    passband(
+        ctx, sideband, bw_hz, w, h, center_hz, span_hz, offset_hz, false,
+    );
+}
+
+/// Another user's receiver on the displayed slot: the same band shape as
+/// [`draw_vrx_passband`], drawn as a faint neutral strip so it reads as
+/// "occupied" rather than "mine".
+pub fn draw_other_passband(
+    ctx: &CanvasRenderingContext2d,
+    sideband: &str,
+    bw_hz: u32,
+    w: usize,
+    h: usize,
+    center_hz: Option<u32>,
+    span_hz: u32,
+    offset_hz: i32,
+) {
+    passband(
+        ctx, sideband, bw_hz, w, h, center_hz, span_hz, offset_hz, true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn passband(
+    ctx: &CanvasRenderingContext2d,
+    sideband: &str,
+    bw_hz: u32,
+    w: usize,
+    h: usize,
+    center_hz: Option<u32>,
+    span_hz: u32,
+    offset_hz: i32,
+    dim: bool,
+) {
     let Some(center) = center_hz else { return };
     if bw_hz == 0 || w == 0 || h == 0 {
         return;
@@ -385,7 +420,9 @@ pub fn draw_vrx_passband(
     if x1 <= x0 {
         return;
     }
-    let color = if sideband == "lsb" {
+    let color = if dim {
+        "rgba(200, 200, 200, 0.08)" // neutral — another user's receiver
+    } else if sideband == "lsb" {
         "rgba(96, 160, 255, 0.18)" // blue — LSB below the tune
     } else if sideband == "am" {
         "rgba(245, 187, 80, 0.18)" // amber — AM, symmetric about the tune
@@ -398,7 +435,11 @@ pub fn draw_vrx_passband(
     let bw = (x1 - x0 + 1.0).max(1.0);
     ctx.fill_rect(x0 - 0.5, 0.0, bw, h as f64);
     // Hairline at each band edge so a very-narrow passband is still visible.
-    ctx.set_stroke_style_str("rgba(255, 255, 255, 0.25)");
+    ctx.set_stroke_style_str(if dim {
+        "rgba(255, 255, 255, 0.12)"
+    } else {
+        "rgba(255, 255, 255, 0.25)"
+    });
     ctx.set_line_width(1.0);
     for &x in &[x0 - 0.5, x1 + 0.5] {
         ctx.begin_path();
