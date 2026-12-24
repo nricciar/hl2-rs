@@ -254,14 +254,7 @@ footer.hint code {
     margin: 0.25rem 0 0.5rem;
 }
 
-/* RX filter-bank relay toggles (OC bits) — shown as F1…F7 chips in the
-   inline filter panel beside the frequency readout. */
-.oc-toggles {
-    display: inline-flex;
-    gap: 0.25rem;
-    align-items: center;
-    flex-wrap: wrap;
-}
+/* Filter-table pin chips (J16 pins 1…7) in the Radio settings dialog. */
 .ochip {
     position: relative;
     display: inline-flex;
@@ -386,15 +379,28 @@ input[type=number]:disabled {
    On narrow widths the grid collapses to a single column. */
  .controls-grid {
      display: grid;
-     grid-template-columns: minmax(0, 1fr) auto;
-     gap: 1.25rem;
+     /* Row 1: frequency stepper (left) + S/SWR gauge (right).
+        Row 2: the receiver controls (mode / BW / gain / volume) spanning both. */
+     grid-template-columns: minmax(0, 1fr) minmax(16rem, 25rem);
+     column-gap: 1.25rem;
+     row-gap: 0.75rem;
      margin: 1.1rem 0 0.5rem;
      align-items: start;
+ }
+ .controls-grid > .col-left  { grid-column: 1; grid-row: 1; }
+ .controls-grid > .col-right { grid-column: 2; grid-row: 1; }
+ .controls-grid > .cfg-row   {
+     grid-column: 1 / -1;
+     grid-row: 2;
+     /* A little breathing room between the stepper/gauge and the spectrum. */
+     margin: 0.5rem 0 0.75rem;
  }
  @media (max-width: 680px) {
      .controls-grid {
          grid-template-columns: 1fr;
      }
+     .controls-grid > .col-right { grid-column: 1; grid-row: 2; }
+     .controls-grid > .cfg-row   { grid-row: 3; }
  }
  .col-left {
      display: flex;
@@ -408,7 +414,9 @@ input[type=number]:disabled {
  .col-right {
      display: flex;
      flex-direction: column;
+     justify-content: flex-start;
      gap: 1rem;
+     min-width: 0;
  }
 
  /* The S/SWR gauge. A single bar with two label rows: S1..S9 +
@@ -598,8 +606,9 @@ input[type=number]:disabled {
  .cfg-select {
      min-width: 5.5rem;
  }
- .cfg-number {
-     width: 7rem;
+ /* `input.` beats the global `input[type="number"]` width rule. */
+ input.cfg-number {
+     width: 6rem;
  }
  /* EP4 (raw wideband) has no virtual receiver or audio, so the mode / BW /
     gain / volume controls don't apply: dim the whole group so it reads as
@@ -754,22 +763,6 @@ input[type=number]:disabled {
     pointer-events: none;
 }
 
- .fpanel {
-    display: flex;
-    flex-direction: column;
-    gap: 0.3rem;
-    align-self: stretch;
-    justify-content: center;
-    padding: 0.35rem 0.7rem;
-    background: #10151f;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    box-shadow: inset 0 0 0 1px rgba(0,0,0,0.25);
-}
-.fpanel.idle {
-    opacity: 0.55;
-    pointer-events: none;
-}
 .fpanel-block {
     display: flex;
     align-items: center;
@@ -783,13 +776,6 @@ input[type=number]:disabled {
     color: var(--muted);
     min-width: 5.6rem;
     flex: 0 0 auto;
-}
-/* Light separator between the two blocks — a hairline; it takes no height of
-   its own (sits within the 0.3rem gap). */
-.fpanel-sep {
-    height: 1px;
-    flex: none;
-    background: linear-gradient(90deg, rgba(115,138,178,0.0) 0%, var(--border) 16%, var(--border) 84%, rgba(115,138,178,0.0) 100%);
 }
 /* LNA slider — an instrument-style control: a gradient-filled track that
    grows with the value (via the `--fill` custom property), a glowing thumb,
@@ -858,7 +844,7 @@ input[type=number]:disabled {
     text-align: right;
     white-space: nowrap;
 }
-/* Radio status readouts in the front panel (ADC overload badge, temp). */
+/* Radio status readouts under the spectrum (ADC overload badge, temp). */
 .hw-badge {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 0.72rem;
@@ -979,4 +965,198 @@ input[type=number]:disabled {
 .ft8-text {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     color: var(--fg);
+}
+
+/* ---- Pin chips as buttons (filter table) ---- */
+button.ochip {
+    font-family: inherit;
+    line-height: 1.1;
+}
+.ochip.pin {
+    min-width: 1.7rem;
+    padding: 0.2rem 0.4rem;
+}
+.ochip.pin.on {
+    padding-left: 0.75rem;
+}
+.ochip.pin.on::before {
+    top: 50%;
+    left: 0.35rem;
+    transform: translateY(-50%);
+}
+.ochip.disabled,
+.ochip:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+}
+.ochip:disabled:hover {
+    border-color: var(--border);
+    background: #10151f;
+}
+
+/* ---- Auto-decode row: decode toggle left, radio health right ---- */
+.row.autodecode-row {
+    display: flex;
+    align-items: center;
+    /* Cancel Bootstrap's negative gutter so the status chips end flush
+       with the canvas's right edge. */
+    margin-right: 0;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+}
+.row.autodecode-row > .autodecode-main {
+    flex: 1 1 auto;
+    width: auto;
+    padding: 0;
+}
+.row.autodecode-row > .hw-status {
+    flex: 0 0 auto;
+    width: auto;
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+}
+
+/* ---- Settings gear beside the on/off switch ---- */
+.gear-btn {
+    background: transparent;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    color: var(--muted);
+    font-size: 1rem;
+    line-height: 1;
+    padding: 0.15rem 0.4rem;
+    cursor: pointer;
+}
+.gear-btn:hover {
+    color: var(--fg);
+    border-color: rgba(76, 175, 125, 0.45);
+}
+
+/* ---- Radio settings dialog ---- */
+.settings-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 1050;
+    background: rgba(5, 8, 12, 0.65);
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding: 4vh 1rem;
+    overflow-y: auto;
+}
+.settings-dialog {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+    padding: 1rem 1.25rem 1.25rem;
+    width: min(46rem, 100%);
+    outline: none;
+}
+.settings-head {
+    display: flex;
+    align-items: baseline;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+    margin-bottom: 0.5rem;
+}
+.settings-head h2 {
+    font-size: 1.1rem;
+    margin: 0;
+}
+.settings-note {
+    color: var(--muted);
+    font-size: 0.78rem;
+    flex: 1 1 12rem;
+}
+.settings-close {
+    background: transparent;
+    border: 0;
+    color: var(--muted);
+    font-size: 1rem;
+    cursor: pointer;
+    margin-left: auto;
+}
+.settings-close:hover { color: var(--fg); }
+.settings-section {
+    border-top: 1px solid var(--border);
+    padding-top: 0.75rem;
+    margin-top: 0.75rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+}
+.settings-section h3 {
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: var(--muted);
+    margin: 0;
+}
+.settings-help {
+    color: var(--muted);
+    font-size: 0.78rem;
+    margin: 0;
+}
+.settings-actions {
+    display: flex;
+    justify-content: flex-end;
+}
+.fb-table {
+    border-collapse: separate;
+    border-spacing: 0 0.2rem;
+    width: auto;
+}
+.fb-table th {
+    font-size: 0.7rem;
+    font-weight: 600;
+    color: var(--muted);
+    text-align: left;
+    padding: 0 0.75rem 0.2rem 0.4rem;
+    white-space: nowrap;
+}
+.fb-table .fb-band {
+    font-size: 0.82rem;
+    color: var(--fg);
+    font-variant-numeric: tabular-nums;
+    padding: 0.15rem 0.75rem 0.15rem 0.4rem;
+    border-radius: 5px 0 0 5px;
+}
+.fb-cell {
+    padding: 0.15rem 1rem 0.15rem 0;
+}
+.fb-pins {
+    display: flex;
+    gap: 0.2rem;
+}
+.fb-row.active > th,
+.fb-row.active > td {
+    background: rgba(76, 175, 125, 0.16);
+}
+.fb-row.active > th {
+    box-shadow: inset 3px 0 0 0 var(--ok);
+}
+.fb-live {
+    display: inline-block;
+    margin-left: 0.4rem;
+    padding: 0 0.3rem;
+    border-radius: 3px;
+    font-size: 0.6rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: #0f1218;
+    background: var(--ok);
+    vertical-align: middle;
+}
+
+.fb-row.active > td:last-child {
+    border-radius: 0 5px 5px 0;
+}
+.fb-row.active .fb-band {
+    color: var(--ok);
+}
+@media (max-width: 560px) {
+    .fb-tx { display: none; }
 }

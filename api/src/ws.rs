@@ -48,7 +48,7 @@ enum Lane {
     /// `SetVrx { cfg: None }`.
     Radio,
     Lna,
-    OcBits,
+    FilterBank,
     State,
 }
 
@@ -67,7 +67,7 @@ fn lane(cmd: &ClientCmd) -> Lane {
         | ClientCmd::Stop
         | ClientCmd::SetSpeed { .. } => Lane::Radio,
         ClientCmd::SetLnaGain { .. } => Lane::Lna,
-        ClientCmd::SetOcBits { .. } => Lane::OcBits,
+        ClientCmd::SetFilterBank { .. } => Lane::FilterBank,
         // `Select` / `SetSpectrumSource` are applied inline, never queued.
         ClientCmd::State | ClientCmd::Select { .. } | ClientCmd::SetSpectrumSource { .. } => {
             Lane::State

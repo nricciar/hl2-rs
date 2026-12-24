@@ -88,6 +88,16 @@ pub struct SharedState {
     /// board, e.g. N2ADR / MRF101).
     #[serde(default)]
     pub oc_bits: u8,
+    /// Band → open-collector relay table the server uses to pick `oc_bits`
+    /// automatically from the highest tuned frequency (see [`FilterBank`]).
+    /// Seeded by whoever starts the radio (`ClientCmd::Start::config`);
+    /// anyone may replace it with `ClientCmd::SetFilterBank`.
+    #[serde(default)]
+    pub filter_bank: FilterBank,
+    /// The band row currently driving `oc_bits` (`None` = nothing tuned /
+    /// radio stopped).
+    #[serde(default)]
+    pub active_band: Option<Band>,
     /// Which receive stream feeds the spectrum (panadapter/waterfall)
     #[serde(default)]
     pub spectrum_source: SpectrumSource,
@@ -186,6 +196,8 @@ impl SharedState {
             speed_hz: Self::DEFAULT_SPEED_HZ,
             lna_gain_db: 6,
             oc_bits: 0,
+            filter_bank: FilterBank::default(),
+            active_band: None,
             spectrum_source: SpectrumSource::default(),
             state_at: 0,
             spectrum_center_hz: None,
@@ -494,6 +506,168 @@ impl Default for SpectrumSource {
     }
 }
 
+/// Amateur band rows of the filter table, lowest first. A frequency maps to
+/// the **lowest band whose upper edge is ≥ it** ([`Band::for_freq`]), so the
+/// gaps between bands fall into the next band up — right for low-pass filter
+/// boards (the chosen filter always passes the highest receiver). Anything
+/// above 54 MHz maps to `B2` (only reachable via a transverter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Band {
+    #[serde(rename = "160m")]
+    B160,
+    #[serde(rename = "80m")]
+    B80,
+    #[serde(rename = "60m")]
+    B60,
+    #[serde(rename = "40m")]
+    B40,
+    #[serde(rename = "30m")]
+    B30,
+    #[serde(rename = "20m")]
+    B20,
+    #[serde(rename = "17m")]
+    B17,
+    #[serde(rename = "15m")]
+    B15,
+    #[serde(rename = "12m")]
+    B12,
+    #[serde(rename = "10m")]
+    B10,
+    #[serde(rename = "6m")]
+    B6,
+    #[serde(rename = "2m")]
+    B2,
+}
+
+impl Band {
+    pub const COUNT: usize = 12;
+    pub const ALL: [Band; Band::COUNT] = [
+        Band::B160,
+        Band::B80,
+        Band::B60,
+        Band::B40,
+        Band::B30,
+        Band::B20,
+        Band::B17,
+        Band::B15,
+        Band::B12,
+        Band::B10,
+        Band::B6,
+        Band::B2,
+    ];
+
+    /// Row index into [`FilterBank`] arrays.
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Band::B160 => "160m",
+            Band::B80 => "80m",
+            Band::B60 => "60m",
+            Band::B40 => "40m",
+            Band::B30 => "30m",
+            Band::B20 => "20m",
+            Band::B17 => "17m",
+            Band::B15 => "15m",
+            Band::B12 => "12m",
+            Band::B10 => "10m",
+            Band::B6 => "6m",
+            Band::B2 => "2m",
+        }
+    }
+
+    /// Top of the band (Hz); frequencies up to and including this map here
+    /// (unless a lower band already claims them). `B2` has no upper bound.
+    pub const fn upper_edge_hz(self) -> u32 {
+        match self {
+            Band::B160 => 2_000_000,
+            Band::B80 => 4_000_000,
+            Band::B60 => 5_450_000,
+            Band::B40 => 7_300_000,
+            Band::B30 => 10_150_000,
+            Band::B20 => 14_350_000,
+            Band::B17 => 18_168_000,
+            Band::B15 => 21_450_000,
+            Band::B12 => 24_990_000,
+            Band::B10 => 29_700_000,
+            Band::B6 => 54_000_000,
+            Band::B2 => u32::MAX,
+        }
+    }
+
+    /// The band row a tuned frequency selects (lowest band whose upper edge
+    /// is ≥ `hz`).
+    pub fn for_freq(hz: u32) -> Band {
+        Band::ALL
+            .into_iter()
+            .find(|b| hz <= b.upper_edge_hz())
+            .unwrap_or(Band::B2)
+    }
+}
+
+/// Band → open-collector relay table (J16 pins on the companion filter
+/// board). Each entry is an LSB-first 7-bit mask: bit 0 = relay/pin 1 …
+/// bit 6 = relay/pin 7. Indexed by [`Band::index`]. `tx` is stored for when
+/// transmit exists; the server only drives `rx` today.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilterBank {
+    pub rx: [u8; Band::COUNT],
+    pub tx: [u8; Band::COUNT],
+}
+
+impl FilterBank {
+    /// The N2ADR-style default (160 → pin 1; 80 → 2+7; 60/40 → 3+7;
+    /// 30/20 → 4+7; 17/15 → 5+7; 12/10 → 6+7; 6/2 → none).
+    pub const DEFAULT_MASKS: [u8; Band::COUNT] = [
+        0x01, 0x42, 0x44, 0x44, 0x48, 0x48, 0x50, 0x50, 0x60, 0x60, 0x00, 0x00,
+    ];
+
+    /// The RX relay mask for `band` (7 bits).
+    pub fn rx_mask(&self, band: Band) -> u8 {
+        self.rx[band.index()] & 0x7F
+    }
+}
+
+impl Default for FilterBank {
+    fn default() -> Self {
+        Self {
+            rx: Self::DEFAULT_MASKS,
+            tx: Self::DEFAULT_MASKS,
+        }
+    }
+}
+
+/// A user's radio-wide settings, kept client side (browser storage) and sent
+/// with `Start` by whoever turns the radio on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RadioConfig {
+    #[serde(default = "SharedState::default_speed_hz")]
+    pub speed_hz: u32,
+    #[serde(default = "RadioConfig::default_lna")]
+    pub lna_gain_db: i8,
+    #[serde(default)]
+    pub filter_bank: FilterBank,
+}
+
+impl RadioConfig {
+    pub const DEFAULT_LNA_GAIN_DB: i8 = 6;
+    fn default_lna() -> i8 {
+        Self::DEFAULT_LNA_GAIN_DB
+    }
+}
+
+impl Default for RadioConfig {
+    fn default() -> Self {
+        Self {
+            speed_hz: SharedState::DEFAULT_SPEED_HZ,
+            lna_gain_db: Self::DEFAULT_LNA_GAIN_DB,
+            filter_bank: FilterBank::default(),
+        }
+    }
+}
+
 /// Commands a client may send. `id` is an opaque 64-bit token used to match
 /// responses back to the original request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -508,7 +682,13 @@ pub enum ClientCmd {
     Select { ip: String },
     /// Start the HL2
     Start {
+        #[serde(default)]
         initial_tuning: Option<BTreeMap<u8, u32>>,
+        /// The starting user's radio settings (DDC speed, LNA, filter bank),
+        /// applied before / right after the radio starts. `None` (older
+        /// clients, the Teensy) = keep the server's current values.
+        #[serde(default)]
+        config: Option<RadioConfig>,
     },
     /// Stop the HL2 (all clients see `started=false`).
     Stop,
@@ -524,9 +704,10 @@ pub enum ClientCmd {
     TuneVrx { slot: u8, freq_hz: u32 },
     /// Set the RX low-noise-amplifier gain (dB). Range −12…+48
     SetLnaGain { gain_db: i8 },
-    /// Set the RX open-collector filter-bank relay mask (LSB-first: bit 0 =
-    /// relay 1 … bit 6 = relay 7; take effect on the next keep-alive, ≤40 ms).
-    SetOcBits { oc_bits: u8 },
+    /// Replace the band → relay table. The server re-derives `oc_bits` from
+    /// the highest tuned frequency (takes effect on the next keep-alive,
+    /// ≤40 ms). Accepted while stopped (kept for the next Start).
+    SetFilterBank { bank: FilterBank },
     /// Switch which stream feeds the panadapter/waterfall spectrum pipeline:
     /// `Ep4` (raw wideband) or `Ep6 { slot }` (per-slot baseband).
     SetSpectrumSource { source: SpectrumSource },
@@ -767,22 +948,28 @@ mod tests {
     }
 
     #[test]
-    fn setocbits_cmd_shape() {
-        // The UI emits `{"id":N,"cmd":"setocbits","data":{"oc_bits":B}}` —
-        // the inner-tag + content `ClientCmd::SetOcBits` must decode exactly
-        // that (wire name `setocbits`, `oc_bits` in the `data` object).
-        let cmd = r#"{"cmd":"setocbits","data":{"oc_bits":8}}"#;
+    fn setfilterbank_cmd_shape() {
+        let cmd = r#"{"cmd":"setfilterbank","data":{"bank":{"rx":[1,2,3,4,5,6,7,8,9,10,11,12],"tx":[0,0,0,0,0,0,0,0,0,0,0,0]}}}"#;
         let c: ClientCmd = serde_json::from_str(cmd).unwrap();
-        assert_eq!(c, ClientCmd::SetOcBits { oc_bits: 8 });
+        let ClientCmd::SetFilterBank { bank } = c else {
+            panic!("expected SetFilterBank, got {c:?}");
+        };
+        assert_eq!(bank.rx[11], 12);
 
-        // And the shared-state field round-trips (UI mirrors this on connect).
+        // The shared-state fields round-trip, and older payloads without
+        // them decode to the defaults.
         let mut s = SharedState::new(4);
-        s.oc_bits = 0b0101100; // relays 1, 2, 4, 6 (== 44)
+        s.oc_bits = 0x44;
+        s.active_band = Some(Band::B40);
         let j = serde_json::to_string(&s).unwrap();
-        // `oc_bits:44` appears literally.
-        assert!(j.contains(r#""oc_bits":44"#), "got: {j}");
+        assert!(j.contains(r#""oc_bits":68"#), "got: {j}");
+        assert!(j.contains(r#""active_band":"40m""#), "got: {j}");
         let p: SharedState = serde_json::from_str(&j).unwrap();
-        assert_eq!(p.oc_bits, 0b0101100);
+        assert_eq!(p.active_band, Some(Band::B40));
+        let legacy = r#"{"started":true,"rx_count":4,"tuning":{},"sample_format":"sample16","adc_sample_rate_hz":76800000,"lna_gain_db":6,"oc_bits":0,"spectrum_source":"ep4","state_at":0}"#;
+        let p: SharedState = serde_json::from_str(legacy).unwrap();
+        assert_eq!(p.filter_bank, FilterBank::default());
+        assert_eq!(p.active_band, None);
     }
 
     #[test]
@@ -846,20 +1033,77 @@ mod tests {
         // is the default start frequency the UI now sends.
         let cmd = r#"{"cmd":"start","data":{"initial_tuning":{"1":14074000}}}"#;
         let c: ClientCmd = serde_json::from_str(cmd).unwrap();
-        let ClientCmd::Start { initial_tuning } = c else {
+        let ClientCmd::Start {
+            initial_tuning,
+            config,
+        } = c
+        else {
             panic!("expected Start, got {c:?}");
         };
         let mut expected = std::collections::BTreeMap::new();
         expected.insert(1u8, 14_074_000u32);
         assert_eq!(initial_tuning.as_ref(), Some(&expected));
+        assert_eq!(config, None, "no config key = None");
 
         // And `null` (the legacy no-initial-tune form) still decodes.
         let cmd = r#"{"cmd":"start","data":{"initial_tuning":null}}"#;
         let c: ClientCmd = serde_json::from_str(cmd).unwrap();
-        let ClientCmd::Start { initial_tuning } = c else {
+        let ClientCmd::Start {
+            initial_tuning,
+            config,
+        } = c
+        else {
             panic!("expected Start, got {c:?}");
         };
         assert_eq!(initial_tuning, None);
+        assert_eq!(config, None);
+
+        // With the starter's radio config.
+        let cmd = r#"{"cmd":"start","data":{"initial_tuning":null,"config":{"speed_hz":96000,"lna_gain_db":20,"filter_bank":{"rx":[1,66,68,68,72,72,80,80,96,96,0,0],"tx":[1,66,68,68,72,72,80,80,96,96,0,0]}}}}"#;
+        let c: ClientCmd = serde_json::from_str(cmd).unwrap();
+        let ClientCmd::Start { config, .. } = c else {
+            panic!("expected Start, got {c:?}");
+        };
+        let cfg = config.expect("config");
+        assert_eq!(cfg.speed_hz, 96_000);
+        assert_eq!(cfg.lna_gain_db, 20);
+        assert_eq!(cfg.filter_bank, FilterBank::default());
+    }
+
+    #[test]
+    fn band_for_freq_buckets() {
+        assert_eq!(Band::for_freq(1_000_000), Band::B160);
+        assert_eq!(Band::for_freq(1_800_000), Band::B160);
+        assert_eq!(Band::for_freq(2_000_000), Band::B160);
+        assert_eq!(Band::for_freq(2_000_001), Band::B80);
+        assert_eq!(Band::for_freq(4_500_000), Band::B60);
+        assert_eq!(Band::for_freq(7_074_000), Band::B40);
+        assert_eq!(Band::for_freq(14_074_000), Band::B20);
+        assert_eq!(Band::for_freq(29_700_000), Band::B10);
+        assert_eq!(Band::for_freq(29_800_000), Band::B6);
+        assert_eq!(Band::for_freq(54_100_000), Band::B2);
+        for (i, b) in Band::ALL.iter().enumerate() {
+            assert_eq!(b.index(), i);
+        }
+    }
+
+    #[test]
+    fn filter_bank_defaults() {
+        let fb = FilterBank::default();
+        assert_eq!(fb.rx_mask(Band::B160), 0x01);
+        assert_eq!(fb.rx_mask(Band::B80), 0x42);
+        assert_eq!(fb.rx_mask(Band::B40), 0x44); // relays 3 + 7
+        assert_eq!(fb.rx_mask(Band::B20), 0x48);
+        assert_eq!(fb.rx_mask(Band::B15), 0x50);
+        assert_eq!(fb.rx_mask(Band::B10), 0x60);
+        assert_eq!(fb.rx_mask(Band::B6), 0x00);
+        assert_eq!(fb.tx, fb.rx);
+        // Bit 7 never reaches the wire mask.
+        let mut fb = fb;
+        fb.rx[0] = 0xFF;
+        assert_eq!(fb.rx_mask(Band::B160), 0x7F);
+        // Band serialises as its label.
+        assert_eq!(serde_json::to_string(&Band::B160).unwrap(), "\"160m\"");
     }
 
     #[test]
