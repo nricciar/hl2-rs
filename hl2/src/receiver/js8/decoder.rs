@@ -62,16 +62,16 @@ const NFB_HZ: f32 = 4_910.0;
 /// frequency; the table is the static, user-facing list of "where should
 /// I be listening for JS8".
 pub const KNOWN_FREQS: &[u32] = &[
-    1_810_000,   // 160 m
-    3_577_000,   // 80 m
+    1_842_000,   // 160 m
+    3_578_000,   // 80 m
     7_078_000,   // 40 m
     10_130_000,  // 30 m
     14_078_000,  // 20 m
-    18_100_000,  // 17 m
+    18_104_000,  // 17 m
     21_078_000,  // 15 m
     24_920_000,  // 12 m
     28_078_000,  // 10 m
-    50_313_000,  // 6 m
+    50_328_000,  // 6 m
     145_500_000, // 2 m
     432_075_000, // 70 cm
 ];
@@ -103,9 +103,9 @@ pub struct Js8Message {
     pub dt_sec: f32,
     /// Estimated SNR (dB, WSJT-family reference bandwidth).
     pub snr_db: f32,
-    /// The wall-clock start of the cycle window this decode came from
-    /// (ms since Unix epoch; `decode_step` stamps it from the demod's
-    /// sample count, which is monotonic and matches the buffer content).
+    /// The UTC start of the cycle window this decode came from (ms since
+    /// Unix epoch): the cycle boundary on the decoder's sample clock, or an
+    /// estimate from the tick time when the decoder is unclocked.
     pub slot_ms: u64,
 }
 
@@ -164,7 +164,7 @@ fn js8_spot_fields(
     use crate::receiver::js8::msg::{
         FRAME_COMPOUND, FRAME_COMPOUND_DIRECTED, FRAME_DIRECTED, FRAME_HEARTBEAT,
     };
-    use hl2_common::spot::{base_callsign, grid_is_square};
+    use hl2_common::spot::{base_callsign, callsign_is_valid, grid_is_square};
 
     let kind = f.kind;
 
@@ -183,6 +183,10 @@ fn js8_spot_fields(
     let Some(call) = call else {
         return None;
     };
+    // Groups (`@ALLCALL`) and stray words are not stations.
+    if !callsign_is_valid(call) {
+        return None;
+    }
 
     // Locator: only a valid square, never a command name; otherwise empty.
     let grid_raw = f.grid.as_deref().unwrap_or("").trim();
@@ -248,13 +252,25 @@ pub struct Js8Decoder {
     /// Total samples ever appended (monotonic) — used for per-mode
     /// cycle math, independent of the buffer cap trimming.
     total: u64,
+    /// UTC (epoch ms, fractional) of sample index 0, smoothed the same way
+    /// as [`crate::receiver::audio_scale::SlotClockRing`]. JS8 cycles start
+    /// on UTC multiples of the cycle length (js8call aligns its `d2[]` ring
+    /// to the UTC minute), so cycle boundaries are derived from this clock.
+    /// `None` = unclocked (offline/synthetic input): cycles are then counted
+    /// from the first sample.
+    utc_origin_ms: Option<f64>,
+    /// Upstream demod/blanker group delay (output samples), subtracted
+    /// when anchoring the clock so it reflects antenna arrival time.
+    group_delay_samples: f64,
     /// Per-mode (indexed by `MODES` position) total-sample count at the
     /// last successful re-arm. 0 = "never re-armed".
     last_decode_total: [u64; 4],
-    /// Duplicate-emission suppression: the last time (ms) we emitted each
-    /// (mode, callsign, grid) combination. Key is owned so the map
-    /// survives message drops.
-    last_emit: std::collections::HashMap<(u8, String, Option<String>), (u64, f32)>,
+    /// Duplicate-emission suppression: the last time (ms) and frequency we
+    /// emitted each (mode, frame text) — the whole decoded frame, so the
+    /// continuation frames of a multi-frame message and different directed
+    /// messages from one sender are each emitted. Pruned of entries older
+    /// than [`EMIT_DEDUP_MS`] as it grows.
+    last_emit: std::collections::HashMap<(u8, String), (u64, f32)>,
 }
 
 impl Js8Decoder {
@@ -262,6 +278,8 @@ impl Js8Decoder {
         Self {
             buf: Vec::with_capacity(JS8_BUFFER_CAP),
             total: 0,
+            utc_origin_ms: None,
+            group_delay_samples: 0.0,
             last_decode_total: [0; 4],
             last_emit: std::collections::HashMap::new(),
         }
@@ -276,10 +294,28 @@ impl Js8Decoder {
         self.total
     }
 
+    /// Set the upstream demodulator + blanker group delay in output samples
+    /// so the UTC anchor reflects true antenna arrival time.
+    pub fn set_group_delay_samples(&mut self, delay_samples: f64) {
+        self.group_delay_samples = delay_samples.max(0.0);
+    }
+
     /// Append a block of raw decimated `f32` audio (the demod's pre-AGC
-    /// output), in arrival order. A `Vec` copy + cap trim; never blocks on a
-    /// decode.
+    /// output), in arrival order, stamped with the current wall-clock time
+    /// (its last sample is taken to have arrived now). A `Vec` copy + cap
+    /// trim; never blocks on a decode.
     pub fn add_samples(&mut self, samples: &[f32]) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        self.add_samples_at_utc_ms(samples, now_ms);
+    }
+
+    /// Append samples whose final sample arrived at `end_utc_ms` (epoch ms).
+    /// `end_utc_ms <= 0` appends without touching the clock — offline /
+    /// synthetic input whose cycles are counted from the first sample.
+    pub fn add_samples_at_utc_ms(&mut self, samples: &[f32], end_utc_ms: f64) {
         if samples.is_empty() {
             return;
         }
@@ -289,16 +325,58 @@ impl Js8Decoder {
             let drop = self.buf.len() - JS8_BUFFER_CAP;
             self.buf.drain(..drop);
         }
+        if end_utc_ms > 0.0 {
+            // Same anchoring as `SlotClockRing`: EMA against UDP / scheduler
+            // jitter, hard reset on a > 500 ms jump (stall, clock step).
+            let effective = (self.total as f64 - self.group_delay_samples).max(0.0);
+            let est = end_utc_ms - effective * 1000.0 / JS8_SAMPLE_RATE_HZ as f64;
+            self.utc_origin_ms = Some(match self.utc_origin_ms {
+                Some(prev) if (est - prev).abs() <= 500.0 => prev + 0.05 * (est - prev),
+                _ => est,
+            });
+        }
+    }
+
+    /// The absolute sample index (may be negative: before the first sample)
+    /// at which the cycle holding sample `total - 1` starts, and that cycle's
+    /// UTC start (epoch ms) when the decoder is clocked.
+    fn current_cycle_start(&self, cycle: u64) -> (i64, Option<u64>) {
+        let last = self.total - 1;
+        match self.utc_origin_ms {
+            Some(origin) => {
+                let sr_ms = JS8_SAMPLE_RATE_HZ as f64 / 1000.0;
+                let cycle_ms = cycle * 1000 / JS8_SAMPLES_PER_SEC;
+                let last_utc = origin + last as f64 / sr_ms;
+                let start_utc = (last_utc.max(0.0) as u64 / cycle_ms) * cycle_ms;
+                let start = ((start_utc as f64 - origin) * sr_ms).round() as i64;
+                (start.min(last as i64), Some(start_utc))
+            }
+            None => (((last / cycle) * cycle) as i64, None),
+        }
+    }
+
+    /// `len` samples starting at absolute sample index `start`, zero-filled
+    /// where `start` precedes the buffered history, so `window[0]` is always
+    /// the cycle start (the sync search is anchored to it).
+    fn window_from(&self, start: i64, len: usize) -> Vec<f32> {
+        let mut window = vec![0.0f32; len];
+        let buf_start = (self.total - self.buf.len() as u64) as i64;
+        let from = start.max(buf_start);
+        let to = (start + len as i64).min(self.total as i64);
+        if to > from {
+            let src = (from - buf_start) as usize..(to - buf_start) as usize;
+            let dst = (from - start) as usize;
+            window[dst..dst + src.len()].copy_from_slice(&self.buf[src]);
+        }
+        window
     }
 
     /// Snapshot the per-mode decode windows that are ready, per the
     /// reference's readiness rules, and mark each as re-armed. Returns
-    /// `(mode_index, window)` for each ready mode (in `MODES` order).
-    ///
-    /// `now_ms` is the wall-clock (ms) for the readiness tick; used only
-    /// to stamp `Js8Message::slot_ms` on the caller side (the windows
-    /// themselves are pure buffer slices).
-    fn snapshot_ready(&mut self) -> Vec<(usize, Vec<f32>)> {
+    /// `(mode_index, window, cycle_start_utc_ms)` for each ready mode (in
+    /// `MODES` order); every window starts on its cycle boundary. The UTC
+    /// start is `None` when the decoder is unclocked.
+    fn snapshot_ready(&mut self) -> Vec<(usize, Vec<f32>, Option<u64>)> {
         let mut out = Vec::new();
         if self.total == 0 {
             return out;
@@ -319,10 +397,10 @@ impl Js8Decoder {
             // Cycle length in *samples* (nmax == cycle_ms * 12 at 12 kHz).
             let cycle = mode.nmax as u64;
             let nmax = mode.nmax as u64;
-            // The cycle the most recent sample belongs to (sample `total-1`
-            // is in cycle `(total-1)/cycle`), and how much of it we hold.
-            let cycle_start = ((self.total - 1) / cycle) * cycle;
-            let ready = (self.total - cycle_start).min(nmax);
+            // The cycle the most recent sample belongs to — on the UTC grid
+            // when clocked — and how much of it has elapsed.
+            let (cycle_start, cycle_utc) = self.current_cycle_start(cycle);
+            let ready = (self.total as i64 - cycle_start).clamp(0, nmax as i64) as u64;
 
             let since_last = if self.last_decode_total[mi] == 0 {
                 u64::MAX
@@ -338,30 +416,44 @@ impl Js8Decoder {
             //     (`ready >= needed - 1.5 s`); that tail covers both
             //     "within the last 3/2 seconds of a new cycle" (partial)
             //     and the fully ready case.
+            let early = ready < REARM_SAMPLES;
             let fired = since_last >= REARM_SAMPLES
-                && (ready < REARM_SAMPLES || ready >= needed.saturating_sub(REARM_SAMPLES));
+                && (early || ready >= needed.saturating_sub(REARM_SAMPLES));
             if !fired {
                 continue;
             }
 
-            // Snapshot the trailing `ready` samples (zero-padded forward
-            // if the buffer holds less than `ready` — e.g. right after
-            // start-up or a receiver restart).
-            let want = ready.min(self.buf.len() as u64) as usize;
-            let mut window = vec![0.0f32; want];
-            let src_start = self.buf.len() - want;
-            window.copy_from_slice(&self.buf[src_start..]);
+            // Early in a new cycle, the data worth decoding is the cycle
+            // that just closed (a late signal straddles the boundary), not
+            // the < 1.5 s of the new one. Skip it when too little of that
+            // cycle was ever buffered (just started / restarted).
+            let buf_start = (self.total - self.buf.len() as u64) as i64;
+            let (start, len, utc) = if early {
+                let prev = cycle_start - cycle as i64;
+                let have = cycle_start - prev.max(buf_start);
+                if have < needed.saturating_sub(REARM_SAMPLES) as i64 {
+                    continue;
+                }
+                (
+                    prev,
+                    nmax as usize,
+                    cycle_utc.map(|u| u.saturating_sub(cycle * 1000 / JS8_SAMPLES_PER_SEC)),
+                )
+            } else {
+                (cycle_start, ready as usize, cycle_utc)
+            };
+            let window = self.window_from(start, len);
 
             // Re-arm (the reference's `m_lastDecodeStartMap[submode] = k`).
             self.last_decode_total[mi] = self.total;
-            out.push((mi, window));
+            out.push((mi, window, utc));
         }
         out
     }
 
     /// Suppression check for an outgoing decode. Returns `true` if the
     /// decode should be emitted now and records it; `false` if an
-    /// identical (mode, call, grid) frame was emitted within
+    /// identical (mode, frame) was emitted within
     /// [`EMIT_DEDUP_MS`] *and* the frequency has not moved by at least
     /// half a tone (the reference's "repeats merge into the existing
     /// `decodes` entry" behaviour, which keeps one row per sender).
@@ -372,7 +464,7 @@ impl Js8Decoder {
         msg: &Js8Message,
         now_ms: u64,
     ) -> bool {
-        let key = (mode_id, msg.frame.callsign.clone(), msg.frame.grid.clone());
+        let key = (mode_id, msg.frame.message.clone());
         let tone = JS8_SAMPLE_RATE_HZ as f32
             / MODES
                 .iter()
@@ -393,6 +485,10 @@ impl Js8Decoder {
                 }
                 return false;
             }
+        }
+        if self.last_emit.len() >= 256 {
+            self.last_emit
+                .retain(|_, (ts, _)| now_ms.saturating_sub(*ts) < EMIT_DEDUP_MS);
         }
         self.last_emit.insert(key, (now_ms, msg.freq_hz));
         true
@@ -600,7 +696,7 @@ pub fn js8_step(
     // Snapshot ready windows under the lock; decode off-lock so the
     // demod tap's critical section stays bounded to the (small) buffer
     // copy.
-    let pending: Vec<(usize, Vec<f32>)> = {
+    let pending: Vec<(usize, Vec<f32>, Option<u64>)> = {
         let mut g = decoder.lock().expect("Js8Decoder poisoned");
         g.snapshot_ready()
     };
@@ -609,18 +705,17 @@ pub fn js8_step(
     }
 
     let mut all: Vec<Js8Message> = Vec::new();
-    for (mi, window) in pending {
+    for (mi, window, cycle_utc) in pending {
         let mode = &MODES[mi];
         let hits = decode_window(&window, mode);
         if hits.is_empty() {
             continue;
         }
-        // Approximate the wall-clock start of the window: the decode
-        // thread calls `js8_step` on a wall-clock tick and the buffer is
-        // arrival-ordered, so the oldest sample in the window is
-        // `total - window.len()` samples ago ≈ `now_ms - window.len()/12`
-        // seconds ago. Good enough for UI / PSK Reporter timestamps.
-        let start_ms = now_ms.saturating_sub(window.len() as u64 / JS8_SAMPLES_PER_SEC * 1000);
+        // The window's UTC start: the cycle boundary when clocked; else
+        // approximate it from the tick time (the window ends ≈ now).
+        let start_ms = cycle_utc.unwrap_or_else(|| {
+            now_ms.saturating_sub(window.len() as u64 * 1000 / JS8_SAMPLES_PER_SEC)
+        });
         for h in hits {
             let msg = Js8Message {
                 frame: h.frame,
@@ -674,7 +769,9 @@ mod tests {
         let mut now_ms: u64 = 0;
         while off < total {
             let n = CHUNK.min(total - off);
-            d.lock().unwrap().add_samples(&sig[off..off + n]);
+            d.lock()
+                .unwrap()
+                .add_samples_at_utc_ms(&sig[off..off + n], 0.0);
             now_ms = (now_ms as usize + n) as u64 / 12;
             let msgs = js8_step(&d, now_ms).unwrap();
             if let Some(m) = msgs
@@ -710,9 +807,134 @@ mod tests {
         let d = shared();
         // 40 s of silence — enough for every mode to have a full cycle in
         // the buffer, but silence decodes nothing.
-        d.lock().unwrap().add_samples(&silence(40 * 12_000));
+        d.lock()
+            .unwrap()
+            .add_samples_at_utc_ms(&silence(40 * 12_000), 0.0);
         let msgs = js8_step(&d, 40 * 1000).expect("step");
         assert!(msgs.is_empty(), "silence should yield no rows: {msgs:?}");
+    }
+
+    /// A UTC epoch that is a multiple of every JS8 cycle (6/10/15/30 s).
+    const CYCLE_ALIGNED_UTC_MS: u64 = 1_700_000_010_000;
+
+    /// A clean JS8A heartbeat cycle (signal at `astart`, `nmax` samples).
+    fn js8a_cycle() -> Vec<f32> {
+        use crate::receiver::js8::frame::encode_tones;
+        use crate::receiver::js8::msg::{pack_compound_frame, pack_grid};
+        use crate::receiver::js8::params::MODE_A;
+        let words = pack_compound_frame(
+            "N1MM",
+            crate::receiver::js8::msg::FRAME_HEARTBEAT,
+            pack_grid("FN42"),
+            0,
+        )
+        .expect("pack");
+        let tones = encode_tones(words, 0, &MODE_A);
+        let mut sig = vec![0.0f32; MODE_A.nmax];
+        let off = (MODE_A.astart * SAMPLE_RATE).round() as usize;
+        let bfpi = std::f32::consts::TAU * 1_500.0 / SAMPLE_RATE;
+        let mut phi = 0.0f32;
+        for (i, t) in tones.iter().enumerate() {
+            let dphi = bfpi + std::f32::consts::TAU * (*t as f32) / MODE_A.nsps as f32;
+            for s in 0..MODE_A.nsps {
+                sig[off + i * MODE_A.nsps + s] = 0.5 * phi.cos();
+                phi = (phi + dphi).rem_euclid(std::f32::consts::TAU);
+            }
+        }
+        sig
+    }
+
+    /// Stream `lead_s` of silence, then one JS8A cycle starting exactly on a
+    /// UTC boundary, then `tail_s` of silence, in 500 ms clocked chunks.
+    /// Calls `on_tick` after each chunk with the decoder.
+    fn stream_clocked(lead_s: f32, tail_s: f32, mut on_tick: impl FnMut(&mut Js8Decoder) -> bool) {
+        let lead = (lead_s * SAMPLE_RATE) as usize;
+        let mut stream = vec![0.0f32; lead];
+        stream.extend(js8a_cycle());
+        stream.extend(vec![0.0f32; (tail_s * SAMPLE_RATE) as usize]);
+        let first_ms = CYCLE_ALIGNED_UTC_MS as f64 - lead as f64 / 12.0;
+        let mut d = Js8Decoder::new();
+        let mut fed = 0usize;
+        for chunk in stream.chunks(6_000) {
+            fed += chunk.len();
+            d.add_samples_at_utc_ms(chunk, first_ms + fed as f64 / 12.0);
+            if on_tick(&mut d) {
+                return;
+            }
+        }
+    }
+
+    /// Cycle windows follow the UTC grid, not the decoder's start time: a
+    /// decoder started 7.5 s before a boundary (mid-cycle) still slices the
+    /// JS8A window so the signal sits at `astart`, stamped with the
+    /// boundary's UTC.
+    #[test]
+    fn cycle_windows_follow_utc_not_decoder_start() {
+        use crate::receiver::js8::params::MODE_A;
+        let sig = js8a_cycle();
+        let off = (MODE_A.astart * SAMPLE_RATE).round() as usize;
+        let mut seen = false;
+        stream_clocked(7.5, 0.0, |d| {
+            for (mi, w, utc) in d.snapshot_ready() {
+                if MODES[mi].name != "JS8A" || utc != Some(CYCLE_ALIGNED_UTC_MS) {
+                    continue;
+                }
+                if w.len() > off + 1_000 {
+                    assert_eq!(&w[off..off + 1_000], &sig[off..off + 1_000]);
+                    seen = true;
+                }
+            }
+            false
+        });
+        assert!(seen, "no JS8A window aligned to the UTC cycle boundary");
+    }
+
+    /// Early in a new cycle the decoder re-decodes the cycle that just
+    /// closed (full `nmax`, previous boundary), never a near-empty window.
+    #[test]
+    fn early_fire_decodes_the_closed_cycle() {
+        use crate::receiver::js8::params::MODE_A;
+        let cycle_ms = (MODE_A.nmax / 12) as u64;
+        let mut early_windows = Vec::new();
+        stream_clocked(0.0, 1.5, |d| {
+            let in_new_cycle = d.total_samples() > MODE_A.nmax as u64;
+            for (mi, w, utc) in d.snapshot_ready() {
+                if MODES[mi].name == "JS8A" && in_new_cycle {
+                    early_windows.push((w.len(), utc));
+                }
+            }
+            false
+        });
+        assert!(!early_windows.is_empty(), "no early-cycle fire");
+        for (len, utc) in early_windows {
+            assert_eq!(len, MODE_A.nmax);
+            assert_eq!(utc, Some(CYCLE_ALIGNED_UTC_MS));
+            assert_ne!(utc, Some(CYCLE_ALIGNED_UTC_MS + cycle_ms));
+        }
+    }
+
+    /// End to end: a decoder started mid-cycle (the case that used to miss)
+    /// decodes the heartbeat.
+    #[ignore = "slow: full decode passes"]
+    #[test]
+    fn decoder_started_mid_cycle_still_decodes() {
+        let mut got = None;
+        stream_clocked(7.5, 3.0, |dec| {
+            let pending = dec.snapshot_ready();
+            for (mi, w, utc) in pending {
+                let hits = decode_window(&w, &MODES[mi]);
+                if let Some(h) = hits.into_iter().find(|h| h.frame.callsign == "N1MM") {
+                    got = Some((MODES[mi].name, utc, h.dt));
+                    return true;
+                }
+            }
+            false
+        });
+        let (name, utc, dt) = got.expect("mid-cycle start never decoded");
+        assert_eq!(name, "JS8A");
+        assert_eq!(utc, Some(CYCLE_ALIGNED_UTC_MS));
+        let astart = crate::receiver::js8::params::MODE_A.astart;
+        assert!((dt - astart).abs() < 0.2, "dt {dt}, expected ≈ {astart}");
     }
 
     /// Full end-to-end: build a real JS8 signal in each of the four modes
@@ -815,7 +1037,7 @@ mod tests {
         }
 
         let d = shared();
-        d.lock().unwrap().add_samples(&sig);
+        d.lock().unwrap().add_samples_at_utc_ms(&sig, 0.0);
         {
             let msgs = js8_step(&d, 15_000).unwrap();
             assert!(
@@ -826,7 +1048,7 @@ mod tests {
         // Append another full cycle of the same signal with the decoder's
         // re-arm elapsed; the same (call, grid) at the same freq should be
         // suppressed.
-        d.lock().unwrap().add_samples(&sig);
+        d.lock().unwrap().add_samples_at_utc_ms(&sig, 0.0);
         // Re-arm has elapsed (1.5 s); the same (call, grid) at the same
         // freq should be suppressed now.
         let msgs2 = js8_step(&d, 16_500).unwrap();
@@ -947,7 +1169,7 @@ mod tests {
             }
 
             let d = shared();
-            d.lock().unwrap().add_samples(&mixed);
+            d.lock().unwrap().add_samples_at_utc_ms(&mixed, 0.0);
             let msgs = js8_step(&d, (nmax / 12_000) as u64 * 1000).expect("step");
             let m = msgs
                 .iter()
@@ -1036,6 +1258,40 @@ mod tests {
 
     fn st() -> SpotStation {
         SpotStation::new("K9ABC", "FN31")
+    }
+
+    /// Emit dedup keys on the whole frame: continuation data frames and
+    /// different directed messages from one sender at the same frequency
+    /// each get through; an exact repeat within the window does not.
+    #[test]
+    fn emit_dedup_keys_on_frame_content() {
+        let mut d = Js8Decoder::new();
+        let t0 = 1_700_000_015_000;
+        let a = js8_data("K1ABC: HELLO ");
+        let b = js8_data("THERE HOW ARE ");
+        assert!(d.should_emit(0, "JS8A", &a, t0));
+        assert!(
+            d.should_emit(0, "JS8A", &b, t0 + 1_500),
+            "continuation frame suppressed"
+        );
+        assert!(
+            !d.should_emit(0, "JS8A", &a, t0 + 3_000),
+            "exact repeat not suppressed"
+        );
+
+        let mut q1 = js8_dir("K1ABC", "W1AW", "SNR?");
+        q1.frame.message = "K1ABC: W1AW SNR? ".into();
+        let mut q2 = js8_dir("K1ABC", "N0CALL", "GRID?");
+        q2.frame.message = "K1ABC: N0CALL GRID? ".into();
+        assert!(d.should_emit(0, "JS8A", &q1, t0));
+        assert!(
+            d.should_emit(0, "JS8A", &q2, t0 + 15_000),
+            "second directed frame suppressed"
+        );
+        assert!(
+            d.should_emit(0, "JS8A", &a, t0 + EMIT_DEDUP_MS + 1),
+            "repeat after window suppressed"
+        );
     }
 
     #[test]

@@ -151,6 +151,12 @@ impl CwSkimTask {
         }
     }
 
+    /// Raise the stop flag without joining (the thread stops consuming
+    /// baseband at its next check; dropping the task joins it).
+    pub fn signal_stop(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn stop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
@@ -179,6 +185,8 @@ impl CwSkimTask {
     ) -> Option<Self> {
         None
     }
+
+    pub fn signal_stop(&self) {}
 }
 
 /// Turns a slot's spottable CW stations into shadow-log rows and (opt-in)

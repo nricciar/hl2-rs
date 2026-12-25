@@ -622,6 +622,47 @@ pub mod spot {
             && b[2].to_ascii_uppercase() == b'7'
             && b[3].to_ascii_uppercase() == b'3')
     }
+
+    /// True if `call` has the shape of a real amateur callsign worth
+    /// spotting (case-insensitive): `/`-separated alphanumeric parts, at
+    /// least one of which is a base call — an ITU prefix (`K`, `VE`, `A6`,
+    /// `3Y`, `3DA`), 1–4 digits, then 1–4 alphanumerics ending in a letter.
+    /// Rejects the words a free-text or truncated decode puts in the caller
+    /// position (`DX`, `73`, `TU`, `RR73`, a grid like `FN42`) and an
+    /// unresolved hash (`<...>`); strip resolved-hash brackets first.
+    pub fn callsign_is_valid(call: &str) -> bool {
+        if call.is_empty() || call.len() > 13 {
+            return false;
+        }
+        let mut has_base = false;
+        for part in call.split('/') {
+            if part.is_empty() || !part.bytes().all(|c| c.is_ascii_alphanumeric()) {
+                return false;
+            }
+            has_base |= is_base_call(part.as_bytes());
+        }
+        has_base
+    }
+
+    fn is_base_call(p: &[u8]) -> bool {
+        let alpha = |c: u8| c.is_ascii_alphabetic();
+        let digit = |c: u8| c.is_ascii_digit();
+        if !(3..=10).contains(&p.len()) || !alpha(p[p.len() - 1]) {
+            return false;
+        }
+        (1..=3usize).filter(|&n| n < p.len()).any(|n| {
+            let pre = &p[..n];
+            let prefix_ok = match n {
+                1 => alpha(pre[0]),
+                2 => alpha(pre[0]) || alpha(pre[1]),
+                _ => digit(pre[0]) && alpha(pre[1]) && alpha(pre[2]),
+            };
+            let rest = &p[n..];
+            let nd = rest.iter().take_while(|&&c| digit(c)).count();
+            let tail = &rest[nd..];
+            prefix_ok && (1..=4).contains(&nd) && (1..=4).contains(&tail.len())
+        })
+    }
 }
 
 /// Choose which per-adapter stream the server's spectrum pipeline (panadapter
@@ -1029,6 +1070,54 @@ impl fmt::Display for Hl2Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callsign_shapes() {
+        use spot::callsign_is_valid as ok;
+        for c in [
+            "K1ABC",
+            "W1AW",
+            "R7IW",
+            "3Y0Z",
+            "4U1ITU",
+            "A61BK",
+            "E51ABC",
+            "2E0ABC",
+            "3DA0XYZ",
+            "1A0KM",
+            "GB13COL",
+            "W100AW",
+            "TO2023A",
+            "k1abc",
+            "W1AW/P",
+            "VE3/K1ABC",
+            "PJ4/K1ABC",
+            "K1ABC/MM",
+        ] {
+            assert!(ok(c), "{c} should be a callsign");
+        }
+        for c in [
+            "",
+            "DX",
+            "73",
+            "TU",
+            "CQ",
+            "QRP",
+            "RR73",
+            "FN42",
+            "73GL",
+            "<...>",
+            "...",
+            "@ALLCALL",
+            "K1ABC/",
+            "/P",
+            "W1AW/<X>",
+            "K1",
+            "ABCDEFGHIJKLMN",
+        ] {
+            assert!(!ok(c), "{c} should not be a callsign");
+        }
+    }
 
     #[test]
     fn cw_coverage_clips_segments_to_the_window() {

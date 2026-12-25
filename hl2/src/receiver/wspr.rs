@@ -78,7 +78,12 @@ impl DecodedMessage for WsprDecoded {
     }
     fn spot_fields(&self, st: &SpotStation) -> Option<SpotFields> {
         let call = self.callsign.as_deref()?.trim();
-        if call.is_empty() {
+        // Type-3 messages carry a hashed `<CALL>`; `<...>` is unresolved.
+        let call = call
+            .strip_prefix('<')
+            .and_then(|c| c.strip_suffix('>'))
+            .unwrap_or(call);
+        if !hl2_common::spot::callsign_is_valid(call) {
             return None;
         }
         let my_base = hl2_common::spot::base_callsign(&st.callsign);

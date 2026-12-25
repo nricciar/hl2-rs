@@ -76,14 +76,14 @@ const FT8_BUFFER_CAP: usize = 20 * 12_000;
 /// figure out which are reachable from that NCO. Adding a new known
 /// frequency is a one-line change here.
 pub const KNOWN_FREQS: &[u32] = &[
-    1_810_000,   // 160 m (North America)
+    1_840_000,   // 160 m
     3_573_000,   // 80 m
     7_074_000,   // 40 m (IARU-1 / US)
     10_136_000,  // 30 m
     14_074_000,  // 20 m
     18_100_000,  // 17 m
     21_074_000,  // 15 m
-    24_916_000,  // 12 m
+    24_915_000,  // 12 m
     28_074_000,  // 10 m
     50_313_000,  // 6 m
     53_313_000,  // 6 m (upper)
