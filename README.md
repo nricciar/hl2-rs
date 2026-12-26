@@ -13,6 +13,7 @@ Hermes Lite 2 SDR client implemented in Rust. Project is a work in progress with
 | `hl2-api`| `api/`  | Rocket + WebSocket server; Provides API access to hl2 radio |
 | `hl2-ui` | `ui/`   | Yew/WASM UI.            |
 | `pskrep` | `pskrep/` | PSK Reporter client + spot queue/dedup.  |
+| `hl2-deepcw` | `deepcw/` | Neural CW decoder (vendored DeepCW + model) for the CW skimmer. **AGPL-3.0-only**, opt-in `cw` feature. |
 | `teensy` | `teensy/` | Teensy hl2 client/ui |
 
 ## Supported Modes
@@ -23,7 +24,11 @@ Hermes Lite 2 SDR client implemented in Rust. Project is a work in progress with
 * SSB (USB/LSB)
 * FT8 - mfsk-core provided ft8 decoder
 * FT4 - mfsk-core provided ft4 decoder
+* FST4 - mfsk-core provided fst4 decoder
+* Q65 - mfsk-core provided q65 decoder
+* WSPR - mfsk-core provided wspr decoder
 * JS8Call - `hl2/src/receiver/js8` decoder based on js8call
+* CW Skimmer (`cw` feature) - wideband multi-station CW decoding
 
 ## Usage
 
@@ -32,6 +37,12 @@ PSK_CALL="MYCALL" PSK_GRID="XXYYzz" PSK_ANTENNA="dipole" PSK_RIG="Hermes Lite 2"
 ```
 
 * PSKReporter spotting will be enabled if `PSK_CALL` is set
+* CW skimmer tuning (builds with `--features cw`): `HL2_CW_THREADS` (model
+  inference threads shared by every slot, default half the cores, max 6) and
+  `HL2_CW_SLOTS` (stations per receiver that get decoded, default 12)
+* CW spotting: `HL2_CW_SPOT_LOG=cw-shadow.csv` logs every station the
+  skimmer is confident enough to spot, without posting anything;
+  `HL2_CW_SPOT=1` also posts them to PSK Reporter (needs `PSK_CALL`)
 * Additional debugging can be enabled by providing `HL2_DEBUG=1` during startup
 
 ## AI SLOP WARNING
