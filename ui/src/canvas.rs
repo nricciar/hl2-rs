@@ -490,7 +490,7 @@ fn passband(
         let _ = ctx.stroke();
     }
     // The VFO letter, centred on the carrier near the bottom (clear of the
-    // ruler and the CW labels at the top).
+    // ruler and the skimmer labels at the top).
     let (label, ink) = match style {
         BandStyle::Live(l) => (l, "rgba(255, 255, 255, 0.95)"),
         BandStyle::Parked(l) => (l, "rgba(255, 255, 255, 0.6)"),
@@ -561,19 +561,30 @@ pub fn draw_auto_passbands(
     }
 }
 
-/// One CW skimmer spot to label on the panadapter.
-pub struct CwLabel {
+/// One skimmer spot to label on the panadapter.
+pub struct SkimLabel {
     /// Absolute RF frequency (Hz).
     pub freq_hz: u32,
     /// Callsign, or the tail of the decoded text when there is none yet.
     pub text: String,
-    /// Currently keying (drawn bright; otherwise dimmed).
+    /// Currently sending (drawn bright; otherwise dimmed).
     pub active: bool,
+    pub kind: hl2_common::SkimKind,
+}
+
+/// Each skimmed kind's colour: amber CW, cyan RTTY, green PSK.
+fn skim_rgba(kind: hl2_common::SkimKind, alpha: f64) -> String {
+    let rgb = match kind {
+        hl2_common::SkimKind::Cw => "255, 209, 102",
+        hl2_common::SkimKind::Rtty => "110, 205, 255",
+        hl2_common::SkimKind::Psk => "150, 240, 150",
+    };
+    format!("rgba({rgb}, {alpha})")
 }
 
 /// Pixel column of absolute `hz` on a `w`-wide canvas: `centre ± span/2` for
 /// an EP6 slot, `0 … span` for the folded EP4 view. `None` off-screen.
-fn cw_x(hz: f64, w: usize, center_hz: Option<u32>, span_hz: u32, folded: bool) -> Option<f64> {
+fn skim_x(hz: f64, w: usize, center_hz: Option<u32>, span_hz: u32, folded: bool) -> Option<f64> {
     let span = span_hz as f64;
     if span <= 0.0 || w == 0 {
         return None;
@@ -589,12 +600,13 @@ fn cw_x(hz: f64, w: usize, center_hz: Option<u32>, span_hz: u32, folded: bool) -
         .then(|| (t * w as f64).floor().min(w as f64 - 1.0))
 }
 
-/// Faintly shade the CW sub-band stretches a slot's skimmer is covering,
-/// with an amber strip along the top edge so the coverage reads even where
-/// the band is busy.
-pub fn draw_cw_coverage(
+/// Faintly shade the stretches of band a slot's skimmers are covering, with a
+/// strip along the top edge in each kind's colour so the coverage reads even
+/// where the band is busy. Kinds overlap (contest RTTY runs into the CW
+/// sub-bands), so each has a strip of its own.
+pub fn draw_skim_coverage(
     ctx: &CanvasRenderingContext2d,
-    ranges: &[hl2_common::CwRange],
+    ranges: &[hl2_common::SkimRange],
     w: usize,
     h: usize,
     center_hz: Option<u32>,
@@ -612,20 +624,24 @@ pub fn draw_cw_coverage(
         if x1 <= x0 {
             continue;
         }
-        ctx.set_fill_style_str("rgba(255, 209, 102, 0.05)");
+        let row = hl2_common::SkimKind::ALL
+            .iter()
+            .position(|&k| k == r.kind)
+            .unwrap_or(0) as f64;
+        ctx.set_fill_style_str(&skim_rgba(r.kind, 0.04));
         ctx.fill_rect(x0, 0.0, x1 - x0, h as f64);
-        ctx.set_fill_style_str("rgba(255, 209, 102, 0.35)");
-        ctx.fill_rect(x0, 0.0, x1 - x0, 2.0);
+        ctx.set_fill_style_str(&skim_rgba(r.kind, 0.4));
+        ctx.fill_rect(x0, 2.0 * row, x1 - x0, 2.0);
     }
 }
 
-/// Label each CW spot: a short tick down from the top edge at its carrier and
+/// Label each skimmer spot: a short tick down from the top edge at its carrier and
 /// the callsign beside it. Labels are packed onto up to four rows so close
 /// stations don't overprint; a label with no room on any row keeps only its
 /// tick.
-pub fn draw_cw_spots(
+pub fn draw_skim_spots(
     ctx: &CanvasRenderingContext2d,
-    spots: &[CwLabel],
+    spots: &[SkimLabel],
     w: usize,
     h: usize,
     center_hz: Option<u32>,
@@ -639,25 +655,26 @@ pub fn draw_cw_spots(
     if h == 0 {
         return;
     }
-    let mut placed: Vec<(f64, &CwLabel)> = spots
+    let mut placed: Vec<(f64, &SkimLabel)> = spots
         .iter()
-        .filter_map(|s| Some((cw_x(s.freq_hz as f64, w, center_hz, span_hz, folded)?, s)))
+        .filter_map(|s| Some((skim_x(s.freq_hz as f64, w, center_hz, span_hz, folded)?, s)))
         .collect();
     placed.sort_by(|a, b| a.0.total_cmp(&b.0));
     // Right edge of the last label on each row.
     let mut row_end = [f64::NEG_INFINITY; ROWS];
     ctx.set_font("11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace");
+    ctx.set_text_align("left");
     ctx.set_line_width(1.0);
     for (x, s) in placed {
         let (tick, fill) = if s.active {
-            ("rgba(255, 209, 102, 0.9)", "rgba(255, 209, 102, 1.0)")
+            (skim_rgba(s.kind, 0.9), skim_rgba(s.kind, 1.0))
         } else {
-            ("rgba(255, 209, 102, 0.35)", "rgba(255, 209, 102, 0.5)")
+            (skim_rgba(s.kind, 0.35), skim_rgba(s.kind, 0.5))
         };
         let text_w = s.text.chars().count() as f64 * CHAR_W;
         let row = row_end.iter().position(|&end| x + 3.0 > end + 4.0);
         let tick_to = TOP + row.unwrap_or(0) as f64 * ROW_H;
-        ctx.set_stroke_style_str(tick);
+        ctx.set_stroke_style_str(&tick);
         ctx.begin_path();
         ctx.move_to(x + 0.5, 0.0);
         ctx.line_to(x + 0.5, tick_to.min(h as f64));
@@ -669,7 +686,7 @@ pub fn draw_cw_spots(
                 let tx = (x + 3.0).min(w as f64 - text_w - 1.0).max(0.0);
                 ctx.set_fill_style_str("rgba(0, 0, 0, 0.55)");
                 ctx.fill_rect(tx - 1.0, y - 10.0, text_w + 2.0, 12.0);
-                ctx.set_fill_style_str(fill);
+                ctx.set_fill_style_str(&fill);
                 let _ = ctx.fill_text(&s.text, tx, y);
                 row_end[row] = tx + text_w;
             }

@@ -28,7 +28,7 @@ use rustfft::FftPlanner;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 
-use crate::cw_skim::CwSkimTask;
+use crate::skim::SkimTask;
 use crate::spectrum::display_mags_into;
 
 use hl2::protocol::{ADC_CLOCK_HZ, IQ_PAIRS_PER_BLOCK};
@@ -113,11 +113,10 @@ pub enum WsEvent {
         owner: Option<ClientId>,
         log: DecodeLog,
     },
-    /// One slot's CW skimmer spot snapshot (server → client JSON text frame
-    /// `{"cmd":"cwspots","data":{"slot":…,"spots":[…]}}`), ~1/s per skimming
+    /// One slot's skimmer spot snapshot (server → client JSON text frame
+    /// `{"cmd":"skimspots","data":{"slot":…,"spots":[…]}}`), ~1/s per skimming
     /// slot. Shared like auto-decode rows: everyone viewing the radio gets it.
-    #[cfg_attr(not(feature = "cw"), allow(dead_code))]
-    CwSpots { batch: hl2_common::CwSpotBatch },
+    SkimSpots { batch: hl2_common::SkimSpotBatch },
 }
 
 /// The hub → WebSocket fan-out, split into two broadcast lanes so bulk media
@@ -160,7 +159,7 @@ impl Fanout {
         ev: WsEvent,
     ) -> Result<usize, tokio::sync::broadcast::error::SendError<WsEvent>> {
         match ev {
-            WsEvent::Changed | WsEvent::Log { .. } | WsEvent::CwSpots { .. } => {
+            WsEvent::Changed | WsEvent::Log { .. } | WsEvent::SkimSpots { .. } => {
                 self.control.send(ev)
             }
             WsEvent::Wideband { .. } | WsEvent::Audio { .. } => self.stream.send(ev),
@@ -219,11 +218,11 @@ struct Session {
     /// and forward FFT across every in-window digital target (FT8, FT4, JS8,
     /// WSPR, FST4, Q65).
     auto: std::collections::BTreeMap<u8, SlotAutoBank>,
-    /// Per-slot CW skimmers — part of auto decode: started alongside a
-    /// slot's [`AutoTask`]s when its window overlaps a CW sub-band, torn down
-    /// with them. Always empty without the `cw` feature (see
-    /// [`crate::cw_skim`]). Unlike auto targets they never pin the NCO.
-    cw: std::collections::BTreeMap<u8, CwSkimTask>,
+    /// Per-slot skimmers (CW, RTTY, PSK) — part of auto decode: started
+    /// alongside a slot's [`AutoTask`]s when its window overlaps a stretch
+    /// of band they cover, torn down with them (see [`crate::skim`]). Unlike
+    /// auto targets they never pin the NCO.
+    skim: std::collections::BTreeMap<u8, SkimTask>,
 }
 
 /// A running virtual-receiver pipeline, demodulating one RX slot (optionally
@@ -566,12 +565,12 @@ impl Session {
                     )
                 })
                 .collect(),
-            cw_skimmers: self
-                .cw
-                .keys()
-                .filter_map(|&slot| {
+            skimmers: self
+                .skim
+                .iter()
+                .filter_map(|(&slot, task)| {
                     let nco = self.tuning.get(&slot).copied()?;
-                    let cov = crate::cw_skim::coverage(nco, speed_hz);
+                    let cov = task.coverage(nco, speed_hz);
                     (!cov.is_empty()).then_some((slot, cov))
                 })
                 .collect(),
@@ -586,8 +585,8 @@ const AUTO_TARGET_HALF_HZ: i64 = 3_000;
 /// Usable fraction of the EP6 window for an auto-decode channel. Past
 /// ±0.45·fs the DDC filters roll off and the channelizer's circular FFT bins
 /// wrap to the opposite edge, so a channel there decodes signals from the
-/// other end of the window under this dial's label. Same guard as the CW
-/// skimmer (`hl2::receiver::cw::usable_half_span_hz`).
+/// other end of the window under this dial's label. Same guard as the
+/// skimmers (`crate::skim`).
 const AUTO_EDGE_FRAC: f64 = 0.45;
 /// Audio an auto-decode channel carries above its dial (Hz): the
 /// channelizer's analytic USB prototype passes ≈ 50–3450 Hz.
@@ -1101,7 +1100,7 @@ impl Radio {
                     device,
                     vrx: std::collections::BTreeMap::new(),
                     auto: std::collections::BTreeMap::new(),
-                    cw: std::collections::BTreeMap::new(),
+                    skim: std::collections::BTreeMap::new(),
                 };
 
                 self.slot_ncos.clear();
@@ -1184,14 +1183,14 @@ impl Radio {
             // handles so a double-stop is harmless).
             let mut vrx_drained: Vec<VrxTask> = Vec::new();
             let mut auto_drained: Vec<SlotAutoBank> = Vec::new();
-            let mut cw_drained: Vec<CwSkimTask> = Vec::new();
+            let mut skim_drained: Vec<SkimTask> = Vec::new();
             {
                 let mut guard = self.session.lock().await;
                 if let Some(s) = guard.as_mut() {
                     s.started = false;
                     vrx_drained = std::mem::take(&mut s.vrx).into_values().collect();
                     auto_drained = std::mem::take(&mut s.auto).into_values().collect();
-                    cw_drained = std::mem::take(&mut s.cw).into_values().collect();
+                    skim_drained = std::mem::take(&mut s.skim).into_values().collect();
                 }
             }
             let vrx_torn = vrx_drained.len();
@@ -1213,7 +1212,7 @@ impl Radio {
             // (each stops its decode threads + demod thread) and then each
             // auto pipeline. Order is vrx-first then auto — purely cosmetic,
             // each pipeline is independent.
-            retire((vrx_drained, auto_drained, cw_drained));
+            retire((vrx_drained, auto_drained, skim_drained));
 
             if vrx_torn > 0 && std::env::var("HL2_DEBUG").is_ok() {
                 eprintln!("[HUB] {vrx_torn} vrx pipeline(s) torn down (Stop)");
@@ -1334,25 +1333,25 @@ impl Radio {
         if old == Some(nco_hz) {
             return Ok(());
         }
-        // Stop the slot's auto-decoders and CW skimmer *before* the radio
+        // Stop the slot's auto-decoders and skimmers *before* the radio
         // moves: they were built for the old window, so baseband they took
         // after the tune would be decoded (and spotted) at the wrong dial.
         // Decodes already running on closed slots still finish — their audio
         // predates the move and they spot at their own fixed dial.
         let had_auto = {
             let mut guard = self.session.lock().await;
-            let (bank, cw) = match guard.as_mut() {
-                Some(s) => (s.auto.remove(&slot), s.cw.remove(&slot)),
+            let (bank, skim) = match guard.as_mut() {
+                Some(s) => (s.auto.remove(&slot), s.skim.remove(&slot)),
                 None => (None, None),
             };
             if let Some(b) = &bank {
                 b.signal_stop();
             }
-            if let Some(c) = &cw {
+            if let Some(c) = &skim {
                 c.signal_stop();
             }
-            let had = bank.is_some() || cw.is_some();
-            retire((bank, cw));
+            let had = bank.is_some() || skim.is_some();
+            retire((bank, skim));
             had
         };
         // Captured before `tune` registers the slot (see `Hl2::is_slot_active`).
@@ -1791,17 +1790,17 @@ impl Radio {
 
         if !enabled {
             let mut auto_drained: Option<SlotAutoBank> = None;
-            let mut cw_drained: Option<CwSkimTask> = None;
+            let mut skim_drained: Option<SkimTask> = None;
             {
                 let mut guard = self.session.lock().await;
                 if let Some(s) = guard.as_mut() {
                     auto_drained = s.auto.remove(&slot);
-                    cw_drained = s.cw.remove(&slot);
+                    skim_drained = s.skim.remove(&slot);
                 }
             }
             let torn = auto_drained.as_ref().map_or(0, |b| b.entries.len())
-                + usize::from(cw_drained.is_some());
-            retire((auto_drained, cw_drained));
+                + usize::from(skim_drained.is_some());
+            retire((auto_drained, skim_drained));
             if std::env::var("HL2_DEBUG").is_ok() {
                 eprintln!("[HUB] auto slot={slot}: {torn} pipeline(s) torn down");
             }
@@ -1820,15 +1819,15 @@ impl Radio {
         let speed_hz = self.speed_hz.load(std::sync::atomic::Ordering::Relaxed) as u32;
 
         let mut auto_drained: Option<SlotAutoBank> = None;
-        let mut cw_drained: Option<CwSkimTask> = None;
+        let mut skim_drained: Option<SkimTask> = None;
         {
             let mut guard = self.session.lock().await;
             if let Some(s) = guard.as_mut() {
                 auto_drained = s.auto.remove(&slot);
-                cw_drained = s.cw.remove(&slot);
+                skim_drained = s.skim.remove(&slot);
             }
         }
-        retire((auto_drained, cw_drained));
+        retire((auto_drained, skim_drained));
 
         let ring = {
             let guard = self.session.lock().await;
@@ -1867,9 +1866,9 @@ impl Radio {
             }
         };
 
-        // The CW skimmer covers whatever CW sub-band the window holds (none →
-        // no skimmer; always none without the `cw` feature).
-        let cw = CwSkimTask::spawn(
+        // The skimmers cover whatever of their sub-bands the window holds
+        // (none → no task; CW only with the `cw` feature).
+        let skim = SkimTask::spawn(
             ring.clone(),
             self.fanout.clone(),
             slot,
@@ -1884,8 +1883,8 @@ impl Radio {
                 if let Some(bank) = bank {
                     s.auto.insert(slot, bank);
                 }
-                if let Some(cw) = cw {
-                    s.cw.insert(slot, cw);
+                if let Some(skim) = skim {
+                    s.skim.insert(slot, skim);
                 }
             }
         }

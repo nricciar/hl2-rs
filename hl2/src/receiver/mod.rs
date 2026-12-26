@@ -93,6 +93,10 @@ pub mod js8;
 #[cfg(feature = "q65")]
 pub mod q65;
 pub mod sink;
+/// Wideband RTTY / PSK skimmer, and the callsign and noise-floor code it
+/// shares with the CW one. `skim` feature (part of `digital`; GPL only).
+#[cfg(feature = "skim")]
+pub mod skim;
 pub mod source;
 /// WSJT-family spot (PSK Reporter) extraction — the shared FT8/FT4/FST4/Q65
 /// free-text grammar.

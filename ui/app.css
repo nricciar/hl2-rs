@@ -1045,13 +1045,13 @@ input[type=number]:disabled {
     color: var(--fg);
 }
 
-/* CW skimmer table — shares the decode-log table styling. */
-.cw-log h4 {
+/* Skimmer table — shares the decode-log table styling. */
+.skim-log h4 {
     display: flex;
     align-items: center;
     gap: 0.6rem;
 }
-.cw-filter {
+.skim-filter {
     font-size: 0.75rem;
     padding: 0.05rem 0.3rem;
     background: #10151f;
@@ -1059,28 +1059,37 @@ input[type=number]:disabled {
     border: 1px solid var(--border);
     border-radius: 3px;
 }
-.cw-table .cw-call {
+.skim-table .skim-call {
     font-weight: 600;
+}
+/* One colour per kind, as on the panadapter (canvas.rs `skim_rgba`). */
+.skim-table .skim-cw {
     color: #ffd166;
 }
-.cw-table .cw-keying .cw-call::before {
+.skim-table .skim-rtty {
+    color: #6ecdff;
+}
+.skim-table .skim-psk {
+    color: #96f096;
+}
+.skim-table .skim-keying .skim-call::before {
     content: "● ";
     color: #4cd77d;
 }
-.cw-table .cw-gone {
+.skim-table .skim-gone {
     opacity: 0.5;
 }
-.cw-table td.cw-conf {
+.skim-table td.skim-conf {
     color: var(--muted);
     font-variant-numeric: tabular-nums;
 }
-.cw-table td.cw-spotted {
+.skim-table td.skim-spotted {
     color: var(--ok);
 }
-.cw-table td.cw-spotted::after {
+.skim-table td.skim-spotted::after {
     content: " ✓";
 }
-.cw-table td.cw-text {
+.skim-table td.skim-text {
     white-space: nowrap;
     overflow: hidden;
     max-width: 28rem;
@@ -1088,7 +1097,7 @@ input[type=number]:disabled {
     direction: rtl;
     text-overflow: ellipsis;
 }
-.cw-table td.cw-text span {
+.skim-table td.skim-text span {
     direction: ltr;
     unicode-bidi: bidi-override;
 }

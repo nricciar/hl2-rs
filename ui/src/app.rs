@@ -217,18 +217,18 @@ impl Vfo {
 /// Maximum rows kept in the FT8 decode log (newest-first, oldest dropped).
 const FT8_LOG_CAP: usize = 200;
 
-/// CW skimmer "heard" list: how long a station stays listed after it was
+/// Skimmer "heard" list: how long a station stays listed after it was
 /// last in a spot snapshot, and how many rows are kept at most.
-const CW_HEARD_TTL_MS: f64 = 15.0 * 60.0 * 1000.0;
-const CW_HEARD_CAP: usize = 300;
+const SKIM_HEARD_TTL_MS: f64 = 15.0 * 60.0 * 1000.0;
+const SKIM_HEARD_CAP: usize = 300;
 
-/// One row of the CW skimmer table: the latest reading of a station, and
+/// One row of the skimmer table: the latest reading of a station, and
 /// when it was last in a snapshot. The server's snapshots only carry stations
 /// heard in the last few seconds; this keeps them listed (dimmed) for
-/// [`CW_HEARD_TTL_MS`] so a station that finished its CQ doesn't vanish.
+/// [`SKIM_HEARD_TTL_MS`] so a station that finished its CQ doesn't vanish.
 #[derive(Clone)]
-struct CwHeard {
-    spot: hl2_common::CwSpot,
+struct SkimHeard {
+    spot: hl2_common::SkimSpot,
     last_seen_ms: f64,
     /// In the slot's most recent snapshot.
     live: bool,
@@ -237,18 +237,30 @@ struct CwHeard {
     spotted: bool,
 }
 
-impl CwHeard {
+impl SkimHeard {
     /// The same skimmer track: its row updates in place even when the
     /// decoder's reading of the callsign changes (track ids are unique for
     /// the life of the server).
-    fn same_track(&self, s: &hl2_common::CwSpot) -> bool {
+    fn same_track(&self, s: &hl2_common::SkimSpot) -> bool {
         self.spot.slot == s.slot && self.spot.id == s.id
     }
 
     /// The same station re-acquired as a new track (it paused long enough to
-    /// be pruned): matched by callsign on the same slot.
-    fn same_call(&self, s: &hl2_common::CwSpot) -> bool {
-        self.spot.slot == s.slot && s.callsign.is_some() && self.spot.callsign == s.callsign
+    /// be pruned): matched by callsign on the same slot and in the same mode.
+    fn same_call(&self, s: &hl2_common::SkimSpot) -> bool {
+        self.spot.slot == s.slot
+            && self.spot.mode == s.mode
+            && s.callsign.is_some()
+            && self.spot.callsign == s.callsign
+    }
+}
+
+/// CSS class carrying a skimmed kind's colour (matches the panadapter's).
+fn skim_kind_class(k: hl2_common::SkimKind) -> &'static str {
+    match k {
+        hl2_common::SkimKind::Cw => "skim-cw",
+        hl2_common::SkimKind::Rtty => "skim-rtty",
+        hl2_common::SkimKind::Psk => "skim-psk",
     }
 }
 
@@ -422,15 +434,16 @@ struct Shared {
     /// (see [`FT8_LOG_CAP`]). All modes share one buffer + one wire
     /// envelope; the mode of each row is read from its `vrx` snapshot.
     decode_log: RefCell<Vec<hl2_common::DecodeRow>>,
-    /// CW skimmers running, by slot, and the CW sub-band stretches each
-    /// covers (`SharedState.cw_skimmers`).
-    cw_skimmers: RefCell<BTreeMap<u8, Vec<hl2_common::CwRange>>>,
-    /// The latest CW spot snapshot per slot (`cwspots`), for the panadapter.
-    cw_spots: RefCell<BTreeMap<u8, Vec<hl2_common::CwSpot>>>,
-    /// The CW skimmer table: live and recently heard stations.
-    cw_heard: RefCell<Vec<CwHeard>>,
-    /// CW table slot filter (`None` = every slot).
-    cw_filter: RefCell<Option<u8>>,
+    /// Skimmers running, by slot, and the stretches of band each covers and
+    /// for what (`SharedState.skimmers`).
+    skimmers: RefCell<BTreeMap<u8, Vec<hl2_common::SkimRange>>>,
+    /// The latest spot snapshot per slot (`skimspots`), for the panadapter.
+    skim_spots: RefCell<BTreeMap<u8, Vec<hl2_common::SkimSpot>>>,
+    /// The skimmer table: live and recently heard stations.
+    skim_heard: RefCell<Vec<SkimHeard>>,
+    /// Skimmer table filters (`None` = every slot / every kind).
+    skim_filter: RefCell<Option<u8>>,
+    skim_kind: RefCell<Option<hl2_common::SkimKind>>,
     /// Global Web Audio master-vol slider (0..1). Not per-slot: only one
     /// slot's audio plays at a time (the unmuted one), so a single master
     /// gain covers all of them. See `Audio::set_gain`.
@@ -490,10 +503,11 @@ impl Shared {
             vrx_levels: RefCell::new(std::collections::BTreeMap::new()),
             vrx_floor_db: RefCell::new(std::collections::BTreeMap::new()),
             decode_log: RefCell::new(Vec::new()),
-            cw_skimmers: RefCell::new(BTreeMap::new()),
-            cw_spots: RefCell::new(BTreeMap::new()),
-            cw_heard: RefCell::new(Vec::new()),
-            cw_filter: RefCell::new(None),
+            skimmers: RefCell::new(BTreeMap::new()),
+            skim_spots: RefCell::new(BTreeMap::new()),
+            skim_heard: RefCell::new(Vec::new()),
+            skim_filter: RefCell::new(None),
+            skim_kind: RefCell::new(None),
             vrx_play_gain: RefCell::new(0.8),
         })
     }
@@ -505,14 +519,14 @@ impl Shared {
     }
 
     fn on_text(sh: &Rc<Self>, json: &str) {
-        // One slot's CW skimmer snapshot: `{"cmd":"cwspots","data":{…}}`.
-        if json.contains("\"cmd\":\"cwspots\"") {
+        // One slot's skimmer snapshot: `{"cmd":"skimspots","data":{…}}`.
+        if json.contains("\"cmd\":\"skimspots\"") {
             #[derive(serde::Deserialize)]
             struct Envelope {
-                data: hl2_common::CwSpotBatch,
+                data: hl2_common::SkimSpotBatch,
             }
             if let Ok(env) = serde_json::from_str::<Envelope>(json) {
-                sh.on_cw_spots(env.data);
+                sh.on_skim_spots(env.data);
             }
             sh.notify();
             return;
@@ -699,7 +713,7 @@ impl Shared {
             // Mirror the per-slot auto-decode monitors (headless digital-mode
             // decoders the server is running against known band frequencies).
             *sh.auto_monitors.borrow_mut() = resp.state.auto_monitors.clone();
-            sh.set_cw_skimmers(resp.state.cw_skimmers.clone());
+            sh.set_skimmers(resp.state.skimmers.clone());
             // Auto decode on → the control defaults to the VFO, unless the
             // user already chose. Only ever set here, never unset: an NCO
             // move briefly drops the slot's decoders from the state while
@@ -896,22 +910,22 @@ impl Shared {
         self.history.borrow_mut().clear();
         self.latest.borrow_mut().clear();
         self.decode_log.borrow_mut().clear();
-        self.cw_skimmers.borrow_mut().clear();
-        self.cw_spots.borrow_mut().clear();
-        self.cw_heard.borrow_mut().clear();
+        self.skimmers.borrow_mut().clear();
+        self.skim_spots.borrow_mut().clear();
+        self.skim_heard.borrow_mut().clear();
         *self.clip_base.borrow_mut() = 0;
         *self.started_prev.borrow_mut() = false;
         *self.started_local.borrow_mut() = false;
         *self.auto_recenter.borrow_mut() = true;
     }
 
-    /// Apply one slot's CW spot snapshot: it replaces the slot's live set,
+    /// Apply one slot's spot snapshot: it replaces the slot's live set,
     /// and merges into the heard list (stations missing from it go un-live).
-    fn on_cw_spots(&self, batch: hl2_common::CwSpotBatch) {
+    fn on_skim_spots(&self, batch: hl2_common::SkimSpotBatch) {
         let now = now_ms();
         let slot = batch.slot;
         {
-            let mut heard = self.cw_heard.borrow_mut();
+            let mut heard = self.skim_heard.borrow_mut();
             for h in heard.iter_mut().filter(|h| h.spot.slot == slot) {
                 h.live = false;
             }
@@ -931,7 +945,7 @@ impl Shared {
                         h.live = true;
                         h.spotted |= s.spottable;
                     }
-                    None => heard.push(CwHeard {
+                    None => heard.push(SkimHeard {
                         spot: s.clone(),
                         last_seen_ms: now,
                         live: true,
@@ -939,7 +953,7 @@ impl Shared {
                     }),
                 }
             }
-            // One row per station: rows of this slot that now read the same
+            // One row per station and mode: rows of this slot that now read the same
             // call (a track's call changed to one another row already had)
             // collapse into the freshest — live first, then most recent.
             heard.sort_by(|a, b| {
@@ -947,10 +961,10 @@ impl Shared {
                     .cmp(&a.live)
                     .then(b.last_seen_ms.total_cmp(&a.last_seen_ms))
             });
-            let mut calls: Vec<(u8, String)> = Vec::new();
+            let mut calls: Vec<(u8, hl2_common::SkimMode, String)> = Vec::new();
             heard.retain(|h| match &h.spot.callsign {
                 Some(c) => {
-                    let key = (h.spot.slot, c.clone());
+                    let key = (h.spot.slot, h.spot.mode, c.clone());
                     if calls.contains(&key) {
                         false
                     } else {
@@ -962,28 +976,28 @@ impl Shared {
                 // while it is on the air.
                 None => h.live || h.spot.slot != slot,
             });
-            heard.retain(|h| now - h.last_seen_ms < CW_HEARD_TTL_MS);
-            if heard.len() > CW_HEARD_CAP {
+            heard.retain(|h| now - h.last_seen_ms < SKIM_HEARD_TTL_MS);
+            if heard.len() > SKIM_HEARD_CAP {
                 // Drop the stalest.
                 heard.sort_by(|a, b| b.last_seen_ms.total_cmp(&a.last_seen_ms));
-                heard.truncate(CW_HEARD_CAP);
+                heard.truncate(SKIM_HEARD_CAP);
             }
         }
-        self.cw_spots.borrow_mut().insert(slot, batch.spots);
+        self.skim_spots.borrow_mut().insert(slot, batch.spots);
     }
 
-    /// Mirror `SharedState.cw_skimmers`; a slot whose skimmer stopped loses
+    /// Mirror `SharedState.skimmers`; a slot whose skimmer stopped loses
     /// its live spots (its heard rows stay, dimmed, until they age out).
-    fn set_cw_skimmers(&self, sk: BTreeMap<u8, Vec<hl2_common::CwRange>>) {
-        self.cw_spots
+    fn set_skimmers(&self, sk: BTreeMap<u8, Vec<hl2_common::SkimRange>>) {
+        self.skim_spots
             .borrow_mut()
             .retain(|slot, _| sk.contains_key(slot));
-        for h in self.cw_heard.borrow_mut().iter_mut() {
+        for h in self.skim_heard.borrow_mut().iter_mut() {
             if !sk.contains_key(&h.spot.slot) {
                 h.live = false;
             }
         }
-        *self.cw_skimmers.borrow_mut() = sk;
+        *self.skimmers.borrow_mut() = sk;
     }
 
     /// Seed the per-slot receiver intent from what the server is running,
@@ -1431,14 +1445,14 @@ impl Shared {
             .unwrap_or_default()
     }
 
-    /// Auto decode is running on `slot` (digital decoders or CW skimmer).
+    /// Auto decode is running on `slot` (digital decoders or skimmers).
     fn auto_on(&self, slot: u8) -> bool {
         self.auto_monitors
             .borrow()
             .get(&slot)
             .is_some_and(|v| !v.is_empty())
             || self
-                .cw_skimmers
+                .skimmers
                 .borrow()
                 .get(&slot)
                 .is_some_and(|v| !v.is_empty())
@@ -2311,18 +2325,18 @@ fn draw_all(sh: &Shared) {
         .unwrap_or_default()
     };
 
-    // CW skimmer: coverage of the displayed slot, and a label per spot. On
+    // Skimmers: coverage of the displayed slot, and a label per spot. On
     // the folded EP4 view (absolute 0…span) every slot's spots are shown.
-    let cw_cover: Vec<hl2_common::CwRange> = shown
-        .and_then(|slot| sh.cw_skimmers.borrow().get(&slot).cloned())
+    let skim_cover: Vec<hl2_common::SkimRange> = shown
+        .and_then(|slot| sh.skimmers.borrow().get(&slot).cloned())
         .unwrap_or_default();
-    let cw_labels: Vec<canvas::CwLabel> = sh
-        .cw_spots
+    let skim_labels: Vec<canvas::SkimLabel> = sh
+        .skim_spots
         .borrow()
         .iter()
         .filter(|(slot, _)| folded || Some(**slot) == shown)
         .flat_map(|(_, v)| v.iter())
-        .map(|s| canvas::CwLabel {
+        .map(|s| canvas::SkimLabel {
             freq_hz: s.freq_hz,
             text: s.callsign.clone().unwrap_or_else(|| {
                 // No call yet: the last few characters it read.
@@ -2330,6 +2344,7 @@ fn draw_all(sh: &Shared) {
                 t[t.len().saturating_sub(8)..].iter().collect()
             }),
             active: s.active,
+            kind: s.mode.kind(),
         })
         .collect();
 
@@ -2338,8 +2353,8 @@ fn draw_all(sh: &Shared) {
         canvas::draw_panadapter(
             &pan, &mags, floor, ceil, w as usize, 250, center_hz, span_hz, folded,
         );
-        if !cw_cover.is_empty() {
-            canvas::draw_cw_coverage(&pan, &cw_cover, w as usize, 250, center_hz, span_hz);
+        if !skim_cover.is_empty() {
+            canvas::draw_skim_coverage(&pan, &skim_cover, w as usize, 250, center_hz, span_hz);
         }
         for (offset, sb, bw) in &other_bands {
             canvas::draw_other_passband(
@@ -2359,9 +2374,15 @@ fn draw_all(sh: &Shared) {
         if !auto_bands.is_empty() {
             canvas::draw_auto_passbands(&pan, &auto_bands, w as usize, 250, center_hz, span_hz);
         }
-        if !cw_labels.is_empty() {
-            canvas::draw_cw_spots(
-                &pan, &cw_labels, w as usize, 250, center_hz, span_hz, folded,
+        if !skim_labels.is_empty() {
+            canvas::draw_skim_spots(
+                &pan,
+                &skim_labels,
+                w as usize,
+                250,
+                center_hz,
+                span_hz,
+                folded,
             );
         }
     }
@@ -2523,14 +2544,14 @@ pub fn app() -> Html {
         *sh.ceil.borrow()
     };
 
-    // Auto decode (headless digital + CW decoders on the *displayed* slot):
+    // Auto decode (headless digital decoders + skimmers on the *displayed* slot):
     // on/off state + compact mode-only readout with per-mode frequency tooltips.
     let auto_slot: Option<u8> = *sh.spectrum_source.borrow();
     let auto_on: bool = auto_slot.is_some_and(|s| sh.auto_on(s));
     let empty = yew::virtual_dom::VNode::VList(std::rc::Rc::new(yew::virtual_dom::VList::new()));
     let auto_row: Html = if let Some(slot) = auto_slot {
         // Group active monitors by mode so the bar shows compact mode names
-        // (e.g. `FT8 · JS8 · FT4 · WSPR · CW`) with hover tooltips listing the
+        // (e.g. `FT8 · JS8 · FT4 · WSPR · CW · RTTY`) with hover tooltips listing the
         // exact frequency/range(s) for each mode.
         let mut mode_chips: Vec<(&'static str, Vec<String>)> = Vec::new();
         if let Some(v) = sh.auto_monitors.borrow().get(&slot) {
@@ -2552,10 +2573,11 @@ pub fn app() -> Html {
                 }
             }
         }
-        if let Some(ranges) = sh.cw_skimmers.borrow().get(&slot) {
-            if !ranges.is_empty() {
+        if let Some(ranges) = sh.skimmers.borrow().get(&slot) {
+            for kind in hl2_common::SkimKind::ALL {
                 let freqs: Vec<String> = ranges
                     .iter()
+                    .filter(|r| r.kind == kind)
                     .map(|r| {
                         format!(
                             "{:.3}–{:.3} MHz",
@@ -2564,7 +2586,9 @@ pub fn app() -> Html {
                         )
                     })
                     .collect();
-                mode_chips.push(("CW", freqs));
+                if !freqs.is_empty() {
+                    mode_chips.push((kind.label(), freqs));
+                }
             }
         }
         let chip_count = mode_chips.len();
@@ -2574,7 +2598,7 @@ pub fn app() -> Html {
                 <input
                     type="checkbox"
                     checked={auto_on}
-                    title={"Run headless digital & CW decoders on every known band frequency in this slot's window. They pin the NCO, so the frequency control switches to the VFO while on. Hover a mode name for its frequency."}
+                    title={"Run headless digital decoders on every known band frequency in this slot's window, and skim it for CW, RTTY and PSK. They pin the NCO, so the frequency control switches to the VFO while on. Hover a mode name for its frequency."}
                     onchange={Callback::from(move |e: web_sys::Event| {
                         if let Some(dom) = e.target() {
                             if let Ok(cx) = dom.dyn_into::<HtmlInputElement>() {
@@ -2741,27 +2765,29 @@ pub fn app() -> Html {
         Html::default()
     };
 
-    // CW skimmer table: shown while any slot is skimming, or while recently
+    // Skimmer table: shown while any slot is skimming, or while recently
     // heard stations are still listed. Live rows first, each group sorted by
     // slot then frequency.
-    let cw_filter = *sh17.cw_filter.borrow();
-    let cw_slots: Vec<u8> = sh17.cw_skimmers.borrow().keys().copied().collect();
-    let cw_rows: Vec<CwHeard> = {
-        let mut v: Vec<CwHeard> = sh17
-            .cw_heard
+    let skim_filter = *sh17.skim_filter.borrow();
+    let skim_kind = *sh17.skim_kind.borrow();
+    let skim_slots: Vec<u8> = sh17.skimmers.borrow().keys().copied().collect();
+    let skim_rows: Vec<SkimHeard> = {
+        let mut v: Vec<SkimHeard> = sh17
+            .skim_heard
             .borrow()
             .iter()
-            .filter(|h| cw_filter.is_none_or(|f| h.spot.slot == f))
+            .filter(|h| skim_filter.is_none_or(|f| h.spot.slot == f))
+            .filter(|h| skim_kind.is_none_or(|k| h.spot.mode.kind() == k))
             .cloned()
             .collect();
         // Stations on the air now first, then the finished ones.
         v.sort_by_key(|h| (!h.live, h.spot.slot, h.spot.freq_hz));
         v
     };
-    let cw_any = !cw_slots.is_empty() || !sh17.cw_heard.borrow().is_empty();
-    let cw_html: Html = if cw_any {
+    let skim_any = !skim_slots.is_empty() || !sh17.skim_heard.borrow().is_empty();
+    let skim_html: Html = if skim_any {
         let now = now_ms();
-        let rows: Html = cw_rows
+        let rows: Html = skim_rows
             .iter()
             .map(|h| {
                 let s = &h.spot;
@@ -2772,23 +2798,24 @@ pub fn app() -> Html {
                     if secs < 60 { format!("{secs}s") } else { format!("{}m", secs / 60) }
                 };
                 let class = match (h.live, s.active) {
-                    (true, true) => "cw-row cw-keying",
-                    (true, false) => "cw-row",
-                    _ => "cw-row cw-gone",
+                    (true, true) => "skim-row skim-keying",
+                    (true, false) => "skim-row",
+                    _ => "skim-row skim-gone",
                 };
                 html! {
                     <tr class={class}>
                         <td class="ft8-rx">{format!("RX{}", s.slot)}</td>
                         <td>{format!("{:.2}", s.freq_hz as f64 / 1000.0)}</td>
-                        <td class="cw-call">{s.callsign.clone().unwrap_or_default()}</td>
-                        <td class={if h.spotted { "cw-conf cw-spotted" } else { "cw-conf" }}
+                        <td class={skim_kind_class(s.mode.kind())}>{s.mode.label()}</td>
+                        <td class="skim-call">{s.callsign.clone().unwrap_or_default()}</td>
+                        <td class={if h.spotted { "skim-conf skim-spotted" } else { "skim-conf" }}
                             title={if h.spotted { "Confident enough to spot" } else { "Not yet confident enough to spot" }}>
                             {if s.callsign.is_some() { s.confidence.to_string() } else { String::new() }}
                         </td>
-                        <td>{s.wpm.to_string()}</td>
+                        <td>{if s.wpm > 0 { s.wpm.to_string() } else { String::new() }}</td>
                         <td>{s.snr_db.to_string()}</td>
                         <td>{age}</td>
-                        <td class="ft8-text cw-text" title={s.text.clone()}><span>{s.text.as_str()}</span></td>
+                        <td class="ft8-text skim-text" title={s.text.clone()}><span>{s.text.as_str()}</span></td>
                     </tr>
                 }
             })
@@ -2796,37 +2823,53 @@ pub fn app() -> Html {
         let sh_f = sh.clone();
         let on_filter = Callback::from(move |e: web_sys::Event| {
             if let Some(sel) = e.target_dyn_into::<web_sys::HtmlSelectElement>() {
-                *sh_f.cw_filter.borrow_mut() = sel.value().parse::<u8>().ok();
+                *sh_f.skim_filter.borrow_mut() = sel.value().parse::<u8>().ok();
                 sh_f.notify();
             }
         });
-        let mut filter_slots: Vec<u8> = cw_slots.clone();
-        for h in sh17.cw_heard.borrow().iter() {
+        let sh_k = sh.clone();
+        let on_kind = Callback::from(move |e: web_sys::Event| {
+            if let Some(sel) = e.target_dyn_into::<web_sys::HtmlSelectElement>() {
+                *sh_k.skim_kind.borrow_mut() = hl2_common::SkimKind::ALL
+                    .into_iter()
+                    .find(|k| k.label() == sel.value());
+                sh_k.notify();
+            }
+        });
+        let mut filter_slots: Vec<u8> = skim_slots.clone();
+        for h in sh17.skim_heard.borrow().iter() {
             if !filter_slots.contains(&h.spot.slot) {
                 filter_slots.push(h.spot.slot);
             }
         }
         filter_slots.sort_unstable();
         html! {
-            <div class="ft8-log cw-log">
+            <div class="ft8-log skim-log">
                 <h4>
-                    {"CW Skimmer"}
-                    <select class="cw-filter" onchange={on_filter}>
-                        <option value="" selected={cw_filter.is_none()}>{"All RX"}</option>
+                    {"Skimmer"}
+                    <select class="skim-filter" onchange={on_filter}>
+                        <option value="" selected={skim_filter.is_none()}>{"All RX"}</option>
                         {for filter_slots.iter().map(|&n| html! {
-                            <option value={n.to_string()} selected={cw_filter == Some(n)}>{format!("RX{n}")}</option>
+                            <option value={n.to_string()} selected={skim_filter == Some(n)}>{format!("RX{n}")}</option>
+                        })}
+                    </select>
+                    <select class="skim-filter" onchange={on_kind}>
+                        <option value="" selected={skim_kind.is_none()}>{"All modes"}</option>
+                        {for hl2_common::SkimKind::ALL.iter().map(|&k| html! {
+                            <option value={k.label()} selected={skim_kind == Some(k)}>{k.label()}</option>
                         })}
                     </select>
                 </h4>
-                {if cw_rows.is_empty() {
-                    html! { <p class="muted">{"Listening for CW…"}</p> }
+                {if skim_rows.is_empty() {
+                    html! { <p class="muted">{"Listening…"}</p> }
                 } else {
                     html! {
-                        <table class="ft8-table cw-table">
+                        <table class="ft8-table skim-table">
                             <thead>
                                 <tr>
                                     <th>{"Rx"}</th>
                                     <th>{"Freq (kHz)"}</th>
+                                    <th>{"Mode"}</th>
                                     <th>{"Call"}</th>
                                     <th title="Callsign confidence, 0–100; ✓ = confident enough to spot">{"Conf"}</th>
                                     <th>{"WPM"}</th>
@@ -3267,7 +3310,7 @@ pub fn app() -> Html {
                      </div>
 
                  <div class="panel decode-panel">
-                     {cw_html}
+                     {skim_html}
                      {decode_log_html}
                  </div>
 

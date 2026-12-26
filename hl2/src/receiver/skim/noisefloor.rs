@@ -1,4 +1,4 @@
-//! Per-region noise-floor estimation for the CW skimmer's STFT.
+//! Per-region noise-floor estimation for the skimmers' STFTs.
 //!
 //! Ported from sdroxide's `sdroxide-dsp/src/noisefloor.rs`
 //! (GPL-3.0-or-later, <https://github.com/dividebysandwich/sdroxide>).
@@ -27,6 +27,33 @@ pub const MEDIAN_TO_MEAN: f32 = std::f32::consts::LOG2_E;
 /// recomputed changes.
 pub fn stride_alpha(alpha: f32, every: u32) -> f32 {
     1.0 - (1.0 - alpha).powi(every as i32)
+}
+
+/// Re-estimate `floor` from an already *averaged* spectrum, using a low
+/// quantile of each region instead of the median (hl2-rs).
+///
+/// The median needs most of a region to be noise. That holds for CW and for a
+/// quiet digital segment, but not on a contest weekend, when RTTY stations
+/// every few hundred Hz fill more than half the bins and would lift the floor
+/// over themselves. The quietest fifth of the bins is still the gaps between
+/// them. `scale` turns that quantile into the mean noise and depends on how
+/// much averaging `power` has had.
+pub fn update_regions_low(
+    floor: &mut [f32],
+    power: &[f32],
+    scratch: &mut Vec<u32>,
+    region_bins: usize,
+    scale: f32,
+) {
+    let n = floor.len().min(power.len());
+    for base in (0..n).step_by(region_bins) {
+        let end = (base + region_bins).min(n);
+        scratch.clear();
+        scratch.extend(power[base..end].iter().map(|p| p.to_bits()));
+        let k = scratch.len() / 5;
+        scratch.select_nth_unstable(k);
+        floor[base..end].fill(f32::from_bits(scratch[k]) * scale);
+    }
 }
 
 /// Re-estimate `floor` from `power`, one region of `region_bins` at a time.

@@ -89,15 +89,19 @@ q65 = ["std", "dsp", "dep:mfsk-core", "mfsk-core/q65", "dep:hl2-common", "dep:ru
 # JS8Call decoder (carries `rustfft`).
 js8 = ["std", "dsp", "dep:rustfft", "dep:hl2-common"]
 
+# Wideband RTTY / PSK skimmer (`receiver::skim`), plus the callsign and
+# noise-floor code the CW skimmer shares with it. GPL only: no model.
+skim = ["std", "dsp", "dep:rustfft", "dep:hl2-common"]
+
 # Wideband CW skimmer (`receiver::cw`): STFT detector + the DeepCW neural
 # decoder. **Opt-in and not part of `default` / `digital`**: it links the
 # AGPL-3.0-only `hl2-deepcw` crate (and its 15 MB model), which puts any
 # network-served binary under AGPL §13. See AGENTS.md.
-cw = ["std", "dsp", "dep:rustfft", "dep:hl2-common", "dep:hl2-deepcw", "dep:crossbeam-channel"]
+cw = ["skim", "dep:hl2-deepcw", "dep:crossbeam-channel"]
 
 # Sugar: every digital mode at once. Drop a single mode with
 # `default-features = false, features = ["std", "client", "ft8", "ft4"]`.
-digital = ["ft8", "ft4", "js8", "wspr", "fst4", "q65"]
+digital = ["ft8", "ft4", "js8", "wspr", "fst4", "q65", "skim"]
 
 # ALSA sink via `cpal`.
 alsa = ["std", "dsp", "dep:cpal"]

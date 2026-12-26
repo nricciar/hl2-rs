@@ -4,8 +4,8 @@
 //! of an amateur CW sub-band ([`hl2_common::CW_SEGMENTS`]) that falls inside the
 //! slot's EP6 window, finds each keyed carrier, and reads it with the DeepCW
 //! neural decoder ([`hl2_deepcw`]). The API runs one of these per slot that has
-//! Auto Decode on (see `api/src/hub.rs` `spawn_cw_skim`) and streams
-//! [`hl2_common::CwSpotBatch`]es to the UI.
+//! Auto Decode on (see `api/src/skim.rs`) and streams
+//! [`hl2_common::SkimSpotBatch`]es to the UI.
 //!
 //! Ported from sdroxide's `sdroxide-skimmer` (GPL-3.0-or-later,
 //! <https://github.com/dividebysandwich/sdroxide>, `cw.rs` / `deep.rs` /
@@ -13,7 +13,7 @@
 //!
 //! 1. **Detection** (this file): a streaming STFT over the slot's complex
 //!    baseband at ~47 Hz/bin, a per-region median noise floor
-//!    ([`noisefloor`]), non-max-suppressed peaks, and fixed-bin tracks with
+//!    ([`super::skim::noisefloor`]), non-max-suppressed peaks, and fixed-bin tracks with
 //!    hit / duty-cycle confirmation. It decides where the stations are, how
 //!    strong they are and which frequency to report — from bin power alone.
 //! 2. **Reading** ([`deep`]): a second STFT at the model's own 12.5 Hz / 80 ms
@@ -40,19 +40,18 @@
 //! * **Edge guard.** The outer 5 % of each side of the window is ignored (DDC
 //!   filter roll-off), so coverage is `nco ± 0.45·rate`.
 
-mod callsign;
 mod deep;
-mod noisefloor;
 
 use std::sync::Arc;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use hl2_common::{CwRange, CwSpot, cw_coverage, is_cw_segment};
+use hl2_common::{SkimKind, SkimMode, SkimRange, SkimSpot, skim_coverage};
 use hl2_deepcw::{Decoded, Error, Pool};
 use num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 
-use callsign::CallEvidence;
+use super::skim::callsign::{CallEvidence, TimedChar};
+use super::skim::{SpotInfo, next_track_id, noisefloor};
 use deep::DeepFront;
 
 type C32 = Complex<f32>;
@@ -124,7 +123,7 @@ const MAX_TEXT: usize = 64;
 /// model's speed is inferred from how fast text arrived and reads low for a
 /// station that pauses.
 const WPM_RANGE: std::ops::RangeInclusive<u16> = 5..=60;
-/// Speed range a spot must fall in to be *posted* ([`CwSpot::spottable`]).
+/// Speed range a spot must fall in to be *posted* ([`SkimSpot::spottable`]).
 /// Tighter than [`WPM_RANGE`]: outside it the model's reads are shakier.
 const SPOT_WPM: std::ops::RangeInclusive<u16> = 10..=50;
 /// A carrier whose per-frame frequency estimates spread wider than this (Hz,
@@ -180,14 +179,24 @@ fn peak_offset(a: f32, b: f32, c: f32) -> f64 {
     }
 }
 
-/// Track ids come from one process-wide counter, so they are unique across
-/// every slot's skimmer and across rebuilds (retune, rate change, Auto Decode
-/// toggled). A late model result for a track from before a reset can never
-/// land on a current one, and a client can key a station's row on
-/// `(slot, id)` without two skimmer lifetimes colliding.
-fn next_track_id() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+/// Place a window's decoded characters in time: `start_ms` is when its first
+/// frame was heard and `span_ms` how long it is.
+fn timed_chars(d: &Decoded, start_ms: f64, span_ms: f64) -> Vec<TimedChar> {
+    let ms_per_frame = if d.frames > 0 {
+        span_ms / d.frames as f64
+    } else {
+        hl2_deepcw::FRAME_S * 1000.0
+    };
+    let at = |f: usize| start_ms + f as f64 * ms_per_frame;
+    d.chars
+        .iter()
+        .map(|c| TimedChar {
+            ch: c.ch,
+            start_ms: at(c.start_frame),
+            end_ms: at(c.end_frame + 1),
+            conf: c.conf,
+        })
+        .collect()
 }
 
 struct Track {
@@ -239,17 +248,6 @@ struct Track {
 struct Channel {
     bin: i64,
     ev: CallEvidence,
-}
-
-/// Extra per-spot detail for the server's shadow log; not on the wire.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SpotInfo {
-    /// Clean, independent sightings of the call.
-    pub sightings: usize,
-    /// One-sigma spread of the carrier frequency estimate (Hz).
-    pub freq_std_hz: f32,
-    /// Why the spot is not spottable (empty when it is).
-    pub reason: &'static str,
 }
 
 impl Track {
@@ -344,6 +342,9 @@ pub struct CwSkimmer {
     /// usable part of the window.
     cw_bins: Vec<bool>,
     any_cw: bool,
+    /// Offset-bin ranges another skimmer has identified as something else;
+    /// see [`Self::set_vetoes`].
+    vetoes: Vec<(i64, i64)>,
     deep: DeepFront,
     pool: Arc<Pool>,
     reply_tx: Sender<(u64, Result<Decoded, Error>)>,
@@ -391,6 +392,7 @@ impl CwSkimmer {
             channels: Vec::new(),
             cw_bins: Vec::new(),
             any_cw: false,
+            vetoes: Vec::new(),
             deep: DeepFront::new(rate, fft_size, max_decoded),
             pool,
             reply_tx,
@@ -440,7 +442,7 @@ impl CwSkimmer {
             .map(|k| {
                 let off = self.offset_bin(k);
                 let freq = self.nco_hz + off as f64 * bin_hz;
-                off.abs() <= edge && is_cw_segment(freq) && !is_excluded_digital(freq)
+                off.abs() <= edge && SkimKind::Cw.covers(freq) && !is_excluded_digital(freq)
             })
             .collect()
     }
@@ -449,6 +451,7 @@ impl CwSkimmer {
     pub fn reset(&mut self) {
         self.tracks.clear();
         self.channels.clear();
+        self.vetoes.clear();
         self.prev_centers.clear();
         self.inbuf.clear();
         self.read_pos = 0;
@@ -469,9 +472,35 @@ impl CwSkimmer {
         self.rebuild();
     }
 
+    /// Don't read these stretches (`lo ..= hi`, absolute Hz): the RTTY/PSK
+    /// skimmer has a station there. An RTTY mark tone keys much like Morse,
+    /// and on 80 and 40 m contest RTTY sits inside the CW sub-band, where it
+    /// would take model time from real CW. Replaces the previous set.
+    ///
+    /// Signals there are still tracked, because a weaker track beside one may
+    /// be its splatter ([`Self::is_ghost`]).
+    pub fn set_vetoes(&mut self, hz: &[(f64, f64)]) {
+        let bin_hz = self.rate / self.fft_size as f64;
+        let bin = |hz: f64| (hz - self.nco_hz) / bin_hz;
+        self.vetoes.clear();
+        self.vetoes.extend(
+            hz.iter()
+                .map(|&(lo, hi)| (bin(lo).floor() as i64, bin(hi).ceil() as i64)),
+        );
+    }
+
+    /// Whether `t` is in a stretch another skimmer has claimed.
+    fn is_vetoed(&self, t: &Track) -> bool {
+        self.vetoes.iter().any(|v| (v.0..=v.1).contains(&t.bin))
+    }
+
     /// The stretches of CW sub-band this skimmer covers.
-    pub fn coverage(&self) -> Vec<CwRange> {
-        cw_coverage(self.nco_hz as u32, usable_half_span_hz(self.rate as u32))
+    pub fn coverage(&self) -> Vec<SkimRange> {
+        skim_coverage(
+            SkimKind::Cw,
+            self.nco_hz as u32,
+            usable_half_span_hz(self.rate as u32),
+        )
     }
 
     /// Whether any CW sub-band is inside the window at all. False = the
@@ -532,7 +561,7 @@ impl CwSkimmer {
         let mut live: Vec<(u64, f64, i16, bool)> = self
             .tracks
             .iter()
-            .filter(|t| t.keying() && !self.is_ghost(t))
+            .filter(|t| t.keying() && !self.is_vetoed(t) && !self.is_ghost(t))
             .map(|t| {
                 (
                     t.id,
@@ -590,8 +619,9 @@ impl CwSkimmer {
             }
             let bin = track.bin;
             if let Some((start_ms, span_ms)) = inflight {
+                let chars = timed_chars(&decoded, start_ms, span_ms);
                 self.channel_mut(bin)
-                    .add_decode(&decoded, start_ms, span_ms, now);
+                    .add_window(&chars, start_ms, span_ms, now);
             }
             let Some(track) = self.tracks.iter_mut().find(|t| t.id == id) else {
                 continue;
@@ -844,7 +874,7 @@ impl CwSkimmer {
     /// needs a confirmed track, a plausible speed, and text with real content
     /// (a callsign, or several non-trivial characters — noise mostly decodes
     /// to strings of E/I/T).
-    pub fn spots(&self, slot: u8) -> Vec<CwSpot> {
+    pub fn spots(&self, slot: u8) -> Vec<SkimSpot> {
         self.spots_detailed(slot)
             .into_iter()
             .map(|(s, _)| s)
@@ -853,13 +883,13 @@ impl CwSkimmer {
 
     /// [`Self::spots`] with the detail behind each spot's verdict, for the
     /// server's shadow log.
-    pub fn spots_detailed(&self, slot: u8) -> Vec<(CwSpot, SpotInfo)> {
+    pub fn spots_detailed(&self, slot: u8) -> Vec<(SkimSpot, SpotInfo)> {
         let bin_hz = self.rate / self.fft_size as f64;
-        let mut spots: Vec<(i64, CwSpot, SpotInfo)> = self
+        let mut spots: Vec<(i64, SkimSpot, SpotInfo)> = self
             .tracks
             .iter()
             .filter_map(|t| {
-                if t.hits < MIN_HITS || self.is_ghost(t) {
+                if t.hits < MIN_HITS || self.is_vetoed(t) || self.is_ghost(t) {
                     return None;
                 }
                 let text = t.text.trim_end();
@@ -889,9 +919,10 @@ impl CwSkimmer {
                 };
                 Some((
                     t.bin,
-                    CwSpot {
+                    SkimSpot {
                         id: t.id,
                         slot,
+                        mode: SkimMode::Cw,
                         freq_hz: freq.round().max(0.0) as u32,
                         callsign,
                         text: text.to_string(),

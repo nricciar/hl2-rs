@@ -130,14 +130,14 @@ pub struct SharedState {
     /// with a simple `contains_key`.
     #[serde(default)]
     pub auto_monitors: BTreeMap<u8, Vec<AutoMonitor>>,
-    /// CW skimmers running (headless, per slot, part of Auto Decode): the
-    /// stretches of CW sub-band each slot's skimmer is covering — the
-    /// intersection of [`CW_SEGMENTS`] with the slot's EP6 window. A missing
-    /// slot = no skimmer there (auto decode off, the window holds no CW
-    /// sub-band, or the server was built without the `cw` feature). Spots
-    /// arrive separately as [`CwSpotBatch`]es.
+    /// Skimmers running (headless, per slot, part of Auto Decode): the
+    /// stretches of band each slot is skimming and for which kind of signal,
+    /// clipped to the slot's EP6 window. A missing slot = no skimmer there
+    /// (auto decode off, or nothing to skim in the window); no
+    /// [`SkimKind::Cw`] ranges = the server was built without the `cw`
+    /// feature. Spots arrive separately as [`SkimSpotBatch`]es.
     #[serde(default)]
-    pub cw_skimmers: BTreeMap<u8, Vec<CwRange>>,
+    pub skimmers: BTreeMap<u8, Vec<SkimRange>>,
     /// Per-slot signal level, in **dB relative to the band spectrum's full
     /// scale** (the same reference as `vrx_floors`). Computed server-side
     /// from the *displayed slot's* band spectrum (the FFT we already run for
@@ -213,7 +213,7 @@ impl SharedState {
             vrx: BTreeMap::new(),
             other_vrx: BTreeMap::new(),
             auto_monitors: BTreeMap::new(),
-            cw_skimmers: BTreeMap::new(),
+            skimmers: BTreeMap::new(),
             vrx_levels: BTreeMap::new(),
             vrx_floors: BTreeMap::new(),
             temperature_c: None,
@@ -353,113 +353,243 @@ pub struct DecodeLog {
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// CW skimmer: band plan + spot snapshots (see PROTOCOL.md "CW skimmer").
+// Skimmers (CW, RTTY, PSK): band plan + spot snapshots (see PROTOCOL.md
+// "Skimmer").
 
-/// A stretch of RF, `lo_hz ..= hi_hz` (absolute Hz).
+/// The kinds of signal the skimmers look for. Each has its own band plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SkimKind {
+    Cw,
+    Rtty,
+    Psk,
+}
+
+impl SkimKind {
+    /// Every kind, in UI order.
+    pub const ALL: [SkimKind; 3] = [SkimKind::Cw, SkimKind::Rtty, SkimKind::Psk];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            SkimKind::Cw => "CW",
+            SkimKind::Rtty => "RTTY",
+            SkimKind::Psk => "PSK",
+        }
+    }
+
+    /// The sub-bands (`lo ..= hi`, Hz) this kind is skimmed in, lowest first.
+    pub const fn segments(self) -> &'static [(u32, u32)] {
+        match self {
+            SkimKind::Cw => CW_SEGMENTS,
+            SkimKind::Rtty => RTTY_SEGMENTS,
+            SkimKind::Psk => PSK_SEGMENTS,
+        }
+    }
+
+    /// Stretches inside [`Self::segments`] this kind leaves alone.
+    const fn gaps(self) -> &'static [(u32, u32)] {
+        match self {
+            SkimKind::Rtty => RTTY_GAPS,
+            _ => &[],
+        }
+    }
+
+    /// True if this kind is skimmed at `hz`.
+    pub fn covers(self, hz: f64) -> bool {
+        let within = |r: &(u32, u32)| hz >= r.0 as f64 && hz <= r.1 as f64;
+        self.segments().iter().any(within) && !self.gaps().iter().any(within)
+    }
+}
+
+/// A specific skimmed mode: a [`SkimKind`] and, for the machine modes, its
+/// speed in baud.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SkimMode {
+    Cw,
+    /// 45.45 baud, 170 Hz shift: the amateur standard.
+    Rtty45,
+    /// 75 baud, 170 Hz shift.
+    Rtty75,
+    Psk31,
+    Psk63,
+    Psk125,
+}
+
+impl SkimMode {
+    pub const fn kind(self) -> SkimKind {
+        match self {
+            SkimMode::Cw => SkimKind::Cw,
+            SkimMode::Rtty45 | SkimMode::Rtty75 => SkimKind::Rtty,
+            SkimMode::Psk31 | SkimMode::Psk63 | SkimMode::Psk125 => SkimKind::Psk,
+        }
+    }
+
+    /// Display name. Plain "RTTY" is 45 baud, as operators use the word.
+    pub const fn label(self) -> &'static str {
+        match self {
+            SkimMode::Cw => "CW",
+            SkimMode::Rtty45 => "RTTY",
+            SkimMode::Rtty75 => "RTTY75",
+            SkimMode::Psk31 => "PSK31",
+            SkimMode::Psk63 => "PSK63",
+            SkimMode::Psk125 => "PSK125",
+        }
+    }
+}
+
+/// A stretch of RF, `lo_hz ..= hi_hz` (absolute Hz), being skimmed for `kind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CwRange {
+pub struct SkimRange {
+    pub kind: SkimKind,
     pub lo_hz: u32,
     pub hi_hz: u32,
 }
 
-/// The CW sub-bands the skimmer watches, lowest first (IARU Region 2 band
-/// plan's CW-only / narrow-band segments). A skimmer reports nothing outside
-/// these: everywhere else a keyed carrier is far more likely to be a birdie,
-/// a digimode tone or a beacon than an operator.
-pub const CW_SEGMENTS: &[CwRange] = &[
-    CwRange {
-        lo_hz: 1_800_000,
-        hi_hz: 1_840_000,
-    }, // 160 m
-    CwRange {
-        lo_hz: 3_500_000,
-        hi_hz: 3_600_000,
-    }, // 80 m
-    CwRange {
-        lo_hz: 7_000_000,
-        hi_hz: 7_060_000,
-    }, // 40 m
-    CwRange {
-        lo_hz: 10_100_000,
-        hi_hz: 10_130_000,
-    }, // 30 m
-    CwRange {
-        lo_hz: 14_000_000,
-        hi_hz: 14_070_000,
-    }, // 20 m
-    CwRange {
-        lo_hz: 18_068_000,
-        hi_hz: 18_095_000,
-    }, // 17 m
-    CwRange {
-        lo_hz: 21_000_000,
-        hi_hz: 21_070_000,
-    }, // 15 m
-    CwRange {
-        lo_hz: 24_890_000,
-        hi_hz: 24_915_000,
-    }, // 12 m
-    CwRange {
-        lo_hz: 28_000_000,
-        hi_hz: 28_070_000,
-    }, // 10 m
+/// The CW sub-bands (IARU Region 2 band plan's CW-only / narrow-band
+/// segments). The CW skimmer reports nothing outside these: everywhere else a
+/// keyed carrier is far more likely to be a birdie, a digimode tone or a
+/// beacon than an operator.
+pub const CW_SEGMENTS: &[(u32, u32)] = &[
+    (1_800_000, 1_840_000),   // 160 m
+    (3_500_000, 3_600_000),   // 80 m
+    (7_000_000, 7_060_000),   // 40 m
+    (10_100_000, 10_130_000), // 30 m
+    (14_000_000, 14_070_000), // 20 m
+    (18_068_000, 18_095_000), // 17 m
+    (21_000_000, 21_070_000), // 15 m
+    (24_890_000, 24_915_000), // 12 m
+    (28_000_000, 28_070_000), // 10 m
 ];
 
-/// True if `hz` falls in one of the [`CW_SEGMENTS`].
-pub fn is_cw_segment(hz: f64) -> bool {
-    CW_SEGMENTS
-        .iter()
-        .any(|r| hz >= r.lo_hz as f64 && hz <= r.hi_hz as f64)
+/// Where RTTY is found, contest weekends included, when it spreads over the
+/// whole digital segment and on 80/40 m into the CW one. Every character's
+/// start and stop bits are checked, so other modes in here are not misread.
+pub const RTTY_SEGMENTS: &[(u32, u32)] = &[
+    (3_560_000, 3_600_000),   // 80 m
+    (7_025_000, 7_125_000),   // 40 m
+    (10_130_000, 10_150_000), // 30 m
+    (14_070_000, 14_150_000), // 20 m
+    (18_095_000, 18_110_000), // 17 m
+    (21_070_000, 21_150_000), // 15 m
+    (24_915_000, 24_930_000), // 12 m
+    (28_070_000, 28_150_000), // 10 m
+];
+
+/// Stretches of [`RTTY_SEGMENTS`] given over to FT8 (dial + 3.1 kHz) and WSPR
+/// (its 200 Hz). RTTY stays out of them, and a full FT8 passband offers a
+/// false tone pair at every 170 Hz.
+const RTTY_GAPS: &[(u32, u32)] = &[
+    (3_570_000, 3_570_200),
+    (3_573_000, 3_576_100),
+    (7_040_000, 7_040_200),
+    (7_074_000, 7_077_100),
+    (10_136_000, 10_139_100),
+    (10_140_100, 10_140_300),
+    (14_074_000, 14_077_100),
+    (14_097_000, 14_097_200),
+    (18_100_000, 18_103_100),
+    (18_106_000, 18_106_200),
+    (21_074_000, 21_077_100),
+    (21_096_000, 21_096_200),
+    (24_915_000, 24_918_100),
+    (24_926_000, 24_926_200),
+    (28_074_000, 28_077_100),
+    (28_126_000, 28_126_200),
+];
+
+/// Where PSK is found: 3 kHz up from each band's PSK31 dial. Kept narrow
+/// because PSK has no framing to check a character by. Not cut by the other
+/// digital modes' windows, some of which (FST4 on 14.071) sit right on it.
+pub const PSK_SEGMENTS: &[(u32, u32)] = &[
+    (1_838_000, 1_841_000),   // 160 m
+    (3_580_000, 3_583_000),   // 80 m
+    (7_070_000, 7_073_000),   // 40 m
+    (10_142_000, 10_145_000), // 30 m
+    (14_070_000, 14_073_000), // 20 m
+    (18_097_000, 18_100_000), // 17 m
+    (21_070_000, 21_073_000), // 15 m
+    (24_920_000, 24_923_000), // 12 m
+    (28_120_000, 28_123_000), // 10 m
+];
+
+/// The parts of `kind`'s band plan inside a window `center_hz ± half_span_hz`,
+/// clipped to the window: what a skimmer on that window covers. Empty if the
+/// window holds none.
+pub fn skim_coverage(
+    kind: SkimKind,
+    center_hz: u32,
+    half_span_hz: u32,
+) -> alloc::vec::Vec<SkimRange> {
+    let win_lo = center_hz.saturating_sub(half_span_hz);
+    let win_hi = center_hz.saturating_add(half_span_hz);
+    let mut out = alloc::vec::Vec::new();
+    for &(lo, hi) in kind.segments() {
+        let (mut lo, hi) = (lo.max(win_lo), hi.min(win_hi));
+        if lo >= hi {
+            continue;
+        }
+        // Gaps are listed lowest first, so each one ends a stretch and starts
+        // the next.
+        for &(g_lo, g_hi) in kind.gaps() {
+            if g_hi < lo || g_lo > hi {
+                continue;
+            }
+            if g_lo > lo {
+                out.push(SkimRange {
+                    kind,
+                    lo_hz: lo,
+                    hi_hz: g_lo,
+                });
+            }
+            lo = g_hi;
+        }
+        if lo < hi {
+            out.push(SkimRange {
+                kind,
+                lo_hz: lo,
+                hi_hz: hi,
+            });
+        }
+    }
+    out
 }
 
-/// The parts of [`CW_SEGMENTS`] inside a window `center_hz ± half_span_hz`,
-/// clipped to the window — what a skimmer on that window can cover. Empty if
-/// the window holds no CW sub-band.
-pub fn cw_coverage(center_hz: u32, half_span_hz: u32) -> alloc::vec::Vec<CwRange> {
-    let lo = center_hz.saturating_sub(half_span_hz);
-    let hi = center_hz.saturating_add(half_span_hz);
-    CW_SEGMENTS
-        .iter()
-        .filter(|r| r.hi_hz >= lo && r.lo_hz <= hi)
-        .map(|r| CwRange {
-            lo_hz: r.lo_hz.max(lo),
-            hi_hz: r.hi_hz.min(hi),
-        })
-        .collect()
-}
-
-/// One station the CW skimmer is tracking.
+/// One station a skimmer is tracking.
 ///
 /// `text` is the decoder's *current reading* of the station's last several
-/// seconds, not an append-only transcript: the neural decoder re-reads a
-/// rolling window and may revise what it said last time, so each batch
-/// replaces the previous text outright.
+/// seconds, not an append-only transcript: the CW model re-reads a rolling
+/// window and may revise what it said last time, so each batch replaces the
+/// previous text outright.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CwSpot {
+pub struct SkimSpot {
     /// Stable per-track id, unique across every slot and skimmer rebuild for
     /// the life of the server process, so a client can update a row / label
     /// in place even as the decoder's reading of the callsign changes.
     pub id: u64,
     /// The RX slot whose skimmer found it.
     pub slot: u8,
-    /// Absolute RF frequency of the carrier (Hz).
+    pub mode: SkimMode,
+    /// Absolute RF frequency (Hz): the carrier for CW and PSK, the mark tone
+    /// for RTTY (what an FSK rig's dial shows).
     pub freq_hz: u32,
-    /// Best-supported callsign across the track's decodes (a decaying vote,
-    /// sender after `DE` weighted double), if any. More stable than `text`,
-    /// which is only the latest read.
+    /// Best-supported callsign across what the track has decoded (a decaying
+    /// score, weighted towards the station sending), if any. More stable than
+    /// `text`.
     #[serde(default)]
     pub callsign: Option<String>,
     /// Rolling tail of decoded text (most recent characters).
     pub text: String,
-    /// Signal-to-noise estimate, dB over the local noise floor.
+    /// Signal-to-noise estimate, dB over the local noise in ~47 Hz.
     pub snr_db: i16,
-    /// Estimated sending speed (words per minute).
+    /// Estimated sending speed (words per minute). CW only: 0 for the modes
+    /// whose speed is fixed by `mode`.
     pub wpm: u16,
-    /// True while the station is currently keying.
+    /// True while the station is currently sending.
     pub active: bool,
     /// How sure the skimmer is of `callsign`, 0–100: independent sightings,
-    /// the model's per-character confidence, and whether the context shows it
-    /// is the station transmitting.
+    /// the decoder's per-character confidence, and whether the context shows
+    /// it is the station transmitting.
     #[serde(default)]
     pub confidence: u8,
     /// The skimmer would post this as a spot: the call was heard cleanly at
@@ -469,14 +599,14 @@ pub struct CwSpot {
     pub spottable: bool,
 }
 
-/// A snapshot of every spot one slot's CW skimmer is reporting, pushed over
-/// the WebSocket as `{"cmd":"cwspots","data":{"slot":…,"spots":[…]}}` about
+/// A snapshot of every spot one slot's skimmers are reporting, pushed over
+/// the WebSocket as `{"cmd":"skimspots","data":{"slot":…,"spots":[…]}}` about
 /// once a second. It **replaces** that slot's previous set: a station absent
 /// from the batch is gone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CwSpotBatch {
+pub struct SkimSpotBatch {
     pub slot: u8,
-    pub spots: alloc::vec::Vec<CwSpot>,
+    pub spots: alloc::vec::Vec<SkimSpot>,
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -1120,64 +1250,95 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cw_coverage_clips_segments_to_the_window() {
-        // 20 m at 192 kHz centred on 14.035: the whole 14.000–14.070 segment.
-        assert_eq!(
-            cw_coverage(14_035_000, 96_000),
-            vec![CwRange {
-                lo_hz: 14_000_000,
-                hi_hz: 14_070_000
-            }]
-        );
-        // 48 kHz centred on 14.060 clips the bottom of the segment off.
-        assert_eq!(
-            cw_coverage(14_060_000, 24_000),
-            vec![CwRange {
-                lo_hz: 14_036_000,
-                hi_hz: 14_070_000
-            }]
-        );
-        // FT8 on 20 m at 48 kHz: 14.050–14.098 still catches the top 20 kHz.
-        assert_eq!(cw_coverage(14_074_000, 24_000)[0].hi_hz, 14_070_000);
-        // Broadcast: no CW anywhere.
-        assert!(cw_coverage(9_600_000, 192_000).is_empty());
-        assert!(is_cw_segment(7_025_000.0));
-        assert!(!is_cw_segment(7_074_000.0));
+    fn ranges(kind: SkimKind, center: u32, half: u32) -> Vec<(u32, u32)> {
+        let v = skim_coverage(kind, center, half);
+        assert!(v.iter().all(|r| r.kind == kind));
+        v.iter().map(|r| (r.lo_hz, r.hi_hz)).collect()
     }
 
     #[test]
-    fn cw_spot_batch_round_trips() {
-        let b = CwSpotBatch {
+    fn skim_coverage_clips_segments_to_the_window() {
+        use SkimKind::*;
+        // 20 m at 192 kHz centred on 14.035: the whole 14.000–14.070 segment.
+        assert_eq!(
+            ranges(Cw, 14_035_000, 96_000),
+            vec![(14_000_000, 14_070_000)]
+        );
+        // 48 kHz centred on 14.060 clips the bottom of the segment off.
+        assert_eq!(
+            ranges(Cw, 14_060_000, 24_000),
+            vec![(14_036_000, 14_070_000)]
+        );
+        // FT8 on 20 m at 48 kHz: 14.050–14.098 still catches the top 20 kHz.
+        assert_eq!(ranges(Cw, 14_074_000, 24_000)[0].1, 14_070_000);
+        // Broadcast: nothing to skim.
+        for k in SkimKind::ALL {
+            assert!(ranges(k, 9_600_000, 192_000).is_empty());
+        }
+        assert!(Cw.covers(7_025_000.0));
+        assert!(!Cw.covers(7_074_000.0));
+    }
+
+    #[test]
+    fn rtty_steps_around_ft8_and_wspr_and_psk_does_not() {
+        use SkimKind::*;
+        assert_eq!(
+            ranges(Rtty, 14_100_000, 96_000),
+            vec![
+                (14_070_000, 14_074_000),
+                (14_077_100, 14_097_000),
+                (14_097_200, 14_150_000)
+            ]
+        );
+        // A window starting inside a gap starts after it.
+        assert_eq!(
+            ranges(Rtty, 14_085_000, 10_000),
+            vec![(14_077_100, 14_095_000)]
+        );
+        assert!(!Rtty.covers(14_075_000.0));
+        assert!(Rtty.covers(14_085_000.0));
+        // FST4's 14.071 dial does not hide the PSK31 watering hole.
+        assert_eq!(
+            ranges(Psk, 14_100_000, 96_000),
+            vec![(14_070_000, 14_073_000)]
+        );
+        assert!(Psk.covers(14_071_500.0));
+        // The tables are in order, which the gap splitting relies on.
+        for k in SkimKind::ALL {
+            assert!(k.segments().windows(2).all(|w| w[0].1 < w[1].0));
+            assert!(k.gaps().windows(2).all(|w| w[0].1 < w[1].0));
+        }
+    }
+
+    #[test]
+    fn skim_spot_batch_round_trips() {
+        let b = SkimSpotBatch {
             slot: 2,
-            spots: vec![CwSpot {
+            spots: vec![SkimSpot {
                 id: 9,
                 slot: 2,
-                freq_hz: 7_025_310,
+                mode: SkimMode::Rtty45,
+                freq_hz: 7_085_310,
                 callsign: Some("K6XX".into()),
                 text: "CQ CQ DE K6XX".into(),
                 snr_db: 18,
-                wpm: 24,
+                wpm: 0,
                 active: true,
                 confidence: 82,
                 spottable: true,
             }],
         };
         let j = serde_json::to_string(&b).unwrap();
-        assert_eq!(serde_json::from_str::<CwSpotBatch>(&j).unwrap(), b);
-        // A spot from a server without the confidence fields still parses.
-        let old = j.replace(",\"confidence\":82,\"spottable\":true", "");
-        assert_ne!(old, j);
-        let parsed: CwSpotBatch = serde_json::from_str(&old).unwrap();
-        assert!(!parsed.spots[0].spottable);
-        // Older servers omit `cw_skimmers`; it must default.
+        assert!(j.contains("\"mode\":\"rtty45\""), "{j}");
+        assert_eq!(serde_json::from_str::<SkimSpotBatch>(&j).unwrap(), b);
+        // `skimmers` may be omitted.
         let st: SharedState = serde_json::from_str(
             &serde_json::to_string(&SharedState::new(4))
                 .unwrap()
-                .replace(",\"cw_skimmers\":{}", ""),
+                .replace(",\"skimmers\":{}", ""),
         )
         .unwrap();
-        assert!(st.cw_skimmers.is_empty());
+        assert!(st.skimmers.is_empty());
     }
 
     #[test]
