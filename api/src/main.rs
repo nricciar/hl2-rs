@@ -3,6 +3,7 @@
 //! Boot the Rocket server, manage the `RadioHub` as shared state, and mount
 //! the `/api/ws` WebSocket route.
 
+mod cw_skim;
 mod hub;
 mod meter;
 mod pskrep_hook;

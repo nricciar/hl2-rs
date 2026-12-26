@@ -58,16 +58,16 @@ use alloc::vec::Vec;
 
 use num_complex::Complex;
 
-/// Default ring capacity in complex samples. Kept **small on purpose**
-/// (~68 ms of 96 kHz complex pairs) so the virtual receiver's
-/// receive→audio-out latency stays well under one FT8 symbol window and
-/// demod threads stay locked to "current" radio state (fast TX↔RX
-/// switchover, low end-to-end latency). A demod thread drains in 1024-
-/// sample chunks and only sleeps ~1 ms when empty, so a small ring
-/// doesn't starve it; when the pump does outpace a reader by more than
-/// `cap`, the reader resyncs at the head (see module docs) rather than
-/// reading increasingly stale samples. Overridable by re-creating a
-/// [`BasebandRing`] with a different `cap`.
+/// Default ring capacity in complex samples.
+///
+/// On hosted (`std`) multi-band skimmers running at 192–384 kHz, 65 536
+/// samples (~341 ms @ 192 kHz, ~171 ms @ 384 kHz) absorbs OS scheduler jitter
+/// and heavy concurrent decode bursts without dropping samples. On `no_std`
+/// microcontrollers (e.g. Teensy at 96 kHz), 8 192 samples (64 KB, ~85 ms)
+/// keeps DTCM footprint lean.
+#[cfg(feature = "std")]
+pub const BASEBAND_RING_CAP: usize = 65_536;
+#[cfg(not(feature = "std"))]
 pub const BASEBAND_RING_CAP: usize = 8_192;
 
 /// A fixed-capacity ring of complex I/Q samples with **drop-oldest**
@@ -178,6 +178,27 @@ impl BasebandRing {
         let mut idx = ((self.base_seq + keep_old as u64) % self.cap as u64) as usize;
         for s in &samples[n - keep_new..] {
             self.buf[idx] = *s;
+            idx = if idx + 1 == self.cap { 0 } else { idx + 1 };
+        }
+        self.count = new_count;
+        self.len()
+    }
+
+    /// Append `n` zero complex samples (used to zero-fill dropped UDP EP6
+    /// packets so downstream FFT/decoder timebases stay phase-locked rather
+    /// than shifting forward in time).
+    pub fn push_zeros(&mut self, n: usize) -> usize {
+        if n == 0 {
+            return self.len();
+        }
+        let new_count = (self.count + n).min(self.cap);
+        let dropped = (self.count + n).saturating_sub(new_count);
+        self.base_seq += dropped as u64;
+        let keep_new = n.min(new_count);
+        let keep_old = new_count - keep_new;
+        let mut idx = ((self.base_seq + keep_old as u64) % self.cap as u64) as usize;
+        for _ in 0..keep_new {
+            self.buf[idx] = Complex::new(0.0, 0.0);
             idx = if idx + 1 == self.cap { 0 } else { idx + 1 };
         }
         self.count = new_count;

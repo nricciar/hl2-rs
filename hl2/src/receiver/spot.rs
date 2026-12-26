@@ -16,9 +16,12 @@
 //!   (`[A-R]{2}[0-9]{2}([A-X]{2})?`, not RR73) **or** the text contains
 //!   `" CQ "`;
 //! * suppress self-spots: text containing both our base callsign and our
-//!   4-char grid (wsjtx mainwindow.cpp:7568).
+//!   4-char grid (wsjtx mainwindow.cpp:7568);
+//! * the caller must look like a callsign ([`callsign_is_valid`]) — resolved
+//!   hashes lose their `<>`, unresolved `<...>` and free-text words (`DX`,
+//!   `73`, a grid) never spot.
 
-use hl2_common::spot::{base_callsign, grid_is_square};
+use hl2_common::spot::{base_callsign, callsign_is_valid, grid_is_square};
 use hl2_common::{SpotFields, SpotStation};
 
 fn is_cq_tag(w: &str) -> bool {
@@ -41,6 +44,13 @@ pub fn wsjt_spot_fields(text: &str, st: &SpotStation) -> Option<SpotFields> {
         i += 1;
     }
     let call = words.get(i).copied()?;
+    let call = call
+        .strip_prefix('<')
+        .and_then(|c| c.strip_suffix('>'))
+        .unwrap_or(call);
+    if !callsign_is_valid(call) {
+        return None;
+    }
     let mut grid = words.get(i + 1).copied().unwrap_or_default();
     if grid == "R" {
         grid = words.get(i + 2).copied().unwrap_or_default();
@@ -52,12 +62,18 @@ pub fn wsjt_spot_fields(text: &str, st: &SpotStation) -> Option<SpotFields> {
         return None;
     }
     // Spot only if the locator is a grid square or the message is a CQ
-    if !(grid_is_square(grid) || text.contains(" CQ ") || text == "CQ" || text.starts_with("CQ ")) {
+    let is_grid = grid_is_square(grid);
+    if !(is_grid || text.contains(" CQ ") || text == "CQ" || text.starts_with("CQ ")) {
         return None;
     }
     Some(SpotFields {
         caller: call.to_ascii_uppercase(),
-        locator: grid.to_ascii_uppercase(),
+        // A CQ without a grid posts an empty locator, never the stray word.
+        locator: if is_grid {
+            grid.to_ascii_uppercase()
+        } else {
+            String::new()
+        },
     })
 }
 
@@ -119,10 +135,29 @@ mod tests {
     }
 
     #[test]
-    fn free_text_with_cq_spots() {
-        let s = wsjt_spot_fields("CQ 73 W1AW FN42", &st()).expect("CQ-phrase spots");
-        assert_eq!(s.caller, "73");
-        assert_eq!(s.locator, "W1AW");
+    fn free_text_words_never_spot_as_callers() {
+        // Free text / non-call words in the caller position.
+        assert!(wsjt_spot_fields("CQ 73 W1AW FN42", &st()).is_none());
+        assert!(wsjt_spot_fields("CQ CQ DX", &st()).is_none());
+        assert!(wsjt_spot_fields("TNX FN42 73", &st()).is_none());
+        assert!(wsjt_spot_fields("W1AW RR73 FN42", &st()).is_none());
+    }
+
+    #[test]
+    fn hashed_callers() {
+        // Unresolved hash: no caller to spot.
+        assert!(wsjt_spot_fields("CQ <...> FN42", &st()).is_none());
+        // Resolved hash: brackets stripped.
+        let s = wsjt_spot_fields("CQ <PJ4/K1ABC> FK52", &st()).expect("resolved hash spots");
+        assert_eq!(s.caller, "PJ4/K1ABC");
+        assert_eq!(s.locator, "FK52");
+    }
+
+    #[test]
+    fn cq_without_grid_posts_empty_locator() {
+        let s = wsjt_spot_fields("CQ K1ABC", &st()).expect("CQ spots");
+        assert_eq!(s.caller, "K1ABC");
+        assert_eq!(s.locator, "");
     }
 
     #[test]

@@ -78,7 +78,7 @@ impl Clock {
 /// Only HF distinctions matter for dedup (anything ≥ 49 MHz is exempt from
 /// dedup entirely, wsjtx `PSKReporter.cpp:382`), but the buckets cover the
 /// whole range so the key is well-defined everywhere.
-fn band_of(freq_hz: u32) -> u32 {
+pub fn band_of(freq_hz: u32) -> u32 {
     match freq_hz {
         f if f < 3_500_000 => 0,    // 160 m
         f if f < 5_000_000 => 1,    // 80 m
@@ -126,10 +126,12 @@ impl Default for PskCfg {
 
 /// Queue + dedup of pending spots, in arrival order.
 ///
-/// Dedup is per **(callsign, band)** — a callsign has its own re-spot window
-/// on each band independently (so a multi-receiver station running the same
-/// band on several VRXes collapses to one spot, but the same DX on a
-/// different band is posted too). The key is case-insensitive on the call.
+/// Dedup is per **(callsign, band, mode)** — a callsign has its own re-spot
+/// window on each band and mode independently (so a multi-receiver station
+/// running the same band on several VRXes collapses to one spot, but the
+/// same DX on a different band, or heard on FT8 *and* FT4 / JS8 / CW, is
+/// posted for each — PSK Reporter tracks activity per mode). The key is
+/// case-insensitive on the call and mode.
 /// TTL-bounded, and disabled at / above 49 MHz (wsjtx
 /// `PSKReporter.cpp:382` — VHF/UHF spots always go through). The queue is
 /// capped at `cfg.max_pending`; overflow drops oldest first and
@@ -153,10 +155,15 @@ impl PskReporter {
     /// Enqueue `spot`, applying the dedup / cap rules of [`PskCfg`].
     ///
     /// Returns `true` when the spot is now in the queue, `false` when it
-    /// was dropped (duplicate callsign+band within the TTL, or capped off).
+    /// was dropped (duplicate callsign+band+mode within the TTL, or capped off).
     pub fn add(&mut self, spot: Spot) -> bool {
         let now = self.cfg.clock.now();
-        let key = format!("{}|{}", spot.caller.to_uppercase(), band_of(spot.freq_hz));
+        let key = format!(
+            "{}|{}|{}",
+            spot.caller.to_uppercase(),
+            band_of(spot.freq_hz),
+            spot.mode.to_uppercase()
+        );
         let vhf_up = spot.freq_hz >= 49_000_000;
         if !vhf_up {
             if let Some(&last) = self.cache.get(&key) {
@@ -270,6 +277,17 @@ mod tests {
         // Same call, same band → suppressed.
         assert!(!r.add(spot("W1AW", 14_076_000)));
         assert_eq!(r.len(), 2);
+    }
+
+    #[test]
+    fn same_call_different_mode_is_not_suppressed() {
+        let mut r = PskReporter::new(cfg(300, 16));
+        r.set_clock(Clock::Fixed(1_700_000_000));
+        assert!(r.add(spot("W1AW", 14_075_000)));
+        let mut ft4 = spot("W1AW", 14_081_500);
+        ft4.mode = "FT4".into();
+        assert!(r.add(ft4.clone()), "same call on FT4 must post too");
+        assert!(!r.add(ft4), "FT4 repeat within TTL is still suppressed");
     }
 
     #[test]

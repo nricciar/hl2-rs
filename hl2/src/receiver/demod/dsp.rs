@@ -66,13 +66,15 @@ fn bessel_i0(x: f64) -> f64 {
 /// transitions (each serves a different anti-alias / quadrature goal).
 pub fn fir_taps(rate_hz: u32, transition_hz: u32, beta: f64) -> usize {
     let a = (10.0 * beta - 18.0).max(20.0);
-    let dw = if rate_hz > 0 && transition_hz > 0 {
-        2.0 * consts::PI * (transition_hz as f64) / (rate_hz as f64)
+    // Kaiser's rule in cycles/sample: N ≈ (A − 7.95) / (14.36 · Δf/fs),
+    // where 14.36 ≈ 2.285 · 2π already includes the 2π factor.
+    let df = if rate_hz > 0 && transition_hz > 0 {
+        (transition_hz as f64) / (rate_hz as f64)
     } else {
         f64::INFINITY
     };
-    let n = if dw.is_finite() && dw > 0.0 {
-        (((a - 7.95) / (14.36 * dw)).ceil() as usize).max(17)
+    let n = if df.is_finite() && df > 0.0 {
+        (((a - 7.95) / (14.36 * df)).ceil() as usize).max(17)
     } else {
         63
     };
@@ -89,10 +91,10 @@ pub fn fir_taps(rate_hz: u32, transition_hz: u32, beta: f64) -> usize {
 /// s' =  s·cos_step + c·sin_step
 /// ```
 ///
-/// Sample `n` is mixed at `φ = n·step`, then the state advances. Over the
-/// few-thousand samples of a block the drift of `c² + s²` from 1 is ~1e-13
-/// in f64 — far below `f32` sample precision, so no renormalisation is
-/// needed.
+/// Sample `n` is mixed at `φ = n·step`, then the state advances. Every 4096
+/// steps a single Newton-Raphson step (`inv = 1.5 − 0.5·(c² + s²)`) snaps
+/// `(c, s)` back to unit radius so 24/7 continuous streams never accumulate
+/// floating-point amplitude drift.
 ///
 /// `step == 0.0` (a baseband source) short-circuits to the identity.
 #[derive(Debug, Clone)]
@@ -103,6 +105,8 @@ pub struct Nco {
     c: f64,
     /// sin φ
     s: f64,
+    /// Periodic renormalization counter (wraps every 4096 steps).
+    renorm_ctr: u16,
 }
 
 impl Nco {
@@ -112,6 +116,7 @@ impl Nco {
             sin_step: step.sin(),
             c: 1.0,
             s: 0.0,
+            renorm_ctr: 0,
         }
     }
 
@@ -127,6 +132,20 @@ impl Nco {
         self.sin_step = step.sin();
     }
 
+    #[inline]
+    fn advance(&mut self) {
+        let c = self.c;
+        let s = self.s;
+        self.c = c * self.cos_step - s * self.sin_step;
+        self.s = s * self.cos_step + c * self.sin_step;
+        self.renorm_ctr = self.renorm_ctr.wrapping_add(1);
+        if (self.renorm_ctr & 0x0FFF) == 0 {
+            let inv = 1.5 - 0.5 * (self.c * self.c + self.s * self.s);
+            self.c *= inv;
+            self.s *= inv;
+        }
+    }
+
     /// Multiply by `e^(−j·φ)` and advance by one step.
     #[inline]
     pub fn step(&mut self, x: Complex<f32>) -> Complex<f32> {
@@ -135,11 +154,19 @@ impl Nco {
         }
         let re = (x.re as f64 * self.c + x.im as f64 * self.s) as f32;
         let im = (x.im as f64 * self.c - x.re as f64 * self.s) as f32;
-        let c = self.c;
-        let s = self.s;
-        self.c = c * self.cos_step - s * self.sin_step;
-        self.s = s * self.cos_step + c * self.sin_step;
+        self.advance();
         Complex::new(re, im)
+    }
+
+    /// Return `Re(x · e^(−j·φ))` and advance by one step (Weaver up-mix tail).
+    #[inline]
+    pub fn step_real(&mut self, x: Complex<f32>) -> f32 {
+        if self.cos_step == 1.0 && self.sin_step == 0.0 {
+            return x.re;
+        }
+        let re = (x.re as f64 * self.c + x.im as f64 * self.s) as f32;
+        self.advance();
+        re
     }
 }
 
@@ -159,8 +186,13 @@ pub struct F32Fir {
 }
 
 impl F32Fir {
-    /// Build a real low-pass FIR with passband width `bandwidth_ratio`
-    /// (`HW / fs`, in `(0, 0.5]`), windowed with the Kaiser window `kaiser_beta`.
+    /// Build a real low-pass FIR with two-sided passband width `bandwidth_ratio`
+    /// (`2·fc / fs = fc / (fs/2)`, in `(0, 0.98]`), windowed with the Kaiser
+    /// window `kaiser_beta`.
+    ///
+    /// Note that `bandwidth_ratio` is the **total** two-sided bandwidth
+    /// `[−fc, +fc]` divided by `fs` (so `fc = bandwidth_ratio * fs / 2`).
+    /// Prefer [`F32Fir::lowpass_hz`] when specifying a single-sided cutoff in Hz.
     ///
     /// `tap_count` is rounded up to the next *odd* integer ≥ 17 (so the
     /// impulse response stays centred on a whole sample — required for linear
@@ -168,13 +200,13 @@ impl F32Fir {
     pub fn lowpass(tap_count: usize, bandwidth_ratio: f64, kaiser_beta: f64) -> Self {
         let target = tap_count.max(17);
         let n = if target % 2 == 0 { target + 1 } else { target };
-        let ratio = bandwidth_ratio.clamp(1e-3, 0.49);
+        let ratio = bandwidth_ratio.clamp(1e-3, 0.98);
         let mut taps = Vec::with_capacity(n);
         let mut norm = 0.0f64;
         for i in 0..n {
             let t = i as f64 - (n as f64 - 1.0) / 2.0;
             let window = kaiser(i, n, kaiser_beta);
-            // Ideal low-pass: h(t) = ratio · sinc(π·ratio·t).
+            // Ideal low-pass: h(t) = ratio · sinc(π·ratio·t) where ratio = 2·fc / fs.
             let h = if t.abs() < 1e-9 {
                 ratio
             } else {
@@ -193,33 +225,40 @@ impl F32Fir {
         Self { taps }
     }
 
+    /// Build a real low-pass FIR with single-sided −6 dB cutoff `cutoff_hz` at
+    /// `sample_rate_hz`, windowed with the Kaiser window `kaiser_beta`.
+    ///
+    /// Passes `[−cutoff_hz, +cutoff_hz]` (two-sided width `2 · cutoff_hz`).
+    pub fn lowpass_hz(
+        tap_count: usize,
+        cutoff_hz: f64,
+        sample_rate_hz: f64,
+        kaiser_beta: f64,
+    ) -> Self {
+        let ratio = (2.0 * cutoff_hz / sample_rate_hz).clamp(1e-3, 0.98);
+        Self::lowpass(tap_count, ratio, kaiser_beta)
+    }
+
     /// Build a **quadrature (90°) phase-shifter** FIR — the discrete Hilbert
     /// transform. Applied to a real signal `r(t)` it yields `q(t) = H{r}(t)`,
     /// the 90°-rotated version (`H{cos ωt} = sin ωt`, `H{sin ωt} = −cos ωt`),
     /// i.e. `H ≡ −j` on positive-frequency tones.
     ///
-    /// In the SSB demod the HL2 EP6 wire already delivers **genuine complex
-    /// I/Q** (both arms carry energy, no "real SDR" / Q≈0 special case). The
-    /// Hilbert transform is applied to that *complex* Q arm so the two arms
-    /// can be combined (`I ± H{Q}`) to pass one sideband and reject the other
-    /// (the **phasing method**) — see [`super::ssb`](super::ssb). It is *not*
-    /// synthesising a missing quadrature arm; it is the 90° phase element of
-    /// the one-sided / two-sided selection. The ideal (windowless) impulse
-    /// response is `h[m] = 0` for even `m`, `h[m] = 2/(π·m)` for odd `m`
-    /// (about an odd centre tap); we window with the same Kaiser window as
-    /// [`F32Fir::lowpass`].
+    /// The ideal (windowless) impulse response is `h[m] = 0` for even `m`
+    /// (including `m = 0`), `h[m] = 2/(π·m)` for odd `m` (about an odd centre
+    /// tap); we window with the same Kaiser window as [`F32Fir::lowpass`].
     pub fn hilbert(tap_count: usize, kaiser_beta: f64) -> Self {
         let target = tap_count.max(17);
         let n = if target % 2 == 0 { target + 1 } else { target };
-        let center = (n - 1) as f64 / 2.0;
+        let center = ((n - 1) / 2) as isize;
         let mut taps = Vec::with_capacity(n);
         for i in 0..n {
-            let m = i as f64 - center; // odd integer relative to the centre tap
-            let window = kaiser(i, n, kaiser_beta);
-            let h = if m.abs() < 1e-9 {
+            let m = i as isize - center;
+            let h = if m % 2 == 0 {
                 0.0
             } else {
-                (2.0 / (consts::PI * m)) * window
+                let window = kaiser(i, n, kaiser_beta);
+                (2.0 / (consts::PI * m as f64)) * window
             };
             taps.push(h as f32);
         }
@@ -730,5 +769,87 @@ mod tests {
                 "convolve diverged at step {step}: got {got} want {want}"
             );
         }
+    }
+
+    #[test]
+    fn fir_taps_matches_kaiser_formula() {
+        // At 24 kHz, transition 2600 Hz, beta=12 (A=102 dB):
+        // (102 - 7.95) / (14.36 * 2600 / 24000) = 60.45 → 61 taps.
+        let n = fir_taps(24_000, 2_600, KAISER_BETA);
+        assert_eq!(n, 61, "got {n} taps");
+        // At 192 kHz, transition 6000 Hz, beta=12:
+        // (102 - 7.95) / (14.36 * 6000 / 192000) = 209.6 → 211 taps.
+        let n2 = fir_taps(192_000, 6_000, KAISER_BETA);
+        assert_eq!(n2, 211, "got {n2} taps");
+    }
+
+    #[test]
+    fn hilbert_has_zero_even_taps_and_unit_midband_gain() {
+        let fir = F32Fir::hilbert(129, KAISER_BETA);
+        let taps = fir.taps();
+        let c = (taps.len() - 1) / 2;
+        for (i, &t) in taps.iter().enumerate() {
+            let m = i as isize - c as isize;
+            if m % 2 == 0 {
+                assert_eq!(t, 0.0, "even tap m={m} must be 0");
+            }
+        }
+        // Check frequency response magnitude at ω = π/2 (fs/4) and ω = 0.2π:
+        for omega in [0.2 * consts::PI, 0.5 * consts::PI, 0.8 * consts::PI] {
+            let mut re = 0.0f64;
+            let mut im = 0.0f64;
+            for (i, &h) in taps.iter().enumerate() {
+                let m = (i as isize - c as isize) as f64;
+                re += (h as f64) * (omega * m).cos();
+                im -= (h as f64) * (omega * m).sin();
+            }
+            let mag = (re * re + im * im).sqrt();
+            assert!(
+                (mag - 1.0).abs() < 1e-3,
+                "hilbert |H({omega:.2})| = {mag:.6} (expected ~1.0)"
+            );
+        }
+    }
+
+    #[test]
+    fn lowpass_hz_has_minus_6db_at_cutoff() {
+        let fs = 24_000.0;
+        let fc = 3_000.0;
+        let fir = F32Fir::lowpass_hz(193, fc, fs, KAISER_BETA);
+        let c = (fir.len() - 1) as f64 / 2.0;
+        let gain_at = |f_hz: f64| -> f64 {
+            let w = TAU * f_hz / fs;
+            let mut re = 0.0f64;
+            let mut im = 0.0f64;
+            for (i, &h) in fir.taps().iter().enumerate() {
+                let m = i as f64 - c;
+                re += (h as f64) * (w * m).cos();
+                im -= (h as f64) * (w * m).sin();
+            }
+            (re * re + im * im).sqrt()
+        };
+        assert!((gain_at(0.0) - 1.0).abs() < 1e-4);
+        assert!((gain_at(2_000.0) - 1.0).abs() < 1e-3);
+        assert!(
+            (gain_at(fc) - 0.5).abs() < 0.02,
+            "expected ~0.5 (-6 dB) at cutoff, got {}",
+            gain_at(fc)
+        );
+        assert!(
+            gain_at(4_500.0) < 1e-4,
+            "stopband leakage at 4.5 kHz: {}",
+            gain_at(4_500.0)
+        );
+    }
+
+    #[test]
+    fn nco_stays_unit_norm_over_long_run() {
+        let mut nco = Nco::new(TAU * 1_750.0 / 192_000.0);
+        let x = Complex::new(1.0f32, 0.0);
+        for _ in 0..200_000 {
+            let _ = nco.step(x);
+        }
+        let r2 = nco.c * nco.c + nco.s * nco.s;
+        assert!((r2 - 1.0).abs() < 1e-12, "NCO drifted: r²={r2}");
     }
 }

@@ -129,6 +129,23 @@ fn log_msg(log: &hl2_common::DecodeLog) -> Message {
     )
 }
 
+/// `{"cmd":"cwspots","data":{"slot":…,"spots":[…]}}` — one slot's CW
+/// skimmer snapshot (replaces that slot's previous spots).
+fn cwspots_msg(batch: &hl2_common::CwSpotBatch) -> Message {
+    #[derive(serde::Serialize)]
+    struct Envelope<'a> {
+        cmd: &'static str,
+        data: &'a hl2_common::CwSpotBatch,
+    }
+    Message::Text(
+        serde_json::to_string(&Envelope {
+            cmd: "cwspots",
+            data: batch,
+        })
+        .unwrap_or_default(),
+    )
+}
+
 /// The `client` query parameter if it is a sane id, else a fresh
 /// per-connection one.
 fn client_id(raw: Option<String>) -> ClientId {
@@ -430,6 +447,7 @@ pub fn ws_route(
                                 (owner.is_none() || owner.as_ref() == Some(&view.client))
                                     .then(|| log_msg(&log))
                             }
+                            Ok(WsEvent::CwSpots { batch }) => Some(cwspots_msg(&batch)),
                             Ok(_) => None,
                             Err(RecvError::Closed) => break,
                         };

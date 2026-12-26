@@ -228,6 +228,30 @@ pub fn encode_parity(msg: &[u8; 87]) -> Vec<u8> {
     parity
 }
 
+/// Bit-packed 87×174 systematic generator matrix `G` for JS8's LDPC(174,87)
+/// code, cached once per process. Row `j` (`0..87`) is the 174-bit codeword
+/// for basis message vector `e_j`: columns `0..87` hold parity column `j`
+/// (`coef(PARITY_ROWS[i], j)`), columns `87..174` hold the identity (`87 + j`).
+/// Packed LSB-first into three `u64` words (`word = col / 64`, `bit = col % 64`).
+pub(crate) fn generator_rows() -> &'static [[u64; 3]; 87] {
+    static GEN: std::sync::OnceLock<[[u64; 3]; 87]> = std::sync::OnceLock::new();
+    GEN.get_or_init(|| {
+        let mut rows = [[0u64; 3]; 87];
+        for (i, hex) in PARITY_ROWS.iter().enumerate() {
+            for j in 0..87usize {
+                if coef(hex, j) != 0 {
+                    rows[j][i / 64] |= 1u64 << (i % 64);
+                }
+            }
+        }
+        for j in 0..87usize {
+            let col = 87 + j;
+            rows[j][col / 64] |= 1u64 << (col % 64);
+        }
+        rows
+    })
+}
+
 /// Verify that a 174-bit codeword (parity[0..87] || message[87..174])
 /// satisfies all 87 parity-check equations from `NM`.
 /// `cw` index 0 = parity bit 0, index 87 = message bit 0.

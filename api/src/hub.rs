@@ -28,14 +28,17 @@ use rustfft::FftPlanner;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 
+use crate::cw_skim::CwSkimTask;
 use crate::spectrum::display_mags_into;
 
 use hl2::protocol::{ADC_CLOCK_HZ, IQ_PAIRS_PER_BLOCK};
 use hl2::receiver::{
-    AUTO_MODES, AudioConfig, AutoMode, BufSink, BufSinkHandle, DropSink, Ft4Tap, Ft8Tap,
-    Js8SharedDecoder, Js8Tap, Mode, ReceiverConfig, Sideband, VirtualReceiver, closed_slot_for,
-    decode_closed_slot, ft4_closed_slot_for, ft4_decode_closed_slot, ft4_shared, js8_shared,
-    js8_step, shared,
+    AUTO_MODES, AudioConfig, AutoLna, AutoMode, BufSink, BufSinkHandle, ChannelSpec,
+    FftChannelizer, Fst4Period, Fst4Tap, Ft4Tap, Ft8Tap, Js8SharedDecoder, Js8Tap, Mode, Q65Period,
+    Q65Tap, ReceiverConfig, Sideband, VirtualReceiver, WsprTap, decode_closed_slot,
+    fst4_decode_closed_slot, fst4_shared, ft4_decode_closed_slot, ft4_shared, js8_shared, js8_step,
+    q65_decode_closed_slot, q65_shared, shared, wideband_peak_dbfs, wspr_decode_closed_slot,
+    wspr_shared,
 };
 use hl2::{DEFAULT_LNA_GAIN_DB, Hl2, Hl2Event, discover};
 use hl2_common::{
@@ -53,6 +56,9 @@ fn auto_to_vrx_mode(m: AutoMode) -> VrxMode {
         AutoMode::Ft8 => VrxMode::Ft8,
         AutoMode::Js8 => VrxMode::Js8,
         AutoMode::Ft4 => VrxMode::Ft4,
+        AutoMode::Wspr => VrxMode::Wspr,
+        AutoMode::Fst4 => VrxMode::Fst4,
+        AutoMode::Q65 => VrxMode::Q65,
     }
 }
 
@@ -107,6 +113,11 @@ pub enum WsEvent {
         owner: Option<ClientId>,
         log: DecodeLog,
     },
+    /// One slot's CW skimmer spot snapshot (server → client JSON text frame
+    /// `{"cmd":"cwspots","data":{"slot":…,"spots":[…]}}`), ~1/s per skimming
+    /// slot. Shared like auto-decode rows: everyone viewing the radio gets it.
+    #[cfg_attr(not(feature = "cw"), allow(dead_code))]
+    CwSpots { batch: hl2_common::CwSpotBatch },
 }
 
 /// The hub → WebSocket fan-out, split into two broadcast lanes so bulk media
@@ -149,7 +160,9 @@ impl Fanout {
         ev: WsEvent,
     ) -> Result<usize, tokio::sync::broadcast::error::SendError<WsEvent>> {
         match ev {
-            WsEvent::Changed | WsEvent::Log { .. } => self.control.send(ev),
+            WsEvent::Changed | WsEvent::Log { .. } | WsEvent::CwSpots { .. } => {
+                self.control.send(ev)
+            }
             WsEvent::Wideband { .. } | WsEvent::Audio { .. } => self.stream.send(ev),
         }
     }
@@ -201,13 +214,16 @@ struct Session {
     pub device: DiscoveryInfo,
     /// Virtual receivers, one per (user, slot).
     vrx: std::collections::BTreeMap<(ClientId, u8), VrxTask>,
-    /// Per-slot auto-decode pipelines: `(slot) -> [ AutoTask ]`. One
-    /// [`AutoTask`] per (mode, in-window frequency) — see
-    /// [`Radio::auto_decode_cmd`]. Populated by `AutoDecode { enabled:
-    /// true }` and torn down by `AutoDecode { enabled: false }`, `Tune`
-    /// (the UI locks the NCO while auto is on, but a stray Tune still
-    /// tears it down — the UI re-enables), or `Stop`.
-    auto: std::collections::BTreeMap<u8, Vec<AutoTask>>,
+    /// Per-slot shared Overlap-Save FFT channelizer + digital auto-decoders.
+    /// One [`SlotAutoBank`] per slot shares a single wideband `ImpulseBlanker`
+    /// and forward FFT across every in-window digital target (FT8, FT4, JS8,
+    /// WSPR, FST4, Q65).
+    auto: std::collections::BTreeMap<u8, SlotAutoBank>,
+    /// Per-slot CW skimmers — part of auto decode: started alongside a
+    /// slot's [`AutoTask`]s when its window overlaps a CW sub-band, torn down
+    /// with them. Always empty without the `cw` feature (see
+    /// [`crate::cw_skim`]). Unlike auto targets they never pin the NCO.
+    cw: std::collections::BTreeMap<u8, CwSkimTask>,
 }
 
 /// A running virtual-receiver pipeline, demodulating one RX slot (optionally
@@ -238,10 +254,9 @@ struct VrxTask {
     /// The coalescing tokio fan-out task that drains `buf` and broadcasts
     /// `WsEvent::Audio` frames. Aborted on stop.
     fanout: Option<tokio::task::JoinHandle<()>>,
-    // TODO: these really belong somewhere else
-    ft8: Option<DecodeTask>,
-    js8: Option<DecodeTask>,
-    ft4: Option<DecodeTask>,
+    /// Digital-mode decode thread (FT8 / JS8 / FT4 / WSPR / FST4 / Q65), if
+    /// this VRX is in a digital mode.
+    decode: Option<DecodeTask>,
 }
 
 /// A request to **modify a running [`VrxTask`] in place**
@@ -278,81 +293,120 @@ struct DecodeTask {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-/// The shared JS8 decoder handle type (re-exported here to keep `spawn_auto`'s
-/// locals typed identically whether we're in the FT8 or JS8 arm).
-/// A headless auto-decode pipeline for one (slot, mode, target-frequency)
-/// triple — i.e. the auto-decoder's per-frequency instance.
-///
-/// Same shape as [`VrxTask`] but with no audio in the loop: the demod
-/// thread reads the slot's [`hl2::receiver::BasebandRing`], runs
-/// [`hl2::receiver::VirtualReceiver`] at 12 kHz with the mode's
-/// decoder-attached tap, and hands `i16` audio to a
-/// [`hl2::receiver::DropSink`] (a no-op sink). The mode's decoder
-/// (FT8's 15-second slot / JS8's continuous) accumulates the pre-AGC
-/// `f32` the tap sampled inside the demod — exactly the way a
-/// [`VrxTask`] does in FT8/JS8 mode — so both pipelines are byte-for-byte
-/// the same DSP, just with the audio sink + fan-out task stripped out.
-///
-/// Decoded rows go to the shared `WsEvent::Log` envelope
-/// broadcast the live vrx uses (the UI distinguishes auto rows by the
-/// embedded `VrxState.muted == true`). PSK Reporter spot-ability is
-/// driven by `PSK_CALL` as usual; no separate auto-spot path.
-///
-/// A `VrxState` is still constructed for the decode row so the UI's
-/// existing table (which keys on `m.vrx.slot` / `m.vrx.offset_hz`)
-/// attributes the row correctly: the slot is the real slot, the offset
-/// is the (f − NCO) delta to the target frequency, the mode is the
-/// registered mode, and `muted = true` flags "auto" to the UI.
-struct AutoTask {
-    /// The per-frequency identity this task is decoding — the UI's
-    /// `auto_monitors[slot]` carries the (mode, freq) pair so the user
-    /// can see exactly what is running.
-    pub mode: AutoMode,
-    pub freq_hz: u32,
-    /// Stop flag shared with the demod std thread. Set on stop/torn-down.
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// The demod std thread — owns the `VirtualReceiver` and reads the
-    /// shared `BasebandRing`. `Option` so `stop` can `take()` + `join`
-    /// without needing `std::mem::ManuallyDrop` tricks.
-    demod: Option<std::thread::JoinHandle<()>>,
-    /// The decode task (FT8's 15-second-slot thread or JS8's 500 ms-step
-    /// thread). `stop` joins before the demod thread is joined so the
-    /// decoder isn't mid-window when the input stops arriving.
-    decode: DecodeTask,
-}
+/// Per-slot NCO (Hz, `0` = untuned), mirrored from `Session::tuning` so the
+/// decode threads can stamp spots without taking the session lock.
+#[derive(Debug, Default)]
+struct SlotNcos([std::sync::atomic::AtomicU32; 9]);
 
-impl std::fmt::Debug for AutoTask {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AutoTask")
-            .field("mode", &self.mode)
-            .field("freq_hz", &self.freq_hz)
-            .finish_non_exhaustive()
+impl SlotNcos {
+    fn get(&self, slot: u8) -> u32 {
+        self.0
+            .get(slot as usize)
+            .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
     }
-}
 
-impl AutoTask {
-    /// Stop the pipeline: signal the shared stop flag, then join the decode
-    /// thread (long-lived, ~1-3 s at worst if mid-burst) and the demod
-    /// thread (short — bounded by one `rx.process` + one 500 µs sleep
-    /// iteration, plus the final `rx.flush`).
-    ///
-    /// **Callers must not be holding the `tokio::sync::Mutex` session lock
-    /// while this joins.** The decode-thread join can block for up to one
-    /// burst (~1-3 s) plus the next tick cycle. The two-phase pattern in
-    /// each `*_cmd` (extract-under-lock → stop-outside-lock) exists to keep
-    /// this off the hot path. `Drop` is a backstop for the unexpected
-    /// (e.g. `Session` being dropped without an explicit stop) and accepts
-    /// the risk of joining there.
-    fn stop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        self.decode.stop();
-        if let Some(d) = self.demod.take() {
-            let _ = d.join();
+    fn set(&self, slot: u8, hz: u32) {
+        if let Some(a) = self.0.get(slot as usize) {
+            a.store(hz, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn clear(&self) {
+        for a in &self.0 {
+            a.store(0, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
 
-impl std::ops::Drop for AutoTask {
+/// Where a decode thread's rows get their RF reference (the passband centre
+/// they were decoded against; `0` = untuned, no spots).
+#[derive(Debug, Clone)]
+enum RfRef {
+    /// A user receiver: the slot's live NCO plus the receiver's live offset
+    /// (both move in place on a retune or a drag).
+    Vrx {
+        ncos: std::sync::Arc<SlotNcos>,
+        slot: u8,
+        offset: std::sync::Arc<std::sync::atomic::AtomicI32>,
+    },
+    /// An auto-decode channel: built for one dial and stopped before its slot
+    /// is retuned, so every row it produces was received at that dial.
+    Fixed { dial_hz: u32, offset_hz: i32 },
+}
+
+impl RfRef {
+    /// Offset from the slot NCO, for the row's [`VrxState`].
+    fn offset_hz(&self) -> i32 {
+        match self {
+            Self::Vrx { offset, .. } => offset.load(std::sync::atomic::Ordering::Relaxed),
+            Self::Fixed { offset_hz, .. } => *offset_hz,
+        }
+    }
+
+    fn rf_hz(&self) -> u32 {
+        match self {
+            Self::Vrx { ncos, slot, offset } => {
+                let nco = ncos.get(*slot);
+                if nco == 0 {
+                    return 0;
+                }
+                let off = offset.load(std::sync::atomic::Ordering::Relaxed);
+                (nco as i64 + off as i64).max(0) as u32
+            }
+            Self::Fixed { dial_hz, .. } => *dial_hz,
+        }
+    }
+}
+
+/// One digital-mode monitor inside a slot's shared [`SlotAutoBank`].
+struct AutoEntry {
+    pub mode: AutoMode,
+    pub freq_hz: u32,
+    decode: DecodeTask,
+}
+
+/// Shared Overlap-Save FFT channelizer + decode tasks for one auto-decoding RX
+/// slot. Replaces N independent full-rate polyphase threads with ONE wideband
+/// [`ImpulseBlanker`] + ONE forward FFT per slot, slicing 12 kHz USB channels
+/// for every in-window digital target (FT8, FT4, JS8, WSPR, FST4, Q65).
+struct SlotAutoBank {
+    entries: Vec<AutoEntry>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    channelizer: Option<std::thread::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for SlotAutoBank {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlotAutoBank")
+            .field("entries", &self.entries.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SlotAutoBank {
+    /// Raise every stop flag (channelizer + decoders) without joining, so
+    /// nothing consumes baseband past this point; `retire` joins later.
+    fn signal_stop(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for e in &self.entries {
+            e.decode
+                .stop
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for e in &mut self.entries {
+            e.decode.stop();
+        }
+        if let Some(ch) = self.channelizer.take() {
+            let _ = ch.join();
+        }
+    }
+}
+
+impl std::ops::Drop for SlotAutoBank {
     fn drop(&mut self) {
         self.stop();
     }
@@ -383,39 +437,12 @@ impl std::fmt::Debug for VrxTask {
 }
 
 impl VrxTask {
-    /// Stop the pipeline: signal the shared stop flag, then stop the
-    /// mode-decoder threads (long-lived — up to ~1-3 s at worst if one of
-    /// them is mid-burst at the moment of teardown), then abort the audio
-    /// fan-out tokio task, then finally join the demod std thread (short —
-    /// bounded by one `rx.process` + one 500 µs sleep iteration, plus the
-    /// final `rx.flush`).
-    ///
-    /// The ordering is deliberate: stop the decoders **before** the demod so
-    /// the decoder isn't mid-window when the input stops arriving (matches
-    /// [`AutoTask::stop`]), and stop the demod **last** so that if the decode
-    /// thread is sleeping between ticks it still exits promptly instead of
-    /// outliving the demod by up to a tick.
-    ///
-    /// **Callers must not be holding the `tokio::sync::Mutex` session lock
-    /// while this runs.** The decode-thread join can block for up to one
-    /// burst (~1-3 s) at a time per mode. The two-phase pattern in each
-    /// `*_cmd` (extract-under-lock → stop-outside-lock) keeps this off the
-    /// hot path. `Drop` is a backstop for the unexpected.
     fn stop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        // Stop forwarding audio first, so a slot whose pipeline is being
-        // replaced never streams old and new audio together while the
-        // decoder joins below run.
         if let Some(t) = self.fanout.take() {
             t.abort();
         }
-        if let Some(mut t) = self.ft8.take() {
-            t.stop();
-        }
-        if let Some(mut t) = self.js8.take() {
-            t.stop();
-        }
-        if let Some(mut t) = self.ft4.take() {
+        if let Some(mut t) = self.decode.take() {
             t.stop();
         }
         if let Some(t) = self.demod.take() {
@@ -461,11 +488,13 @@ impl Session {
                 });
             }
         }
-        for t in self.auto.get(&slot).into_iter().flatten() {
-            out.push(Span {
-                center: t.freq_hz as i64,
-                half: AUTO_TARGET_HALF_HZ,
-            });
+        if let Some(bank) = self.auto.get(&slot) {
+            for t in &bank.entries {
+                out.push(Span {
+                    center: t.freq_hz as i64,
+                    half: AUTO_TARGET_HALF_HZ,
+                });
+            }
         }
         out
     }
@@ -523,10 +552,11 @@ impl Session {
             auto_monitors: self
                 .auto
                 .iter()
-                .map(|(&slot, v)| {
+                .map(|(&slot, bank)| {
                     (
                         slot,
-                        v.iter()
+                        bank.entries
+                            .iter()
                             .map(|t| AutoMonitor {
                                 slot,
                                 mode: auto_to_vrx_mode(t.mode),
@@ -534,6 +564,15 @@ impl Session {
                             })
                             .collect::<Vec<_>>(),
                     )
+                })
+                .collect(),
+            cw_skimmers: self
+                .cw
+                .keys()
+                .filter_map(|&slot| {
+                    let nco = self.tuning.get(&slot).copied()?;
+                    let cov = crate::cw_skim::coverage(nco, speed_hz);
+                    (!cov.is_empty()).then_some((slot, cov))
                 })
                 .collect(),
         }
@@ -544,6 +583,36 @@ impl Session {
 /// a digital sub-band is ~3 kHz above the dial, kept on both sides so a
 /// window edge never clips it.
 const AUTO_TARGET_HALF_HZ: i64 = 3_000;
+/// Usable fraction of the EP6 window for an auto-decode channel. Past
+/// ±0.45·fs the DDC filters roll off and the channelizer's circular FFT bins
+/// wrap to the opposite edge, so a channel there decodes signals from the
+/// other end of the window under this dial's label. Same guard as the CW
+/// skimmer (`hl2::receiver::cw::usable_half_span_hz`).
+const AUTO_EDGE_FRAC: f64 = 0.45;
+/// Audio an auto-decode channel carries above its dial (Hz): the
+/// channelizer's analytic USB prototype passes ≈ 50–3450 Hz.
+const AUTO_CHANNEL_TOP_HZ: i64 = 3_500;
+
+/// Whether an auto-decode channel on `dial_hz` has its whole passband inside
+/// the usable part of the ±`speed_hz`/2 window around `nco_hz`.
+fn auto_target_fits(nco_hz: u32, speed_hz: u32, dial_hz: u32) -> bool {
+    let usable = (speed_hz as f64 * AUTO_EDGE_FRAC) as i64;
+    let lo = dial_hz as i64 - nco_hz as i64;
+    lo >= -usable && lo + AUTO_CHANNEL_TOP_HZ <= usable
+}
+
+/// Every auto mode's known dials that [`auto_target_fits`] `nco_hz`'s window.
+fn auto_targets(nco_hz: u32, speed_hz: u32) -> Vec<(AutoMode, u32)> {
+    let mut out = Vec::new();
+    for &m in AUTO_MODES {
+        for &f in m.known_freqs() {
+            if auto_target_fits(nco_hz, speed_hz, f) {
+                out.push((m, f));
+            }
+        }
+    }
+    out
+}
 /// Half-width (Hz) assumed for my receiver when it does not exist yet.
 const DEFAULT_RX_HALF_HZ: i64 = 3_000;
 
@@ -713,6 +782,8 @@ pub struct Radio {
     /// threads hold a clone and follow it, see `follow_speed`) and the EP6
     /// spectrum span. Settable while stopped; used at the next Start.
     speed_hz: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Lock-free mirror of each slot's NCO for the decode threads' spots.
+    slot_ncos: std::sync::Arc<SlotNcos>,
     /// Band → RX relay table used by [`Radio::apply_filters`] to pick the
     /// open-collector mask from the highest tuned frequency. Survives Stop;
     /// seeded by `Start { config }`, replaced by `SetFilterBank`.
@@ -742,6 +813,7 @@ impl Radio {
             speed_hz: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
                 SharedState::DEFAULT_SPEED_HZ as u64,
             )),
+            slot_ncos: std::sync::Arc::new(SlotNcos::default()),
             filter_bank: std::sync::Arc::new(std::sync::Mutex::new(FilterBank::default())),
         }
     }
@@ -960,7 +1032,11 @@ impl Radio {
                 let nco = *s.tuning.get(slot)? as i64;
                 u32::try_from(nco + v.state.offset_hz as i64).ok()
             })
-            .chain(s.auto.values().flatten().map(|t| t.freq_hz))
+            .chain(
+                s.auto
+                    .values()
+                    .flat_map(|bank| bank.entries.iter().map(|t| t.freq_hz)),
+            )
             .collect::<Vec<_>>();
         let band = highest_tuned_hz(&s.tuning, extra).map(Band::for_freq);
         let mask = band.map_or(0, |b| bank.rx_mask(b));
@@ -1057,14 +1133,17 @@ impl Radio {
                     device,
                     vrx: std::collections::BTreeMap::new(),
                     auto: std::collections::BTreeMap::new(),
+                    cw: std::collections::BTreeMap::new(),
                 };
 
+                self.slot_ncos.clear();
                 if let Some(t) = initial_tuning {
                     for (&slot, &freq) in t {
                         if let Err(e) = session.ctrl.tune(slot, freq).await {
                             eprintln!("tune slot={slot} failed: {e}");
                         } else {
                             session.tuning.insert(slot, freq);
+                            self.slot_ncos.set(slot, freq);
                         }
                     }
                 }
@@ -1078,8 +1157,21 @@ impl Radio {
                 let cfg = self.cfg;
                 let fanout = self.fanout.clone();
                 let demand = self.spectrum_demand.clone();
-                let handle =
-                    tokio::spawn(async move { run_spectral(cfg, ev_rx, fanout, demand).await });
+                let spec_ctrl = ctrl.clone();
+                let spec_session = self.session.clone();
+                let spec_fmt = info.sample_format;
+                let handle = tokio::spawn(async move {
+                    run_spectral(
+                        cfg,
+                        ev_rx,
+                        fanout,
+                        demand,
+                        spec_ctrl,
+                        spec_session,
+                        spec_fmt,
+                    )
+                    .await
+                });
                 *self.task.lock().unwrap() = Some(handle);
 
                 let (state, _) = self.snapshot().await;
@@ -1123,17 +1215,19 @@ impl Radio {
             // AutoTask are a backstop (idempotent — they `take()` the
             // handles so a double-stop is harmless).
             let mut vrx_drained: Vec<VrxTask> = Vec::new();
-            let mut auto_drained: Vec<Vec<AutoTask>> = Vec::new();
+            let mut auto_drained: Vec<SlotAutoBank> = Vec::new();
+            let mut cw_drained: Vec<CwSkimTask> = Vec::new();
             {
                 let mut guard = self.session.lock().await;
                 if let Some(s) = guard.as_mut() {
                     s.started = false;
                     vrx_drained = std::mem::take(&mut s.vrx).into_values().collect();
                     auto_drained = std::mem::take(&mut s.auto).into_values().collect();
+                    cw_drained = std::mem::take(&mut s.cw).into_values().collect();
                 }
             }
             let vrx_torn = vrx_drained.len();
-            let auto_torn = auto_drained.iter().map(|v| v.len()).sum::<usize>();
+            let auto_torn = auto_drained.iter().map(|b| b.entries.len()).sum::<usize>();
 
             // Abort the spectrum task BEFORE phase 2 — it's the pump's
             // consumer; once the pump notices the channel is closed it
@@ -1151,7 +1245,7 @@ impl Radio {
             // (each stops its decode threads + demod thread) and then each
             // auto pipeline. Order is vrx-first then auto — purely cosmetic,
             // each pipeline is independent.
-            retire((vrx_drained, auto_drained));
+            retire((vrx_drained, auto_drained, cw_drained));
 
             if vrx_torn > 0 && std::env::var("HL2_DEBUG").is_ok() {
                 eprintln!("[HUB] {vrx_torn} vrx pipeline(s) torn down (Stop)");
@@ -1265,15 +1359,43 @@ impl Radio {
         if old == Some(nco_hz) {
             return Ok(());
         }
+        // Stop the slot's auto-decoders and CW skimmer *before* the radio
+        // moves: they were built for the old window, so baseband they took
+        // after the tune would be decoded (and spotted) at the wrong dial.
+        // Decodes already running on closed slots still finish — their audio
+        // predates the move and they spot at their own fixed dial.
+        let had_auto = {
+            let mut guard = self.session.lock().await;
+            let (bank, cw) = match guard.as_mut() {
+                Some(s) => (s.auto.remove(&slot), s.cw.remove(&slot)),
+                None => (None, None),
+            };
+            if let Some(b) = &bank {
+                b.signal_stop();
+            }
+            if let Some(c) = &cw {
+                c.signal_stop();
+            }
+            let had = bank.is_some() || cw.is_some();
+            retire((bank, cw));
+            had
+        };
         // Captured before `tune` registers the slot (see `Hl2::is_slot_active`).
         let activates = !ctrl.is_slot_active(slot);
-        ctrl.tune(slot, nco_hz).await.map_err(|e| e.to_string())?;
-        let had_auto = {
+        if let Err(e) = ctrl.tune(slot, nco_hz).await {
+            if had_auto {
+                // The radio did not move: bring the decoders back on the old NCO.
+                let _ = self.auto_decode_cmd(0, slot, true).await;
+            }
+            return Err(e.to_string());
+        }
+        {
             let mut guard = self.session.lock().await;
             let Some(s) = guard.as_mut() else {
                 return Ok(());
             };
             s.tuning.insert(slot, nco_hz);
+            self.slot_ncos.set(slot, nco_hz);
             if let Some(old) = old.filter(|o| *o != 0) {
                 for ((_, sl), v) in s.vrx.iter_mut() {
                     if *sl == slot {
@@ -1282,8 +1404,7 @@ impl Radio {
                     }
                 }
             }
-            s.auto.contains_key(&slot)
-        };
+        }
         if activates {
             self.rebind_vrx_on_activate(slot).await;
         }
@@ -1473,9 +1594,9 @@ impl Radio {
                         self.fanout.clone(),
                         client.clone(),
                         c,
-                        self.session.clone(),
                         self.pskrep.clone(),
                         self.speed_hz.clone(),
+                        self.slot_ncos.clone(),
                     )
                     .await
                     {
@@ -1644,9 +1765,9 @@ impl Radio {
                 self.fanout.clone(),
                 owner.clone(),
                 &cfg,
-                self.session.clone(),
                 self.pskrep.clone(),
                 self.speed_hz.clone(),
+                self.slot_ncos.clone(),
             )
             .await
             {
@@ -1694,18 +1815,18 @@ impl Radio {
         }
 
         if !enabled {
-            // Phase 1 — extract under the lock; phase 2 — stop (join threads)
-            // outside it. See `VrxTask::stop` / `AutoTask::stop` for why the
-            // join must not run under the session lock.
-            let mut auto_drained: Vec<AutoTask> = Vec::new();
+            let mut auto_drained: Option<SlotAutoBank> = None;
+            let mut cw_drained: Option<CwSkimTask> = None;
             {
                 let mut guard = self.session.lock().await;
                 if let Some(s) = guard.as_mut() {
-                    auto_drained = s.auto.remove(&slot).unwrap_or_default();
+                    auto_drained = s.auto.remove(&slot);
+                    cw_drained = s.cw.remove(&slot);
                 }
             }
-            let torn = auto_drained.len();
-            retire(auto_drained);
+            let torn = auto_drained.as_ref().map_or(0, |b| b.entries.len())
+                + usize::from(cw_drained.is_some());
+            retire((auto_drained, cw_drained));
             if std::env::var("HL2_DEBUG").is_ok() {
                 eprintln!("[HUB] auto slot={slot}: {torn} pipeline(s) torn down");
             }
@@ -1721,26 +1842,18 @@ impl Radio {
             return ServerResponse::err(id, &state0, "HL2 not started");
         }
 
-        // The slot's EP6 half-span (Hz): in-window targets are within
-        // `half_span` of the NCO. The full window is the per-receiver DDC
-        // rate — independent of which source the panadapter is showing (an
-        // EP4 display would otherwise widen the window to the ADC clock).
-        let half_span = self.speed_hz.load(std::sync::atomic::Ordering::Relaxed) as u32 / 2;
+        let speed_hz = self.speed_hz.load(std::sync::atomic::Ordering::Relaxed) as u32;
 
-        // Tear down the slot's existing auto pipelines (if any), so the
-        // rebuilt set is exactly the in-window set. Extract-under-lock,
-        // stop-outside-lock (same two-phase pattern as elsewhere): a torn
-        // auto set can be up to 3 * (in-window freqs) pipelines, each with
-        // a decode-thread join of up to one burst, so don't hold the session
-        // lock through it.
-        let mut auto_drained: Vec<AutoTask> = Vec::new();
+        let mut auto_drained: Option<SlotAutoBank> = None;
+        let mut cw_drained: Option<CwSkimTask> = None;
         {
             let mut guard = self.session.lock().await;
             if let Some(s) = guard.as_mut() {
-                auto_drained = s.auto.remove(&slot).unwrap_or_default();
+                auto_drained = s.auto.remove(&slot);
+                cw_drained = s.cw.remove(&slot);
             }
         }
-        retire(auto_drained);
+        retire((auto_drained, cw_drained));
 
         let ring = {
             let guard = self.session.lock().await;
@@ -1750,40 +1863,11 @@ impl Radio {
             return ServerResponse::err(id, &state0, "HL2 not started");
         };
 
-        let mut spawned: Vec<AutoTask> = Vec::new();
-        for &m in AUTO_MODES {
-            for &freq in m.known_freqs() {
-                if (freq as i64 - nco_hz as i64).unsigned_abs() <= half_span as u64 {
-                    match spawn_auto(
-                        ring.clone(),
-                        self.fanout.clone(),
-                        self.session.clone(),
-                        slot,
-                        nco_hz,
-                        freq,
-                        m,
-                        self.pskrep.clone(),
-                        self.speed_hz.clone(),
-                    )
-                    .await
-                    {
-                        Ok(task) => spawned.push(task),
-                        Err(e) => {
-                            eprintln!(
-                                "[HUB] auto slot={slot} {} freq={freq}: spawn failed: {e}",
-                                m.wire()
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        let summary: Vec<(AutoMode, u32)> = spawned.iter().map(|t| (t.mode, t.freq_hz)).collect();
+        let targets = auto_targets(nco_hz, speed_hz);
         if std::env::var("HL2_DEBUG").is_ok() {
-            for (m, f) in &summary {
+            for (m, f) in &targets {
                 eprintln!(
-                    "[HUB] auto slot={slot} {} @ freq={} (nco={}, offset={:>8} Hz)",
+                    "[HUB] auto slot={slot} {} @ freq={} (nco={}, offset={:>8} Hz) [shared OLS FFT]",
                     m.wire(),
                     f,
                     nco_hz,
@@ -1792,10 +1876,42 @@ impl Radio {
             }
         }
 
+        let bank = match spawn_slot_auto_bank(
+            ring.clone(),
+            self.fanout.clone(),
+            slot,
+            nco_hz,
+            &targets,
+            self.pskrep.clone(),
+            self.speed_hz.clone(),
+        ) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("[HUB] auto slot={slot}: channelizer bank spawn failed: {e}");
+                None
+            }
+        };
+
+        // The CW skimmer covers whatever CW sub-band the window holds (none →
+        // no skimmer; always none without the `cw` feature).
+        let cw = CwSkimTask::spawn(
+            ring.clone(),
+            self.fanout.clone(),
+            slot,
+            nco_hz,
+            self.speed_hz.clone(),
+            self.pskrep.clone(),
+        );
+
         {
             let mut guard = self.session.lock().await;
             if let Some(s) = guard.as_mut() {
-                s.auto.insert(slot, spawned);
+                if let Some(bank) = bank {
+                    s.auto.insert(slot, bank);
+                }
+                if let Some(cw) = cw {
+                    s.cw.insert(slot, cw);
+                }
             }
         }
         let (state, _) = self.snapshot().await;
@@ -1870,93 +1986,64 @@ impl Radio {
     /// joins a decode thread that can be mid-burst for 1–3 s, and doing many
     /// of those on a runtime worker stalls the whole server.
     async fn reconcile_auto_window(&self, speed_hz: u32) {
-        let half_span = (speed_hz / 2) as u64;
-        let in_window = |nco: u32, f: u32| (f as i64 - nco as i64).unsigned_abs() <= half_span;
-
-        // Under the lock: split off out-of-window tasks, list missing ones.
-        let mut removed: Vec<AutoTask> = Vec::new();
-        let mut missing: Vec<(u8, u32, AutoMode, u32)> = Vec::new();
+        // Find every auto-enabled slot whose in-window target set changed.
+        let mut rebuild: Vec<(u8, u32, Vec<(AutoMode, u32)>)> = Vec::new();
         {
-            let mut guard = self.session.lock().await;
-            let Some(s) = guard.as_mut() else { return };
-            let tuning = s.tuning.clone();
-            for (slot, list) in s.auto.iter_mut() {
-                let Some(nco) = tuning.get(slot).copied() else {
+            let guard = self.session.lock().await;
+            let Some(s) = guard.as_ref() else { return };
+            for (&slot, bank) in &s.auto {
+                let Some(&nco) = s.tuning.get(&slot) else {
                     continue;
                 };
-                let (keep, drop): (Vec<AutoTask>, Vec<AutoTask>) = std::mem::take(list)
-                    .into_iter()
-                    .partition(|t| in_window(nco, t.freq_hz));
-                *list = keep;
-                removed.extend(drop);
-                for &m in AUTO_MODES {
-                    for &f in m.known_freqs() {
-                        if in_window(nco, f) && !list.iter().any(|t| t.mode == m && t.freq_hz == f)
-                        {
-                            missing.push((*slot, nco, m, f));
-                        }
-                    }
+                let want = auto_targets(nco, speed_hz);
+                let cur: Vec<(AutoMode, u32)> =
+                    bank.entries.iter().map(|e| (e.mode, e.freq_hz)).collect();
+                if cur != want {
+                    rebuild.push((slot, nco, want));
                 }
             }
         }
-        if std::env::var("HL2_DEBUG").is_ok() {
-            eprintln!(
-                "[HUB] set_speed: {} auto pipeline(s) out of window, {} new in window",
-                removed.len(),
-                missing.len()
-            );
-        }
-        if !removed.is_empty() {
-            retire(removed);
+        if rebuild.is_empty() {
+            return;
         }
 
-        // Spawn the missing ones, then insert unless the slot's auto was
-        // disabled or retuned in the meantime.
-        let mut spawned: Vec<(u8, u32, AutoTask)> = Vec::new();
-        for (slot, nco, m, f) in missing {
+        let mut retired: Vec<SlotAutoBank> = Vec::new();
+        for (slot, nco, targets) in rebuild {
             let ring = {
                 let guard = self.session.lock().await;
                 guard.as_ref().map(|s| s.ctrl.baseband_ring(slot))
             };
             let Some(ring) = ring else { continue };
-            match spawn_auto(
+            match spawn_slot_auto_bank(
                 ring,
                 self.fanout.clone(),
-                self.session.clone(),
                 slot,
                 nco,
-                f,
-                m,
+                &targets,
                 self.pskrep.clone(),
                 self.speed_hz.clone(),
-            )
-            .await
-            {
-                Ok(t) => spawned.push((slot, nco, t)),
-                Err(e) => eprintln!(
-                    "[HUB] set_speed: spawn auto slot={slot} {} freq={f} failed: {e}",
-                    m.wire()
-                ),
-            }
-        }
-        let mut stale: Vec<AutoTask> = Vec::new();
-        {
-            let mut guard = self.session.lock().await;
-            match guard.as_mut() {
-                Some(s) => {
-                    for (slot, nco, t) in spawned {
-                        let still_valid = s.tuning.get(&slot).copied() == Some(nco);
-                        match s.auto.get_mut(&slot) {
-                            Some(list) if still_valid => list.push(t),
-                            _ => stale.push(t),
+            ) {
+                Ok(new_bank) => {
+                    let mut guard = self.session.lock().await;
+                    if let Some(s) = guard.as_mut() {
+                        if s.tuning.get(&slot).copied() == Some(nco) && s.auto.contains_key(&slot) {
+                            if let Some(old) = s.auto.insert(slot, new_bank) {
+                                retired.push(old);
+                            }
+                        } else {
+                            retired.push(new_bank);
                         }
+                    } else {
+                        retired.push(new_bank);
                     }
                 }
-                None => stale.extend(spawned.into_iter().map(|(_, _, t)| t)),
+                Err(e) => {
+                    eprintln!("[HUB] set_speed: rebuild auto bank slot={slot} failed: {e}");
+                }
             }
         }
-        if !stale.is_empty() {
-            retire(stale);
+        if !retired.is_empty() {
+            retire(retired);
         }
     }
 }
@@ -2271,37 +2358,24 @@ async fn spawn_vrx(
     fanout: std::sync::Arc<Fanout>,
     owner: ClientId,
     cfg: &VrxCfg,
-    session: std::sync::Arc<Mutex<Option<Session>>>,
     pskrep: crate::pskrep_hook::SharedPsk,
     speed_hz: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    slot_ncos: std::sync::Arc<SlotNcos>,
 ) -> Result<VrxTask, String> {
     // Initial rate; the demod thread follows later changes (`follow_speed`).
     let source_rate_hz = speed_hz.load(std::sync::atomic::Ordering::Relaxed) as u32;
-    let (mode, rate_hz, ft8_dec, js8_dec, ft4_dec) = match cfg.mode {
-        VrxMode::Usb => (
-            Mode::Ssb(Sideband::Usb),
-            VRX_AUDIO_RATE_HZ,
-            None,
-            None,
-            None,
-        ),
-        VrxMode::Lsb => (
-            Mode::Ssb(Sideband::Lsb),
-            VRX_AUDIO_RATE_HZ,
-            None,
-            None,
-            None,
-        ),
-        VrxMode::Am => (Mode::Am, VRX_AUDIO_RATE_HZ, None, None, None),
-        // FM (standard) and NFM (narrow) are the same demod core,
-        // distinguished only by the channel-select bandwidth that
-        // `ReceiverConfig::bandwidth()` resolves (the UI's `bw_hz` wins —
-        // typically 15 kHz for FM voice, 5 kHz for NFM voice).
-        VrxMode::Fm => (Mode::Fm, VRX_AUDIO_RATE_HZ, None, None, None),
-        VrxMode::FmNarrow => (Mode::FmNarrow, VRX_AUDIO_RATE_HZ, None, None, None),
-        VrxMode::Ft8 => (Mode::Ft8, VRX_FT8_RATE_HZ, Some(shared()), None, None),
-        VrxMode::Js8 => (Mode::Js8, VRX_FT8_RATE_HZ, None, Some(js8_shared()), None),
-        VrxMode::Ft4 => (Mode::Ft4, VRX_FT8_RATE_HZ, None, None, Some(ft4_shared())),
+    let (mode, rate_hz) = match cfg.mode {
+        VrxMode::Usb => (Mode::Ssb(Sideband::Usb), VRX_AUDIO_RATE_HZ),
+        VrxMode::Lsb => (Mode::Ssb(Sideband::Lsb), VRX_AUDIO_RATE_HZ),
+        VrxMode::Am => (Mode::Am, VRX_AUDIO_RATE_HZ),
+        VrxMode::Fm => (Mode::Fm, VRX_AUDIO_RATE_HZ),
+        VrxMode::FmNarrow => (Mode::FmNarrow, VRX_AUDIO_RATE_HZ),
+        VrxMode::Ft8 => (Mode::Ft8, VRX_FT8_RATE_HZ),
+        VrxMode::Js8 => (Mode::Js8, VRX_FT8_RATE_HZ),
+        VrxMode::Ft4 => (Mode::Ft4, VRX_FT8_RATE_HZ),
+        VrxMode::Wspr => (Mode::Wspr, VRX_FT8_RATE_HZ),
+        VrxMode::Fst4 => (Mode::Fst4, VRX_FT8_RATE_HZ),
+        VrxMode::Q65 => (Mode::Q65, VRX_FT8_RATE_HZ),
     };
     let state = VrxState {
         slot: cfg.slot,
@@ -2313,60 +2387,107 @@ async fn spawn_vrx(
         muted: false,
     };
     let offset = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(cfg.offset_hz));
-    let ft8_task = ft8_dec.as_ref().map(|dec| {
-        spawn_ft8_decode(
-            dec.clone(),
-            fanout.clone(),
-            session.clone(),
-            cfg.slot,
-            state,
-            Some(owner.clone()),
-            offset.clone(),
-            pskrep.clone(),
-        )
-    });
-    let js8_task = js8_dec.as_ref().map(|dec| {
-        spawn_js8_decode(
-            dec.clone(),
-            fanout.clone(),
-            session.clone(),
-            cfg.slot,
-            state,
-            Some(owner.clone()),
-            offset.clone(),
-            pskrep.clone(),
-        )
-    });
-    let ft4_task = ft4_dec.as_ref().map(|dec| {
-        spawn_ft4_decode(
-            dec.clone(),
-            fanout.clone(),
-            session,
-            cfg.slot,
-            state,
-            Some(owner.clone()),
-            offset.clone(),
-            pskrep,
-        )
-    });
-    // The demod's pre-AGC `RawSampleTap` seam carries only the digital-mode
-    // decoders (FT8/JS8/FT4). Voice modes (SSB/AM/FM) have no decoder → no
-    // tap. The S-meter no longer hangs off this seam — it is a *consumer of
-    // the band spectrum* (see `api/src/meter.rs` and `run_spectral`), which
-    // is the one source that has a correct band-noise floor for every mode.
-    let tap: Option<std::sync::Arc<dyn hl2::receiver::RawSampleTap>> =
-        if let Some(dec) = ft8_dec.as_ref() {
-            Some(std::sync::Arc::new(Ft8Tap::from_shared(dec.clone()))
-                as std::sync::Arc<dyn hl2::receiver::RawSampleTap>)
-        } else if let Some(dec) = js8_dec.as_ref() {
-            Some(std::sync::Arc::new(Js8Tap::from_shared(dec.clone()))
-                as std::sync::Arc<dyn hl2::receiver::RawSampleTap>)
-        } else if let Some(dec) = ft4_dec.as_ref() {
-            Some(std::sync::Arc::new(Ft4Tap::from_shared(dec.clone()))
-                as std::sync::Arc<dyn hl2::receiver::RawSampleTap>)
-        } else {
-            None
-        };
+    let vrx_rf = RfRef::Vrx {
+        ncos: slot_ncos,
+        slot: cfg.slot,
+        offset: offset.clone(),
+    };
+    let (tap, decode_task): (
+        Option<std::sync::Arc<dyn hl2::receiver::RawSampleTap>>,
+        Option<DecodeTask>,
+    ) = match cfg.mode {
+        VrxMode::Ft8 => {
+            let dec = shared();
+            let tap = std::sync::Arc::new(Ft8Tap::from_shared(dec.clone()))
+                as std::sync::Arc<dyn hl2::receiver::RawSampleTap>;
+            let task = spawn_ft8_decode(
+                dec,
+                fanout.clone(),
+                cfg.slot,
+                state,
+                Some(owner.clone()),
+                vrx_rf.clone(),
+                pskrep.clone(),
+            );
+            (Some(tap), Some(task))
+        }
+        VrxMode::Js8 => {
+            let dec = js8_shared();
+            let tap = std::sync::Arc::new(Js8Tap::from_shared(dec.clone()))
+                as std::sync::Arc<dyn hl2::receiver::RawSampleTap>;
+            let task = spawn_js8_decode(
+                dec,
+                fanout.clone(),
+                cfg.slot,
+                state,
+                Some(owner.clone()),
+                vrx_rf.clone(),
+                pskrep.clone(),
+            );
+            (Some(tap), Some(task))
+        }
+        VrxMode::Ft4 => {
+            let dec = ft4_shared();
+            let tap = std::sync::Arc::new(Ft4Tap::from_shared(dec.clone()))
+                as std::sync::Arc<dyn hl2::receiver::RawSampleTap>;
+            let task = spawn_ft4_decode(
+                dec,
+                fanout.clone(),
+                cfg.slot,
+                state,
+                Some(owner.clone()),
+                vrx_rf.clone(),
+                pskrep.clone(),
+            );
+            (Some(tap), Some(task))
+        }
+        VrxMode::Wspr => {
+            let dec = wspr_shared();
+            let tap = std::sync::Arc::new(WsprTap::from_shared(dec.clone()))
+                as std::sync::Arc<dyn hl2::receiver::RawSampleTap>;
+            let task = spawn_wspr_decode(
+                dec,
+                fanout.clone(),
+                cfg.slot,
+                state,
+                Some(owner.clone()),
+                vrx_rf.clone(),
+                pskrep.clone(),
+            );
+            (Some(tap), Some(task))
+        }
+        VrxMode::Fst4 => {
+            let dec = fst4_shared();
+            let tap = std::sync::Arc::new(Fst4Tap::from_shared(dec.clone()))
+                as std::sync::Arc<dyn hl2::receiver::RawSampleTap>;
+            let task = spawn_fst4_decode(
+                dec,
+                fanout.clone(),
+                cfg.slot,
+                state,
+                Some(owner.clone()),
+                vrx_rf.clone(),
+                pskrep.clone(),
+            );
+            (Some(tap), Some(task))
+        }
+        VrxMode::Q65 => {
+            let dec = q65_shared();
+            let tap = std::sync::Arc::new(Q65Tap::from_shared(dec.clone()))
+                as std::sync::Arc<dyn hl2::receiver::RawSampleTap>;
+            let task = spawn_q65_decode(
+                dec,
+                fanout.clone(),
+                cfg.slot,
+                state,
+                Some(owner.clone()),
+                vrx_rf.clone(),
+                pskrep.clone(),
+            );
+            (Some(tap), Some(task))
+        }
+        _ => (None, None),
+    };
     let rx_cfg = ReceiverConfig {
         mode,
         source_rate_hz,
@@ -2502,158 +2623,187 @@ async fn spawn_vrx(
         demod: Some(demod),
         retune_req,
         fanout: Some(fanout_task),
-        ft8: ft8_task,
-        js8: js8_task,
-        ft4: ft4_task,
+        decode: decode_task,
     })
 }
 
-/// Build an [`AutoTask`] for the given (slot, auto_mode, target_freq) by
-/// wiring a [`hl2::receiver::VirtualReceiver`] (reading the slot's
-/// [`hl2::receiver::BasebandRing`]) to a [`hl2::receiver::DropSink`], with
-/// the mode's decoder (FT8's wall-clock slot decoder / JS8's continuous
-/// decoder) attached as a [`hl2::receiver::RawSampleTap`], and spawning
-/// the matching decode thread from `spawn_ft8_decode` /
-/// `spawn_js8_decode` — reusing the existing decoder + broadcast + PSK
-/// paths exactly the way a [`VrxTask`] does, just without the `BufSink`
-/// + WebSocket fan-out.
-///
-/// The synthetic `VrxState` that is stamped onto decoded rows is
-/// *auto* — `muted: true` (so the UI can distinguish auto rows from
-/// live vrx rows by `vrx.muted`), `offset_hz = freq − nco_hz` (the
-/// NCO offset that produced the target), `mode = auto_mode`, `rate_hz =
-/// 12_000` (fixed by the FT8/JS8 decoders), and a bandwidth matching
-/// `hl2::receiver::Mode::default_bandwidth_hz()` for the auto mode.
-/// `gain_db` is `0.0` — the AGC + peak-normalisation in the decoders
-/// is what actually shapes the decode; the `gain_db` in `ReceiverConfig`
-/// only affects the audio the demod emits, which is dropped here, so
-/// keeping it at 0 is honest.
-async fn spawn_auto(
+/// Build one shared [`SlotAutoBank`] for `slot` using a single Overlap-Save
+/// [`FftChannelizer`] thread (one wideband `ImpulseBlanker` + one forward FFT
+/// per slot) feeding all in-window digital mode decoders (FT8, FT4, JS8, WSPR,
+/// FST4, Q65) at 12 kHz USB.
+#[allow(clippy::too_many_arguments)]
+fn spawn_slot_auto_bank(
     ring: std::sync::Arc<std::sync::Mutex<hl2::receiver::baseband_ring::BasebandRing>>,
     fanout: std::sync::Arc<Fanout>,
-    session: std::sync::Arc<Mutex<Option<Session>>>,
     slot: u8,
     nco_hz: u32,
-    freq_hz: u32,
-    auto_mode: AutoMode,
+    targets: &[(AutoMode, u32)],
     pskrep: crate::pskrep_hook::SharedPsk,
     speed_hz: std::sync::Arc<std::sync::atomic::AtomicU64>,
-) -> Result<AutoTask, String> {
-    // Initial rate; the demod thread follows later changes (`follow_speed`).
+) -> Result<SlotAutoBank, String> {
     let source_rate_hz = speed_hz.load(std::sync::atomic::Ordering::Relaxed) as u32;
-    // The concrete decoder + tap + spawner, keyed on the auto mode. Both
-    // arms end up at 12 kHz output via `Mode::{Ft8,Js8}`.
-    let (mode, tap, decode_task) = match auto_mode {
-        AutoMode::Ft8 => {
-            let dec = hl2::receiver::shared();
-            let tap: std::sync::Arc<dyn hl2::receiver::RawSampleTap> =
-                std::sync::Arc::new(Ft8Tap::from_shared(dec.clone()));
-            (
-                Mode::Ft8,
-                tap,
-                DecodeTaskOrNone::Ft8(spawn_ft8_decode(
-                    dec,
-                    fanout.clone(),
-                    session.clone(),
-                    slot,
-                    synthetic_vrx_state(slot, nco_hz, freq_hz, auto_mode),
-                    None,
-                    std::sync::Arc::new(std::sync::atomic::AtomicI32::new(
-                        freq_hz as i32 - nco_hz as i32,
-                    )),
-                    pskrep.clone(),
-                )),
-            )
-        }
-        AutoMode::Js8 => {
-            let dec = hl2::receiver::js8_shared();
-            let tap: std::sync::Arc<dyn hl2::receiver::RawSampleTap> =
-                std::sync::Arc::new(Js8Tap::from_shared(dec.clone()));
-            (
-                Mode::Js8,
-                tap,
-                DecodeTaskOrNone::Js8(spawn_js8_decode(
-                    dec,
-                    fanout.clone(),
-                    session.clone(),
-                    slot,
-                    synthetic_vrx_state(slot, nco_hz, freq_hz, auto_mode),
-                    None,
-                    std::sync::Arc::new(std::sync::atomic::AtomicI32::new(
-                        freq_hz as i32 - nco_hz as i32,
-                    )),
-                    pskrep.clone(),
-                )),
-            )
-        }
-        AutoMode::Ft4 => {
-            let dec = hl2::receiver::ft4_shared();
-            let tap: std::sync::Arc<dyn hl2::receiver::RawSampleTap> =
-                std::sync::Arc::new(Ft4Tap::from_shared(dec.clone()));
-            (
-                Mode::Ft4,
-                tap,
-                DecodeTaskOrNone::Ft4(spawn_ft4_decode(
-                    dec,
-                    fanout.clone(),
-                    session.clone(),
-                    slot,
-                    synthetic_vrx_state(slot, nco_hz, freq_hz, auto_mode),
-                    None,
-                    std::sync::Arc::new(std::sync::atomic::AtomicI32::new(
-                        freq_hz as i32 - nco_hz as i32,
-                    )),
-                    pskrep,
-                )),
-            )
-        }
-    };
+    let mut chan = FftChannelizer::new(source_rate_hz, true);
+    let group_delay = chan.group_delay_samples();
 
-    let rx_cfg = ReceiverConfig {
-        mode,
-        source_rate_hz,
-        // Same sign fix as `spawn_vrx`: "above-NCO" targets sit at
-        // **negative** baseband frequency per the firmware DDC, so
-        // `source_center_hz = −(target − nco)`. The old `freq_hz − nco_hz`
-        // (positive for above-NCO) was the non-zero-NCO FT8/JS8 bug.
-        source_center_hz: (nco_hz as i64 - freq_hz as i64) as f64,
-        bandwidth_hz: Some(mode.default_bandwidth_hz()),
-        audio: hl2::receiver::AudioConfig {
-            rate_hz: VRX_FT8_RATE_HZ,
-            gain_db: 0.0,
-        },
-        tap: Some(tap),
-    };
-    let rx = hl2::receiver::VirtualReceiver::new(rx_cfg, Box::new(DropSink::new()))
-        .map_err(|e| format!("auto vrx build failed: {e}"))?;
+    let mut specs: Vec<ChannelSpec> = Vec::with_capacity(targets.len());
+    let mut taps: Vec<std::sync::Arc<dyn hl2::receiver::RawSampleTap>> =
+        Vec::with_capacity(targets.len());
+    let mut entries: Vec<AutoEntry> = Vec::with_capacity(targets.len());
+
+    for (idx, &(auto_mode, freq_hz)) in targets.iter().enumerate() {
+        let vrx_state = synthetic_vrx_state(slot, nco_hz, freq_hz, auto_mode);
+        let rf = RfRef::Fixed {
+            dial_hz: freq_hz,
+            offset_hz: freq_hz as i32 - nco_hz as i32,
+        };
+        let (tap, decode): (std::sync::Arc<dyn hl2::receiver::RawSampleTap>, DecodeTask) =
+            match auto_mode {
+                AutoMode::Ft8 => {
+                    let dec = shared();
+                    dec.lock().unwrap().set_group_delay_samples(group_delay);
+                    let tap = std::sync::Arc::new(Ft8Tap::from_shared(dec.clone()));
+                    let task = spawn_ft8_decode(
+                        dec,
+                        fanout.clone(),
+                        slot,
+                        vrx_state,
+                        None,
+                        rf.clone(),
+                        pskrep.clone(),
+                    );
+                    (tap, task)
+                }
+                AutoMode::Js8 => {
+                    let dec = js8_shared();
+                    dec.lock().unwrap().set_group_delay_samples(group_delay);
+                    let tap = std::sync::Arc::new(Js8Tap::from_shared(dec.clone()));
+                    let task = spawn_js8_decode(
+                        dec,
+                        fanout.clone(),
+                        slot,
+                        vrx_state,
+                        None,
+                        rf.clone(),
+                        pskrep.clone(),
+                    );
+                    (tap, task)
+                }
+                AutoMode::Ft4 => {
+                    let dec = ft4_shared();
+                    dec.lock().unwrap().set_group_delay_samples(group_delay);
+                    let tap = std::sync::Arc::new(Ft4Tap::from_shared(dec.clone()));
+                    let task = spawn_ft4_decode(
+                        dec,
+                        fanout.clone(),
+                        slot,
+                        vrx_state,
+                        None,
+                        rf.clone(),
+                        pskrep.clone(),
+                    );
+                    (tap, task)
+                }
+                AutoMode::Wspr => {
+                    let dec = wspr_shared();
+                    dec.lock().unwrap().set_group_delay_samples(group_delay);
+                    let tap = std::sync::Arc::new(WsprTap::from_shared(dec.clone()));
+                    let task = spawn_wspr_decode(
+                        dec,
+                        fanout.clone(),
+                        slot,
+                        vrx_state,
+                        None,
+                        rf.clone(),
+                        pskrep.clone(),
+                    );
+                    (tap, task)
+                }
+                AutoMode::Fst4 => {
+                    let dec = fst4_shared();
+                    dec.lock().unwrap().set_group_delay_samples(group_delay);
+                    let tap = std::sync::Arc::new(Fst4Tap::from_shared(dec.clone()));
+                    let task = spawn_fst4_decode(
+                        dec,
+                        fanout.clone(),
+                        slot,
+                        vrx_state,
+                        None,
+                        rf.clone(),
+                        pskrep.clone(),
+                    );
+                    (tap, task)
+                }
+                AutoMode::Q65 => {
+                    let dec = q65_shared();
+                    dec.lock().unwrap().set_group_delay_samples(group_delay);
+                    let tap = std::sync::Arc::new(Q65Tap::from_shared(dec.clone()));
+                    let task = spawn_q65_decode(
+                        dec,
+                        fanout.clone(),
+                        slot,
+                        vrx_state,
+                        None,
+                        rf.clone(),
+                        pskrep.clone(),
+                    );
+                    (tap, task)
+                }
+            };
+        specs.push(ChannelSpec {
+            id: idx as u64,
+            rf_offset_hz: (freq_hz as i64 - nco_hz as i64) as f64,
+        });
+        taps.push(tap);
+        entries.push(AutoEntry {
+            mode: auto_mode,
+            freq_hz,
+            decode,
+        });
+    }
 
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if entries.is_empty() {
+        return Ok(SlotAutoBank {
+            entries,
+            stop,
+            channelizer: None,
+        });
+    }
+
+    chan.set_channels(&specs);
     let stop2 = stop.clone();
-    let ring2 = ring.clone();
-    let demod = std::thread::Builder::new()
-        .name(format!(
-            "auto-demod-rx{slot}-{}-{freq_hz}",
-            auto_mode.wire()
-        ))
+    let specs_clone = specs;
+    let channelizer = std::thread::Builder::new()
+        .name(format!("auto-chan-rx{slot}"))
         .spawn(move || {
-            let mut rx = rx;
-            let mut iq_buf: Vec<num_complex::Complex<f32>> = Vec::with_capacity(1024);
+            let mut chan = chan;
+            let mut iq_buf: Vec<num_complex::Complex<f32>> = Vec::with_capacity(4096);
             let mut cursor: u64 = 0;
             let mut bound_rate = source_rate_hz;
             loop {
                 if stop2.load(std::sync::atomic::Ordering::Relaxed) {
-                    let _ = rx.flush();
                     return;
                 }
-                follow_speed(&mut rx, &speed_hz, &mut bound_rate, "auto");
+                let want_rate = speed_hz.load(std::sync::atomic::Ordering::Relaxed) as u32;
+                if want_rate != bound_rate
+                    && want_rate >= hl2::receiver::CHAN_OUT_RATE_HZ
+                    && want_rate.is_multiple_of(hl2::receiver::CHAN_OUT_RATE_HZ)
+                {
+                    bound_rate = want_rate;
+                    chan = FftChannelizer::new(want_rate, true);
+                    chan.set_channels(&specs_clone);
+                    if std::env::var("HL2_DEBUG").is_ok() {
+                        eprintln!("[HUB] auto channelizer rx{slot} rebound to {want_rate} Hz");
+                    }
+                }
                 let got = {
-                    let mut g = ring2.lock().unwrap();
+                    let mut g = ring.lock().unwrap();
                     let base = g.base_seq();
                     if cursor < base {
                         cursor = base;
                         0
                     } else {
-                        g.peek(cursor, &mut iq_buf, 1024)
+                        g.peek(cursor, &mut iq_buf, 4096)
                     }
                 };
                 if got == 0 {
@@ -2661,38 +2811,20 @@ async fn spawn_auto(
                     continue;
                 }
                 cursor += got as u64;
-                if let Err(e) = rx.process(&iq_buf) {
-                    eprintln!("[HUB] auto demod err: {e}");
-                }
+                chan.process(&iq_buf, |id, audio| {
+                    if let Some(tap) = taps.get(id as usize) {
+                        tap.append(audio);
+                    }
+                });
             }
         })
-        .map_err(|e| format!("spawn auto demod thread: {e}"))?;
+        .map_err(|e| format!("spawn auto channelizer thread: {e}"))?;
 
-    let decode = match decode_task {
-        DecodeTaskOrNone::Ft8(t) => t,
-        DecodeTaskOrNone::Js8(t) => t,
-        DecodeTaskOrNone::Ft4(t) => t,
-    };
-
-    Ok(AutoTask {
-        mode: auto_mode,
-        freq_hz,
+    Ok(SlotAutoBank {
+        entries,
         stop,
-        demod: Some(demod),
-        decode,
+        channelizer: Some(channelizer),
     })
-}
-
-/// Helper enum to let `spawn_auto`'s single match arm bind to the right
-/// `spawn_*_decode` function without leaking a `Box<dyn>` through two
-/// branches (the concrete functions have different return types —
-/// both `DecodeTask`, but the *shared-decoder* arguments are
-/// `Ft8SharedDecoder` vs `Js8SharedDecoder`, so the arm body has to be
-/// typed inside the branch).
-enum DecodeTaskOrNone {
-    Ft8(DecodeTask),
-    Js8(DecodeTask),
-    Ft4(DecodeTask),
 }
 
 /// Run once per demod-loop iteration: if the hub's DDC rate changed, rebuild
@@ -2734,70 +2866,71 @@ fn synthetic_vrx_state(slot: u8, nco_hz: u32, freq_hz: u32, auto_mode: AutoMode)
     }
 }
 
-/// Spawn the wall-clock-aligned FT8 slot-decode **thread**: every ≤ 1 s it
-/// computes the most-recently-closed 15 s slot (`closed_slot_for(now_ms)`)
-/// and, if it has not already been decoded, runs the `mfsk-core` batch
-/// decode (the demod thread's critical section is bounded by
-/// `Ft8Tap::append` and never includes a decode). On success (≥ 1 row) it
-/// broadcasts a `WsEvent::Log`.
-///
-/// Same dedicated-standard-thread shape as the JS8 decode thread
-/// ([`spawn_js8_decode`]): all mode decodes live on their own thread with a
-/// generous stack, so none of them can starve (or overflow) a Rocket worker
-/// that is also delivering the WS fan-out. `AtomicBool` stop flag checked
-/// between 1 s ticks, `thread::join` on `VrxTask::stop`. `broadcast::Sender
-/// ::send` and the mutexes touched here are all std (non-blocking /
-/// bounded), so no runtime is needed on this thread.
-fn spawn_ft8_decode(
-    shared: hl2::receiver::SharedDecoder,
+/// Park until the next UTC slot boundary of `period_ms` has closed plus
+/// `margin_ms` (e.g. +180 ms so the trailing samples and channelizer group
+/// delay have arrived), checking `stop` every ≤ 150 ms so teardown stays prompt.
+/// Returns `Some(slot_ms)` (the closed slot anchor) or `None` if stopped.
+fn wait_for_slot_close(
+    period_ms: u64,
+    margin_ms: u64,
+    last_decoded_slot: u64,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Option<u64> {
+    loop {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let closed = (now_ms / period_ms) * period_ms;
+        if closed > last_decoded_slot && now_ms >= closed.saturating_add(margin_ms) {
+            return Some(closed);
+        }
+        let target_ms = if closed > last_decoded_slot {
+            closed.saturating_add(margin_ms)
+        } else {
+            closed.saturating_add(period_ms).saturating_add(margin_ms)
+        };
+        let wait_ms = target_ms.saturating_sub(now_ms).clamp(10, 150);
+        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+    }
+}
+
+/// Shared wall-clock-anchored slot-decode thread spawner used by every
+/// UTC-slotted digital mode (FT8, FT4, WSPR, FST4, Q65).
+#[allow(clippy::too_many_arguments)]
+fn spawn_slotted_decode<M, F>(
+    label: &'static str,
+    period_ms: u64,
     fanout: std::sync::Arc<Fanout>,
-    session: std::sync::Arc<Mutex<Option<Session>>>,
     vrx_slot: u8,
     vrx: VrxState,
     owner: Option<ClientId>,
-    offset: std::sync::Arc<std::sync::atomic::AtomicI32>,
+    rf: RfRef,
     pskrep: crate::pskrep_hook::SharedPsk,
-) -> DecodeTask {
+    mut decode_fn: F,
+) -> DecodeTask
+where
+    M: hl2_common::DecodedMessage,
+    F: FnMut(u64) -> Result<Vec<M>, Box<dyn std::error::Error + Send + Sync>> + Send + 'static,
+{
+    const SLOT_MARGIN_MS: u64 = 180;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop2 = stop.clone();
-    let slot_name = vrx_slot;
     let th = std::thread::Builder::new()
-        .name(format!("vrx-ft8-decode-rx{slot_name}"))
+        .name(format!("vrx-{label}-decode-rx{vrx_slot}"))
         .stack_size(MODE_DECODE_THREAD_STACK)
         .spawn(move || {
             let mut last_decoded_slot = 0u64;
-            let mut last_tick = std::time::Instant::now() - std::time::Duration::from_secs(1);
-            loop {
+            while let Some(slot) =
+                wait_for_slot_close(period_ms, SLOT_MARGIN_MS, last_decoded_slot, &stop2)
+            {
                 if stop2.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
                 }
-                // Park ~1 s between wall-clock checks (250 ms resolution so
-                // `stop` joins quickly — the worst-case join while parked is
-                // one 250 ms sleep + the top-of-loop check).
-                let now = std::time::Instant::now();
-                if now - last_tick < std::time::Duration::from_secs(1) {
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                    continue;
-                }
-                last_tick = now;
-
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                let slot = closed_slot_for(now_ms);
-                if slot == last_decoded_slot {
-                    continue;
-                }
-                // Defensive: if stop was set between the park and here (a
-                // teardown racing the 1 s tick), skip the burst. The burst
-                // (mfsk-core's `req.decode()`) is 1-3 s of CPU and cannot be
-                // interrupted cheaply, so catching stop *before* we enter it
-                // is the only cheap way to keep the join bounded.
-                if stop2.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
-                }
-                let res = decode_closed_slot(&shared, slot);
+                let res = decode_fn(slot);
                 if res.is_ok() {
                     last_decoded_slot = slot;
                 }
@@ -2805,34 +2938,157 @@ fn spawn_ft8_decode(
                     Ok(msgs) if !msgs.is_empty() => {
                         let n = msgs.len();
                         if std::env::var("HL2_DEBUG").is_ok() {
-                            eprintln!("[HUB] ft8 slot {slot} decoded {n} row(s)");
+                            eprintln!("[HUB] {label} slot {slot} decoded {n} row(s)");
                         }
                         let mut vrx = vrx;
-                        vrx.offset_hz = offset.load(std::sync::atomic::Ordering::Relaxed);
-                        let rf_hz = rf_for_vrx(&session, vrx_slot, vrx.offset_hz);
+                        vrx.offset_hz = rf.offset_hz();
+                        let rf_hz = rf.rf_hz();
                         let (log, spotted) = on_decodes(&msgs, vrx, rf_hz, &pskrep);
                         let _ = fanout.send(WsEvent::Log {
                             owner: owner.clone(),
                             log,
                         });
                         if spotted > 0 && std::env::var("HL2_DEBUG").is_ok() {
-                            eprintln!("[HUB] ft8 slot {slot}: {spotted} spot(s) queued");
+                            eprintln!("[HUB] {label} slot {slot}: {spotted} spot(s) queued");
                         }
                     }
-                    Ok(_) => {} // silence / no CRC-pass hit — no broadcast.
+                    Ok(_) => {}
                     Err(e) => {
                         if std::env::var("HL2_DEBUG").is_ok() {
-                            eprintln!("[HUB] ft8 decode err: {e}");
+                            eprintln!("[HUB] {label} decode err: {e}");
                         }
                     }
                 }
             }
         })
-        .expect("spawn ft8 decode thread");
+        .expect("spawn slotted decode thread");
     DecodeTask {
         stop,
         thread: Some(th),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_ft8_decode(
+    shared: hl2::receiver::SharedDecoder,
+    fanout: std::sync::Arc<Fanout>,
+    vrx_slot: u8,
+    vrx: VrxState,
+    owner: Option<ClientId>,
+    rf: RfRef,
+    pskrep: crate::pskrep_hook::SharedPsk,
+) -> DecodeTask {
+    spawn_slotted_decode(
+        "ft8",
+        hl2::receiver::FT8_SLOT_MS,
+        fanout,
+        vrx_slot,
+        vrx,
+        owner,
+        rf,
+        pskrep,
+        move |slot| decode_closed_slot(&shared, slot),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_ft4_decode(
+    shared: hl2::receiver::Ft4SharedDecoder,
+    fanout: std::sync::Arc<Fanout>,
+    vrx_slot: u8,
+    vrx: VrxState,
+    owner: Option<ClientId>,
+    rf: RfRef,
+    pskrep: crate::pskrep_hook::SharedPsk,
+) -> DecodeTask {
+    spawn_slotted_decode(
+        "ft4",
+        hl2::receiver::FT4_SLOT_MS,
+        fanout,
+        vrx_slot,
+        vrx,
+        owner,
+        rf,
+        pskrep,
+        move |slot| ft4_decode_closed_slot(&shared, slot),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_wspr_decode(
+    shared: hl2::receiver::WsprSharedDecoder,
+    fanout: std::sync::Arc<Fanout>,
+    vrx_slot: u8,
+    vrx: VrxState,
+    owner: Option<ClientId>,
+    rf: RfRef,
+    pskrep: crate::pskrep_hook::SharedPsk,
+) -> DecodeTask {
+    spawn_slotted_decode(
+        "wspr",
+        hl2::receiver::WSPR_SLOT_MS,
+        fanout,
+        vrx_slot,
+        vrx,
+        owner,
+        rf,
+        pskrep,
+        move |slot| wspr_decode_closed_slot(&shared, slot),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_fst4_decode(
+    shared: hl2::receiver::Fst4SharedDecoder,
+    fanout: std::sync::Arc<Fanout>,
+    vrx_slot: u8,
+    vrx: VrxState,
+    owner: Option<ClientId>,
+    rf: RfRef,
+    pskrep: crate::pskrep_hook::SharedPsk,
+) -> DecodeTask {
+    let period_ms = shared
+        .lock()
+        .map(|g| g.period().slot_ms())
+        .unwrap_or(Fst4Period::S60.slot_ms());
+    spawn_slotted_decode(
+        "fst4",
+        period_ms,
+        fanout,
+        vrx_slot,
+        vrx,
+        owner,
+        rf,
+        pskrep,
+        move |slot| fst4_decode_closed_slot(&shared, slot),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_q65_decode(
+    shared: hl2::receiver::Q65SharedDecoder,
+    fanout: std::sync::Arc<Fanout>,
+    vrx_slot: u8,
+    vrx: VrxState,
+    owner: Option<ClientId>,
+    rf: RfRef,
+    pskrep: crate::pskrep_hook::SharedPsk,
+) -> DecodeTask {
+    let period_ms = shared
+        .lock()
+        .map(|g| g.period().slot_ms())
+        .unwrap_or(Q65Period::S30.slot_ms());
+    spawn_slotted_decode(
+        "q65",
+        period_ms,
+        fanout,
+        vrx_slot,
+        vrx,
+        owner,
+        rf,
+        pskrep,
+        move |slot| q65_decode_closed_slot(&shared, slot),
+    )
 }
 
 /// The shared decode tail (all digital modes): build the mode-agnostic
@@ -2841,17 +3097,50 @@ fn spawn_ft8_decode(
 /// the PSK Reporter sink, and return the log (to broadcast) + the number of
 /// spots queued.
 ///
-/// `rf_hz` is the passband centre the rows were decoded against
-/// (`0` = untun­ed — no spots are posted). This is the *single* place the
-/// API branches on "was this spot-able" — everything mode-specific (the
-/// call/locator grammar, self-spot suppression) already lives inside each
-/// mode's `DecodedMessage::spot_fields` impl.
+/// Also monitors ensemble `dt_sec` across ≥ 4 simultaneous decodes to warn
+/// (throttled) if the host system clock has drifted > 0.6 s from UTC.
 fn on_decodes<T: hl2_common::DecodedMessage>(
     msgs: &[T],
     vrx: VrxState,
     rf_hz: u32,
     pskrep: &crate::pskrep_hook::SharedPsk,
 ) -> (hl2_common::DecodeLog, usize) {
+    if msgs.len() >= 4 {
+        let mut dts: Vec<f32> = msgs
+            .iter()
+            .map(|m| m.dt_sec())
+            .filter(|d| d.is_finite())
+            .collect();
+        if dts.len() >= 4 {
+            let mid = dts.len() / 2;
+            let (_, &mut median_dt, _) = dts.select_nth_unstable_by(mid, f32::total_cmp);
+            if median_dt.abs() > 0.6 {
+                static LAST_WARN_SEC: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let now_sec = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let prev = LAST_WARN_SEC.load(std::sync::atomic::Ordering::Relaxed);
+                if now_sec.saturating_sub(prev) >= 300
+                    && LAST_WARN_SEC
+                        .compare_exchange(
+                            prev,
+                            now_sec,
+                            std::sync::atomic::Ordering::Relaxed,
+                            std::sync::atomic::Ordering::Relaxed,
+                        )
+                        .is_ok()
+                {
+                    eprintln!(
+                        "[HUB] clock drift warning: {} median dt={median_dt:+.2}s across {} decodes (check NTP/chrony)",
+                        msgs[0].mode(),
+                        dts.len()
+                    );
+                }
+            }
+        }
+    }
     let log = hl2_common::DecodeLog {
         decodes: msgs.iter().map(|m| decode_row(m, vrx)).collect(),
     };
@@ -2865,24 +3154,6 @@ fn on_decodes<T: hl2_common::DecodedMessage>(
         }
     }
     (log, spotted)
-}
-
-/// The passband centre an vrx's rows were decoded against: the slot's NCO
-/// plus the receiver's own offset. `0` when the slot is untuned (the sink
-/// then posts no spots).
-fn rf_for_vrx(session: &std::sync::Arc<Mutex<Option<Session>>>, slot: u8, offset_hz: i32) -> u32 {
-    let tune_hz = match session.try_lock() {
-        Ok(g) => g
-            .as_ref()
-            .and_then(|s| s.tuning.get(&slot).copied())
-            .unwrap_or(0),
-        Err(_) => 0,
-    };
-    if tune_hz == 0 {
-        0
-    } else {
-        ((tune_hz as i64) + offset_hz as i64).max(0) as u32
-    }
 }
 
 /// Map one decoded message (any digital mode) to its wire
@@ -2899,102 +3170,6 @@ fn decode_row<T: hl2_common::DecodedMessage>(m: &T, vrx: VrxState) -> hl2_common
         snr_db: m.snr_db(),
         slot_ms: m.slot_ms(),
         vrx,
-    }
-}
-
-/// Spawn the wall-clock-aligned FT4 slot-decode **thread**: every ≤ 1 s it
-/// computes the most-recently-closed 7.5 s slot (`closed_slot_for(now_ms)`)
-/// and, if it has not already been decoded, runs the `mfsk-core` batch
-/// decode (the demod thread's critical section is bounded by
-/// `Ft4Tap::append` and never includes a decode). On success (≥ 1 row) it
-/// broadcasts a `WsEvent::Ft4Log`.
-///
-/// Same dedicated-standard-thread shape as the FT8/JS8 decode threads: all
-/// mode decodes live on their own thread with a generous stack, so none of
-/// them can starve (or overflow) a Rocket worker that is also delivering
-/// the WS fan-out. `AtomicBool` stop flag checked between 1 s ticks,
-/// `thread::join` on `VrxTask::stop`.
-fn spawn_ft4_decode(
-    shared: hl2::receiver::Ft4SharedDecoder,
-    fanout: std::sync::Arc<Fanout>,
-    session: std::sync::Arc<Mutex<Option<Session>>>,
-    vrx_slot: u8,
-    vrx: VrxState,
-    owner: Option<ClientId>,
-    offset: std::sync::Arc<std::sync::atomic::AtomicI32>,
-    pskrep: crate::pskrep_hook::SharedPsk,
-) -> DecodeTask {
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop2 = stop.clone();
-    let slot_name = vrx_slot;
-    let th = std::thread::Builder::new()
-        .name(format!("vrx-ft4-decode-rx{slot_name}"))
-        .stack_size(MODE_DECODE_THREAD_STACK)
-        .spawn(move || {
-            let mut last_decoded_slot = 0u64;
-            let mut last_tick = std::time::Instant::now() - std::time::Duration::from_secs(1);
-            loop {
-                if stop2.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
-                }
-                // Park ~1 s between wall-clock checks (250 ms resolution so
-                // `stop` joins quickly).
-                let now = std::time::Instant::now();
-                if now - last_tick < std::time::Duration::from_secs(1) {
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                    continue;
-                }
-                last_tick = now;
-
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                let slot = ft4_closed_slot_for(now_ms);
-                if slot == last_decoded_slot {
-                    continue;
-                }
-                // Defensive: skip the burst if stop was set since the park
-                // (see the FT8 loop for the full rationale) so the join stays
-                // bounded to one park slice, not one burst.
-                if stop2.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
-                }
-                let res = ft4_decode_closed_slot(&shared, slot);
-                if res.is_ok() {
-                    last_decoded_slot = slot;
-                }
-                match res {
-                    Ok(msgs) if !msgs.is_empty() => {
-                        let n = msgs.len();
-                        if std::env::var("HL2_DEBUG").is_ok() {
-                            eprintln!("[HUB] ft4 slot {slot} decoded {n} row(s)");
-                        }
-                        let mut vrx = vrx;
-                        vrx.offset_hz = offset.load(std::sync::atomic::Ordering::Relaxed);
-                        let rf_hz = rf_for_vrx(&session, vrx_slot, vrx.offset_hz);
-                        let (log, spotted) = on_decodes(&msgs, vrx, rf_hz, &pskrep);
-                        let _ = fanout.send(WsEvent::Log {
-                            owner: owner.clone(),
-                            log,
-                        });
-                        if spotted > 0 && std::env::var("HL2_DEBUG").is_ok() {
-                            eprintln!("[HUB] ft4 slot {slot}: {spotted} spot(s) queued");
-                        }
-                    }
-                    Ok(_) => {} // silence / no CRC-pass hit — no broadcast.
-                    Err(e) => {
-                        if std::env::var("HL2_DEBUG").is_ok() {
-                            eprintln!("[HUB] ft4 decode err: {e}");
-                        }
-                    }
-                }
-            }
-        })
-        .expect("spawn ft4 decode thread");
-    DecodeTask {
-        stop,
-        thread: Some(th),
     }
 }
 
@@ -3019,11 +3194,10 @@ fn spawn_ft4_decode(
 fn spawn_js8_decode(
     shared: Js8SharedDecoder,
     fanout: std::sync::Arc<Fanout>,
-    session: std::sync::Arc<Mutex<Option<Session>>>,
     vrx_slot: u8,
     vrx: VrxState,
     owner: Option<ClientId>,
-    offset: std::sync::Arc<std::sync::atomic::AtomicI32>,
+    rf: RfRef,
     pskrep: crate::pskrep_hook::SharedPsk,
 ) -> DecodeTask {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3066,8 +3240,8 @@ fn spawn_js8_decode(
                             eprintln!("[HUB] js8 step decoded {n} frame(s)");
                         }
                         let mut vrx = vrx;
-                        vrx.offset_hz = offset.load(std::sync::atomic::Ordering::Relaxed);
-                        let rf_hz = rf_for_vrx(&session, vrx_slot, vrx.offset_hz);
+                        vrx.offset_hz = rf.offset_hz();
+                        let rf_hz = rf.rf_hz();
                         let (log, spotted) = on_decodes(&msgs, vrx, rf_hz, &pskrep);
                         if spotted > 0 && std::env::var("HL2_DEBUG").is_ok() {
                             eprintln!("[HUB] js8: {spotted} spot(s) queued");
@@ -3113,9 +3287,21 @@ async fn run_spectral(
     mut ev_rx: mpsc::UnboundedReceiver<Hl2Event>,
     fanout: std::sync::Arc<Fanout>,
     demand: std::sync::Arc<std::sync::Mutex<[usize; SPECTRUM_SOURCES]>>,
+    ctrl: Hl2,
+    session: std::sync::Arc<Mutex<Option<Session>>>,
+    sample_fmt: hl2::protocol::data::SampleFormat,
 ) {
     use num_complex::Complex;
     let n_fft = cfg.accumulate_blocks * IQ_PAIRS_PER_BLOCK;
+
+    // Optional automatic LNA gain controller (opt-in via `HL2_AUTO_LNA=1`).
+    let mut auto_lna = std::env::var("HL2_AUTO_LNA")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .then(AutoLna::default);
+    let mut lna_check = tokio::time::interval(tokio::time::Duration::from_millis(500));
+    lna_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let started_at = std::time::Instant::now();
 
     // Hann window, applied as samples are accumulated.
     let window: Vec<f32> = (0..n_fft)
@@ -3176,12 +3362,17 @@ async fn run_spectral(
                     }
                 }
                 match ev {
-                    Hl2Event::Block(b) if want[0] > 0 => {
-                        for &v in &b.samples {
-                            push(&mut acc[0], v as f32 / 32768.0, 0.0);
+                    Hl2Event::Block(b) => {
+                        if let Some(al) = auto_lna.as_mut() {
+                            al.observe_wideband_peak(wideband_peak_dbfs(&b.samples, sample_fmt));
                         }
-                        if acc[0].len() >= n_fft {
-                            latest[0] = Some(std::sync::Arc::new(frame(&mut acc[0])));
+                        if want[0] > 0 {
+                            for &v in &b.samples {
+                                push(&mut acc[0], v as f32 / 32768.0, 0.0);
+                            }
+                            if acc[0].len() >= n_fft {
+                                latest[0] = Some(std::sync::Arc::new(frame(&mut acc[0])));
+                            }
                         }
                     }
                     Hl2Event::Baseband(bc) => {
@@ -3203,7 +3394,32 @@ async fn run_spectral(
                             eprintln!("[HUB] EP6 ack raddr=0x{raddr:02x} data=0x{data:08x}");
                         }
                     }
-                    _ => {}
+                }
+            }
+
+            _ = lna_check.tick(), if auto_lna.is_some() => {
+                if let Some(al) = auto_lna.as_mut() {
+                    let now_ms = started_at.elapsed().as_millis() as u64;
+                    let cur_lna = ctrl.lna_gain().await;
+                    let status = ctrl.status();
+                    if let Some(next_lna) = al.step(now_ms, cur_lna, &status) {
+                        if let Err(e) = ctrl.set_lna_gain(next_lna).await {
+                            eprintln!("[HUB] auto-lna set {next_lna} dB failed: {e}");
+                        } else {
+                            let mut guard = session.lock().await;
+                            if let Some(s) = guard.as_mut() {
+                                s.lna_gain_db = next_lna;
+                            }
+                            drop(guard);
+                            let _ = fanout.send(WsEvent::Changed);
+                            if std::env::var("HL2_DEBUG").is_ok() {
+                                eprintln!(
+                                    "[HUB] auto-lna {cur_lna:+} -> {next_lna:+} dB (overloads={})",
+                                    status.adc_overload_events
+                                );
+                            }
+                        }
+                    }
                 }
             }
 
@@ -3345,5 +3561,54 @@ mod nco_tests {
         // Out-of-range slots clamp instead of indexing out of bounds.
         assert_eq!(src_key(&SpectrumSource::Ep6 { slot: 9 }), 4);
         assert_eq!(src_key(&SpectrumSource::Ep6 { slot: 0 }), 1);
+    }
+}
+
+#[cfg(test)]
+mod auto_target_tests {
+    use super::*;
+
+    #[test]
+    fn edge_channels_are_not_selected() {
+        // NCO 14.000 @ 192k: WSPR 14.0956's passband (to 14.0991) is past
+        // +0.45·fs = 86.4 kHz and would alias; FT8 14.074 / JS8 14.078 fit.
+        let t = auto_targets(14_000_000, 192_000);
+        assert!(t.contains(&(AutoMode::Ft8, 14_074_000)));
+        assert!(t.contains(&(AutoMode::Js8, 14_078_000)));
+        assert!(!t.iter().any(|&(_, f)| f == 14_095_600), "{t:?}");
+        // At 384k the same dial is well inside the window.
+        assert!(auto_targets(14_000_000, 384_000).contains(&(AutoMode::Wspr, 14_095_600)));
+    }
+
+    #[test]
+    fn passband_must_clear_the_upper_edge() {
+        let usable = (192_000.0 * AUTO_EDGE_FRAC) as u32; // 86.4 kHz
+        let nco = 7_000_000;
+        assert!(auto_target_fits(nco, 192_000, nco + usable - 3_500));
+        assert!(!auto_target_fits(nco, 192_000, nco + usable - 3_499));
+        assert!(auto_target_fits(nco, 192_000, nco - usable));
+        assert!(!auto_target_fits(nco, 192_000, nco - usable - 1));
+    }
+
+    #[test]
+    fn fixed_rf_ignores_later_retunes() {
+        let ncos = std::sync::Arc::new(SlotNcos::default());
+        ncos.set(2, 14_000_000);
+        let auto = RfRef::Fixed {
+            dial_hz: 14_074_000,
+            offset_hz: 74_000,
+        };
+        let vrx = RfRef::Vrx {
+            ncos: ncos.clone(),
+            slot: 2,
+            offset: std::sync::Arc::new(std::sync::atomic::AtomicI32::new(74_000)),
+        };
+        assert_eq!(auto.rf_hz(), 14_074_000);
+        assert_eq!(vrx.rf_hz(), 14_074_000);
+        ncos.set(2, 14_050_000); // slot retuned
+        assert_eq!(auto.rf_hz(), 14_074_000);
+        assert_eq!(vrx.rf_hz(), 14_124_000);
+        ncos.clear();
+        assert_eq!(vrx.rf_hz(), 0, "untuned slot posts no spots");
     }
 }
