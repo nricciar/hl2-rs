@@ -303,6 +303,7 @@ pub fn parse_chunk_command(chunk: &[u8; CHUNK_SIZE]) -> Option<CommandData> {
 ///        (C2[7:1]=OC1..OC7, bit 0 reserved; LSB-first `oc_bits` bit 0 = relay 1)
 ///   C3 = 0x00
 ///   C4 = 0x04 (duplex) | ((n_recv-1) << 3) — `output_buffer[C4]=0x04 | nreceivers<<3`
+///        (the count field is C4[6:3], four bits)
 ///
 /// The reference comment — *"CONFIG_BOTH seems to be critical to getting
 /// ozy to respond"* — is why the baseline must ride in the
@@ -318,7 +319,7 @@ pub fn build_baseline_chunk(c1_speed_bits: u8, oc_bits: u8, n_recv: u8) -> [u8; 
     chunk[4] = C1_CONFIG_BOTH | (c1_speed_bits & C1_SPEED_MASK);
     chunk[5] = (oc_bits & 0x7F) << 1; // C2: [7:1]=OC1..OC7, [0]=reserved
     chunk[6] = 0x00; // C3
-    chunk[7] = 0x04 | (((n_recv.saturating_sub(1)) & 0x07) << 3); // C4: duplex + receivers
+    chunk[7] = 0x04 | (((n_recv.saturating_sub(1)) & 0x0F) << 3); // C4: duplex + receivers [6:3]
     chunk
 }
 
@@ -359,15 +360,16 @@ pub fn build_cc_frame(
     buf
 }
 
-/// The 512-byte register-write chunk for an RX NCO: `C0 = (0x01 + slot) << 1`,
-/// `C1..C4` = frequency (Hz, big-endian). See [`build_nco_packet`].
+/// The 512-byte register-write chunk for an RX NCO: `C0 = nco_addr(slot) << 1`,
+/// `C1..C4` = frequency (Hz, big-endian). See [`build_nco_packet`]. Panics on a
+/// slot past RX12 (see [`crate::protocol::nco_addr`]).
 pub fn build_nco_chunk(slot: u8, freq_hz: u32) -> [u8; CHUNK_SIZE] {
     let freq_bytes = freq_hz.to_be_bytes();
     let mut chunk = [0u8; CHUNK_SIZE];
     chunk[0] = C_SYNC;
     chunk[1] = C_SYNC;
     chunk[2] = C_SYNC;
-    chunk[3] = (0x01 + slot) << 1;
+    chunk[3] = crate::protocol::nco_addr(slot) << 1;
     chunk[4..8].copy_from_slice(&freq_bytes);
     chunk
 }
@@ -407,12 +409,11 @@ pub fn build_start_stop_frame(seq: u32, start: bool) -> [u8; START_REQUEST_SIZE]
 /// receiver slot.
 ///
 /// `slot` is 1-based (RX1 = 1) and maps to the memory-map NCO register
-/// (PROTOCOL.md §7: `0x02`=RX1, `0x03`=RX2, …). Since C0 encodes the address
-/// left-shifted (`C0 = ADDR << 1`), the byte is:
+/// (PROTOCOL.md §7: `0x02`=RX1 … `0x08`=RX7, then `0x12`=RX8 … `0x16`=RX12;
+/// see [`crate::protocol::nco_addr`]). C0 carries the address left-shifted
+/// (`C0 = ADDR << 1`):
 ///
-///   `C0 = (0x01 + slot) << 1`
-///
-///   RX1 (slot=1) → 0x04, RX2 (slot=2) → 0x06, RX3 (slot=3) → 0x08, …
+///   RX1 → 0x04, RX2 → 0x06, … RX7 → 0x10, RX8 → 0x24, … RX12 → 0x2C
 ///
 /// This matches the reference (`output_buffer[C0]=0x04+(current_rx*2)` with a
 /// 0-based `current_rx`, so RX1 → 0x04).
@@ -752,6 +753,11 @@ mod tests {
         assert_eq!(pkt[15], 0x04 | (1 << 3)); // 0x0C
         let pkt = build_keepalive_packet(0, C1_SPEED_192K, 0x00, 5);
         assert_eq!(pkt[15], 0x04 | (4 << 3)); // 0x24
+        // The field is four bits: 9 and up must not wrap back to 1.
+        let pkt = build_keepalive_packet(0, C1_SPEED_192K, 0x00, 9);
+        assert_eq!(pkt[15], 0x04 | (8 << 3)); // 0x44
+        let pkt = build_keepalive_packet(0, C1_SPEED_192K, 0x00, 12);
+        assert_eq!(pkt[15], 0x04 | (11 << 3)); // 0x5C
     }
 
     #[test]
@@ -834,8 +840,8 @@ mod tests {
 
     #[test]
     fn build_nco_packet_slot_to_c0_table() {
-        // Lock the full RX1..RX7 → C0 table against PROTOCOL.md §7
-        // (0x02..0x08) → (0x04,0x06,0x08,…).
+        // Lock the full RX1..RX12 → C0 table against PROTOCOL.md §7:
+        // 0x02..0x08, then a jump to 0x12..0x16 (0x09 is TX drive / PA).
         for (slot, expected_c0) in [
             (1u8, 0x04u8), // RX1
             (2, 0x06),     // RX2
@@ -844,11 +850,46 @@ mod tests {
             (5, 0x0C),     // RX5
             (6, 0x0E),     // RX6
             (7, 0x10),     // RX7
+            (8, 0x24),     // RX8
+            (9, 0x26),     // RX9
+            (10, 0x28),    // RX10
+            (11, 0x2A),    // RX11
+            (12, 0x2C),    // RX12
         ] {
             let pkt = build_nco_packet(0, slot, 7_074_000, C1_SPEED_192K, 0x00, 1);
             let c2 = 8 + CHUNK_SIZE;
             assert_eq!(pkt[3], ENDPOINT_CONTROL, "slot {slot}");
             assert_eq!(pkt[c2 + 3], expected_c0, "slot {slot} → C0");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "no NCO register")]
+    fn nco_chunk_refuses_slot_past_rx12() {
+        build_nco_chunk(13, 7_074_000);
+    }
+
+    #[test]
+    fn baseband_chunk_n12_deinterleaves_every_receiver() {
+        // 12 receivers: 74-byte records, 6 whole ones per chunk, 60 bytes pad.
+        let mut chunk = [0u8; CHUNK_SIZE];
+        chunk[..3].fill(C_SYNC);
+        for r in 0..6 {
+            for rx in 0..12 {
+                let o = BASEBAND_HEADER_OFFSET + r * 74 + rx * 6;
+                put_24be(&mut chunk, o, (rx as i32 + 1) * 1000 + r as i32);
+                put_24be(&mut chunk, o + 3, -(rx as i32 + 1));
+            }
+        }
+        let bc = parse_baseband_chunk(&chunk, 12).unwrap();
+        assert_eq!(bc.rx_count(), 12);
+        for (rx, iq) in bc.per_rx.iter().enumerate() {
+            assert_eq!(iq.len(), 6);
+            for (r, c) in iq.iter().enumerate() {
+                let want = ((rx + 1) * 1000 + r) as f32 / 8_388_607.0;
+                assert!((c.re - want).abs() < 1e-7, "rx {rx} rec {r}");
+                assert!((c.im + (rx + 1) as f32 / 8_388_607.0).abs() < 1e-7);
+            }
         }
     }
 

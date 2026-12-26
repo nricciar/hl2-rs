@@ -372,6 +372,10 @@ struct Shared {
     lna: RefCell<i8>,
     /// Per-receiver DDC rate (Hz), mirrored from `SharedState.speed_hz`.
     speed_hz: RefCell<u32>,
+    /// Receivers the viewed radio has (`SharedState.rx_count`, `0` = unknown)
+    /// and the DDC rates its gateware can run at.
+    rx_count: RefCell<u8>,
+    speeds_hz: RefCell<Vec<u32>>,
     /// Board temperature (°C), mirrored from `SharedState`.
     temperature_c: RefCell<Option<f32>>,
     /// ADC overload events this radio session (`SharedState`), and the count
@@ -501,6 +505,8 @@ impl Shared {
             tuning: RefCell::new(std::collections::BTreeMap::new()),
             lna: RefCell::new(6),
             speed_hz: RefCell::new(hl2_common::SharedState::DEFAULT_SPEED_HZ),
+            rx_count: RefCell::new(0),
+            speeds_hz: RefCell::new(hl2_common::SharedState::new(0).speeds_hz),
             temperature_c: RefCell::new(None),
             adc_overload_events: RefCell::new(0),
             clip_base: RefCell::new(0),
@@ -660,6 +666,8 @@ impl Shared {
 
             *sh.lna.borrow_mut() = resp.state.lna_gain_db;
             *sh.speed_hz.borrow_mut() = resp.state.speed_hz;
+            *sh.rx_count.borrow_mut() = resp.state.rx_count;
+            *sh.speeds_hz.borrow_mut() = resp.state.speeds_hz.clone();
             *sh.temperature_c.borrow_mut() = resp.state.temperature_c;
             let events = resp.state.adc_overload_events;
             if events < *sh.clip_base.borrow() {
@@ -700,6 +708,16 @@ impl Shared {
                 if let Some(slot) = next_source {
                     *sh.vrx_slot.borrow_mut() = slot;
                 }
+            }
+            // This connection may still be on a tab the radio doesn't have
+            // (it was on RX9 of a 12-receiver radio, say): go to RX1.
+            let tabs = sh.rx_tabs();
+            if *sh.vrx_slot.borrow() > tabs {
+                *sh.vrx_slot.borrow_mut() = 1;
+            }
+            if next_source.is_some_and(|slot| slot > tabs) {
+                *sh.spectrum_source.borrow_mut() = Some(1);
+                Shared::send_spectrum_source(sh, Some(1));
             }
             *sh.spectrum_center_hz.borrow_mut() = resp.state.spectrum_center_hz;
             *sh.spectrum_span_hz.borrow_mut() = resp.state.spectrum_span_hz;
@@ -751,7 +769,7 @@ impl Shared {
             // user already chose. Only ever set here, never unset: an NCO
             // move briefly drops the slot's decoders from the state while
             // the server rebuilds them.
-            for slot in 1..=Self::RX_SLOTS as u8 {
+            for slot in 1..=sh.rx_tabs() {
                 if sh.auto_on(slot) {
                     sh.tune_nco.borrow_mut().entry(slot).or_insert(false);
                 }
@@ -1276,8 +1294,25 @@ impl Shared {
         }
     }
 
-    /// Number of RX slots the UI can drive (1..=4). Matched to the tab row.
-    const RX_SLOTS: usize = 4;
+    /// Receiver tabs to show: as many as the viewed radio has, or the stock
+    /// gateware's 4 while that is unknown.
+    fn rx_tabs(&self) -> u8 {
+        match *self.rx_count.borrow() {
+            0 => 4,
+            n => n,
+        }
+    }
+
+    /// The DDC rate the settings dialog shows: the configured one, or what
+    /// Start will use instead if this radio's gateware lacks it.
+    fn shown_speed_hz(&self) -> u32 {
+        let want = self.view_cfg().speed_hz;
+        let speeds = self.speeds_hz.borrow();
+        let under = speeds.iter().copied().filter(|&s| s <= want).max();
+        under
+            .or_else(|| speeds.iter().copied().min())
+            .unwrap_or(want)
+    }
 
     /// The user's desired config for `slot`, seeding it on first access.
     ///
@@ -1411,7 +1446,7 @@ impl Shared {
     /// stop, tab switch, tune, mode / BW / gain edit, mute toggle, or a fresh
     /// `SharedState` from the server.
     fn reconcile_vrx(&self) {
-        for slot in 1..=Self::RX_SLOTS as u8 {
+        for slot in 1..=self.rx_tabs() {
             let desired = self.desired_vrx(slot);
             // Read the actual server state for this slot *before* deciding,
             // so we don't hold a `Ref` across the command-sending below.
@@ -2099,10 +2134,19 @@ fn radio_settings(sh: Rc<Shared>, speed_sel: NodeRef, dialog_ref: NodeRef) -> Ht
                                     Shared::edit_cfg(&sh_speed, |c| c.speed_hz = v);
                                 }
                             })}>
-                            <option value="48000">{"48 kHz"}</option>
-                            <option value="96000">{"96 kHz"}</option>
-                            <option value="192000">{"192 kHz"}</option>
-                            <option value="384000">{"384 kHz"}</option>
+                            {for [48_000u32, 96_000, 192_000, 384_000].iter().map(|hz| {
+                                let has = sh.speeds_hz.borrow().contains(hz);
+                                let khz = hz / 1000;
+                                html! {
+                                    <option value={hz.to_string()} disabled={!has}>
+                                        {if has {
+                                            format!("{khz} kHz")
+                                        } else {
+                                            format!("{khz} kHz (not in this gateware)")
+                                        }}
+                                    </option>
+                                }
+                            })}
                         </select>
                     </div>
                 </section>
@@ -2532,7 +2576,7 @@ pub fn app() -> Html {
         let mode_sel = mode_sel.clone();
         let sh = sh.clone();
         use_effect(move || {
-            sync_select(&speed_sel, &sh.view_cfg().speed_hz.to_string());
+            sync_select(&speed_sel, &sh.shown_speed_hz().to_string());
             let slot = *sh.vrx_slot.borrow();
             sync_select(&mode_sel, sh.cfg_for(slot).mode.as_str());
         });
@@ -3081,7 +3125,7 @@ pub fn app() -> Html {
                 </div>
 
                 <ul class="nav nav-tabs">
-                      {(1..=4u8).map(|n| {
+                      {(1..=sh.rx_tabs()).map(|n| {
                           let active = *sh21.spectrum_source.borrow() == Some(n);
                           let shc = sh.clone();
                           html! {
@@ -3166,7 +3210,7 @@ pub fn app() -> Html {
                            // EP4 has no virtual receiver / audio, so the
                            // mode / BW / gain / volume controls don't apply and
                            // are disabled for this tab (they still work on the
-                           // RX1–4 tabs).
+                           // RX tabs).
                            <div class={if ep4_active { "cfg-row cfg-disabled" } else { "cfg-row" }}>
                       <div class="cfg-block">
                           <select

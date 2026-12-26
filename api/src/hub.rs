@@ -67,8 +67,8 @@ fn auto_to_vrx_mode(m: AutoMode) -> VrxMode {
 pub type ClientId = std::sync::Arc<str>;
 
 /// Number of spectrum sources a radio can compute: index 0 = EP4 wideband,
-/// 1..=4 = EP6 RX1..RX4 (see [`src_key`]).
-pub const SPECTRUM_SOURCES: usize = 5;
+/// 1..=12 = EP6 RX1..RX12 (see [`src_key`]).
+pub const SPECTRUM_SOURCES: usize = 1 + hl2::protocol::MAX_RX as usize;
 
 /// Index of a spectrum source in a radio's demand table / frame tags.
 pub fn src_key(src: &SpectrumSource) -> usize {
@@ -295,7 +295,7 @@ struct DecodeTask {
 /// Per-slot NCO (Hz, `0` = untuned), mirrored from `Session::tuning` so the
 /// decode threads can stamp spots without taking the session lock.
 #[derive(Debug, Default)]
-struct SlotNcos([std::sync::atomic::AtomicU32; 9]);
+struct SlotNcos([std::sync::atomic::AtomicU32; 1 + hl2::protocol::MAX_RX as usize]);
 
 impl SlotNcos {
     fn get(&self, slot: u8) -> u32 {
@@ -529,6 +529,7 @@ impl Session {
         SharedState {
             started: self.started,
             rx_count: self.rx_count,
+            speeds_hz: self.ctrl.supported_speeds_hz().to_vec(),
             tuning: self.tuning.clone(),
             sample_format: self.sample_format,
             adc_sample_rate_hz: 76_800_000,
@@ -912,6 +913,16 @@ impl Radio {
             ),
             None => (idle_state(rev, src, speed_hz), None),
         };
+        drop(guard);
+        if !st.started {
+            // Not running: go by the latest discovery (the gateware may have
+            // changed since the last session).
+            let devs = self.last_devices.lock().await;
+            if let Some(d) = devs.iter().find(|d| device_ip(d) == self.addr) {
+                st.rx_count = d.rx_count.min(hl2::protocol::MAX_RX);
+                st.speeds_hz = device_speeds_hz(d).to_vec();
+            }
+        }
         st.filter_bank = *self.filter_bank.lock().unwrap();
         st.radio = Some(self.addr.to_string());
         (st, ctrl)
@@ -1049,7 +1060,7 @@ impl Radio {
         if let Some(cfg) = config {
             let bits = hl2::protocol::speed_bits_for_khz(cfg.speed_hz / 1000);
             self.speed_hz.store(
-                hz_for_speed_bits(bits) as u64,
+                hl2::protocol::hz_for_speed_bits(bits) as u64,
                 std::sync::atomic::Ordering::Relaxed,
             );
             *self.filter_bank.lock().unwrap() = cfg.filter_bank;
@@ -1061,6 +1072,10 @@ impl Radio {
         let speed_hz = self.speed_hz.load(std::sync::atomic::Ordering::Relaxed) as u32;
         match Hl2::start_with_speed(addr, speed_hz).await {
             Ok((ctrl, ev_rx, info)) => {
+                // The gateware may lack the wanted rate; everything downstream
+                // must follow the one actually streaming.
+                self.speed_hz
+                    .store(info.speed_hz as u64, std::sync::atomic::Ordering::Relaxed);
                 let sample_format = match info.sample_format {
                     hl2::protocol::data::SampleFormat::Sample12 => SampleFormat::Sample12,
                     hl2::protocol::data::SampleFormat::Sample16 => SampleFormat::Sample16,
@@ -1073,6 +1088,7 @@ impl Radio {
                     &last_dev,
                     info.rx_count,
                     sample_format == SampleFormat::Sample16,
+                    info.gateware,
                 );
                 {
                     let mut lg = self.last_devices.lock().await;
@@ -1900,7 +1916,15 @@ impl Radio {
     /// While stopped the rate is just stored for the next Start.
     async fn set_speed_cmd(&self, id: u64, req_hz: u32) -> ServerResponse {
         let bits = hl2::protocol::speed_bits_for_khz(req_hz / 1000);
-        let speed_hz = hz_for_speed_bits(bits);
+        let speed_hz = hl2::protocol::hz_for_speed_bits(bits);
+        let (state0, _) = self.snapshot().await;
+        if !state0.speeds_hz.contains(&speed_hz) {
+            return ServerResponse::err(
+                id,
+                &state0,
+                format!("this radio's gateware has no {} kHz mode", speed_hz / 1000),
+            );
+        }
         // A narrower window must still hold every receiver and auto target.
         let half = (speed_hz / 2) as i64;
         let blocked: Option<u8> = {
@@ -1934,14 +1958,16 @@ impl Radio {
         // up on its next (≤ 40 ms) keepalive.
         let prev = {
             let guard = self.session.lock().await;
-            let prev = self
-                .speed_hz
-                .swap(speed_hz as u64, std::sync::atomic::Ordering::Relaxed)
-                as u32;
-            if let Some(s) = guard.as_ref() {
-                s.ctrl.set_speed(speed_hz).await;
+            // A stopped session's radio may since have other gateware; the
+            // rate is checked again at the next Start.
+            if let Some(s) = guard.as_ref().filter(|s| s.started) {
+                if let Err(e) = s.ctrl.set_speed(speed_hz).await {
+                    drop(guard);
+                    return ServerResponse::err(id, &state0, e.to_string());
+                }
             }
-            prev
+            self.speed_hz
+                .swap(speed_hz as u64, std::sync::atomic::Ordering::Relaxed) as u32
         };
 
         if prev != speed_hz {
@@ -2056,6 +2082,7 @@ fn session_device(
     last: &[DiscoveryInfo],
     rx_count: usize,
     sample_16bit: bool,
+    gateware: Option<(u8, u8)>,
 ) -> DiscoveryInfo {
     // Try to find the matching entry in the last discover result by IP.
     let ip_bytes = if let std::net::IpAddr::V4(v4) = addr {
@@ -2067,8 +2094,8 @@ fn session_device(
     if let Some(existing) = last.iter().find(|d| d.ip == ip_bytes.as_slice()) {
         return DiscoveryInfo {
             mac: existing.mac,
-            gateware_major: existing.gateware_major,
-            gateware_minor: existing.gateware_minor,
+            gateware_major: gateware.map_or(existing.gateware_major, |g| g.0),
+            gateware_minor: gateware.map_or(existing.gateware_minor, |g| g.1),
             board_id: existing.board_id,
             rx_count: rx_count as u8,
             is_sending: true,
@@ -2080,8 +2107,8 @@ fn session_device(
     }
     DiscoveryInfo {
         mac: [0u8; 6],
-        gateware_major: 0,
-        gateware_minor: 0,
+        gateware_major: gateware.map_or(0, |g| g.0),
+        gateware_minor: gateware.map_or(0, |g| g.1),
         board_id: hl2::protocol::BOARD_ID_HL2,
         rx_count: rx_count as u8,
         is_sending: true,
@@ -2306,14 +2333,9 @@ fn device_ip(d: &DiscoveryInfo) -> IpAddr {
     IpAddr::V4(std::net::Ipv4Addr::from(d.ip))
 }
 
-/// Reverse of `hl2::protocol::speed_bits_for_khz`: C1 SPEED bits → Hz.
-fn hz_for_speed_bits(bits: u8) -> u32 {
-    match bits & hl2::protocol::C1_SPEED_MASK {
-        hl2::protocol::C1_SPEED_48K => 48_000,
-        hl2::protocol::C1_SPEED_96K => 96_000,
-        hl2::protocol::C1_SPEED_192K => 192_000,
-        _ => 384_000,
-    }
+/// The per-receiver DDC rates a discovered device's gateware has.
+fn device_speeds_hz(d: &DiscoveryInfo) -> &'static [u32] {
+    hl2::protocol::discovery::supported_speeds_hz(d.gateware_major, d.gateware_minor, d.rx_count)
 }
 
 /// Audio sample rate (Hz) the virtual receiver outputs for SSB voice.
@@ -3427,6 +3449,31 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn stopped_radio_reports_its_receivers_and_rates() {
+        let ip = IpAddr::from([10, 0, 0, 7]);
+        let mut d = dev(7, false);
+        (d.gateware_major, d.gateware_minor, d.rx_count) = (75, 24, 12);
+        let radio = Radio::new(
+            HubConfig::default(),
+            ip,
+            std::sync::Arc::new(Mutex::new(vec![d])),
+            Default::default(),
+            std::sync::Arc::new(std::sync::Mutex::new(crate::pskrep_hook::Pskrep::from_env())),
+        );
+        let (st, _) = radio.snapshot().await;
+        assert_eq!(st.rx_count, 12);
+        assert_eq!(st.speeds_hz, [48_000, 96_000, 192_000]);
+
+        // 384k is refused and leaves the rate alone; 96k is taken.
+        let r = radio.set_speed_cmd(1, 384_000).await;
+        assert!(r.error.is_some_and(|e| e.contains("384 kHz")));
+        assert_eq!(r.state.speed_hz, SharedState::DEFAULT_SPEED_HZ);
+        let r = radio.set_speed_cmd(2, 96_000).await;
+        assert!(r.error.is_none());
+        assert_eq!(r.state.speed_hz, 96_000);
+    }
+
     #[test]
     fn merge_marks_every_started_radio_in_service() {
         // .2 was started earlier (stale `in_service` in the discovery cache)
@@ -3490,12 +3537,28 @@ mod nco_tests {
     }
 
     #[test]
+    fn slot_ncos_hold_every_receiver() {
+        // A slot without an entry reads 0 = untuned, and its decodes are then
+        // never spotted.
+        let ncos = SlotNcos::default();
+        for slot in 1..=12u8 {
+            ncos.set(slot, 1_000_000 * slot as u32);
+        }
+        for slot in 1..=12u8 {
+            assert_eq!(ncos.get(slot), 1_000_000 * slot as u32, "RX{slot}");
+        }
+    }
+
+    #[test]
     fn spectrum_source_keys() {
         assert_eq!(src_key(&SpectrumSource::Ep4), 0);
         assert_eq!(src_key(&SpectrumSource::Ep6 { slot: 1 }), 1);
-        assert_eq!(src_key(&SpectrumSource::Ep6 { slot: 4 }), 4);
+        // Every receiver has a key of its own, all the way to RX12.
+        for slot in 1..=12u8 {
+            assert_eq!(src_key(&SpectrumSource::Ep6 { slot }), slot as usize);
+        }
         // Out-of-range slots clamp instead of indexing out of bounds.
-        assert_eq!(src_key(&SpectrumSource::Ep6 { slot: 9 }), 4);
+        assert_eq!(src_key(&SpectrumSource::Ep6 { slot: 13 }), 12);
         assert_eq!(src_key(&SpectrumSource::Ep6 { slot: 0 }), 1);
     }
 }

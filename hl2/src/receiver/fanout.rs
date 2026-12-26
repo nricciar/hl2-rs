@@ -2,7 +2,7 @@
 //!
 //! The EP6 baseband stream is a *single* interleaved I/Q payload in which each
 //! record carries **N** 24-bit I/Q pairs followed by a mic sample. `N` is the
-//! C4[5:3] receiver-count field the host writes, and — as in every openHPSDR
+//! C4[6:3] receiver-count field the host writes, and — as in every openHPSDR
 //! protocol-1 gateware — it enables the **contiguous** DDCs RX1…RXN. There is
 //! no notion of a sparse active set on the wire: with RX1 and RX3 tuned, the
 //! host must ask for `N = 3` and the stream carries RX1, RX2, RX3 (RX2 is

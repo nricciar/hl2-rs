@@ -71,7 +71,12 @@ pub struct SlotTuning {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SharedState {
     pub started: bool,
+    /// Receivers (RX slots) this radio has; `0` = not known yet.
     pub rx_count: u8,
+    /// Per-receiver DDC rates (Hz, ascending) this radio's gateware has, i.e.
+    /// what `SetSpeed` accepts.
+    #[serde(default = "SharedState::all_speeds_hz")]
+    pub speeds_hz: Vec<u32>,
     /// Currently set NCO frequency per slot. Missing slot = not set.
     pub tuning: BTreeMap<u8, u32>,
     pub sample_format: SampleFormat,
@@ -194,10 +199,15 @@ impl SharedState {
         Self::DEFAULT_SPEED_HZ
     }
 
+    fn all_speeds_hz() -> Vec<u32> {
+        [48_000, 96_000, 192_000, 384_000].to_vec()
+    }
+
     pub fn new(rx_count: u8) -> Self {
         Self {
             started: false,
             rx_count,
+            speeds_hz: Self::all_speeds_hz(),
             tuning: BTreeMap::new(),
             sample_format: SampleFormat::Sample16,
             adc_sample_rate_hz: 76_800_000,

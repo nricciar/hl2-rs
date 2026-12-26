@@ -28,6 +28,7 @@ Hermes Lite 2 SDR client implemented in Rust. Project is a work in progress with
 * Q65 - mfsk-core provided q65 decoder
 * WSPR - mfsk-core provided wspr decoder
 * JS8Call - `hl2/src/receiver/js8` decoder based on js8call
+* RTTY / PSK31 / PSK63 / PSK125 Skimmer - wideband multi-station decoding, modems based on sdroxide
 * CW Skimmer (`cw` feature) - wideband multi-station CW decoding
 
 ## Usage
@@ -40,9 +41,10 @@ PSK_CALL="MYCALL" PSK_GRID="XXYYzz" PSK_ANTENNA="dipole" PSK_RIG="Hermes Lite 2"
 * CW skimmer tuning (builds with `--features cw`): `HL2_CW_THREADS` (model
   inference threads shared by every slot, default half the cores, max 6) and
   `HL2_CW_SLOTS` (stations per receiver that get decoded, default 12)
-* CW spotting: `HL2_CW_SPOT_LOG=cw-shadow.csv` logs every station the
-  skimmer is confident enough to spot, without posting anything;
-  `HL2_CW_SPOT=1` also posts them to PSK Reporter (needs `PSK_CALL`)
+* Skimmer spotting (CW, RTTY, PSK): `HL2_SKIM_SPOT_LOG=skim-shadow.csv` logs
+  every station the skimmers are confident enough to spot, without posting
+  anything; `HL2_SKIM_SPOT=cw,rtty,psk` (any of the three) also posts those
+  modes to PSK Reporter (needs `PSK_CALL`)
 * Additional debugging can be enabled by providing `HL2_DEBUG=1` during startup
 
 ## AI SLOP WARNING

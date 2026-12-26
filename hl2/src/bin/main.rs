@@ -216,7 +216,8 @@ async fn main() {
             let mut rate_hz = 192_000u32;
             let mut offset_hz = 0.0f64;
             let mut band_hz = 2_600u32;
-            // `--slot <N>`    Receiver slot to demodulate (RX1..RX4). Default 1.
+            // `--slot <N>`    Receiver slot to demodulate (RX1..RX12, as many as the
+            //                radio has). Default 1.
             //                The HL2 interleaves one 24-bit I/Q pair per active
             //                slot in every EP6 record; the pump fans each slot's
             //                stream into its own ring, and this picks which
@@ -278,7 +279,7 @@ async fn main() {
                     }
                     "--slot" => {
                         slot = val.and_then(|v| v.parse().ok()).unwrap_or_else(|| {
-                            eprintln!("--slot needs a value (1..4)");
+                            eprintln!("--slot needs a value (1..12)");
                             std::process::exit(1);
                         })
                     }
@@ -341,7 +342,8 @@ async fn main() {
             #[cfg(not(feature = "alsa"))]
             let sink = Box::new(VecSink::new());
 
-            let iq_rate_hz = rate_hz;
+            // What the radio runs at, which may not be what was asked for.
+            let iq_rate_hz = info.speed_hz;
             let rx = {
                 let cfg = ReceiverConfig {
                     mode: Mode::Ssb(side),
@@ -526,7 +528,7 @@ async fn main() {
                 "ft8 diag | RX{slot}={freq} Hz | vrx offset {offset_hz:+.0} Hz (target RF {ft8_target} Hz) | rate={rate_hz} Hz | lna={lna_db:+} dB | {seconds} s",
             );
 
-            let (hl2, rx_ev, _info) = Hl2::start_with_speed(hl2_addr, rate_hz)
+            let (hl2, rx_ev, info) = Hl2::start_with_speed(hl2_addr, rate_hz)
                 .await
                 .unwrap_or_else(|e| {
                     eprintln!("Failed to start HL2: {e}");
@@ -553,7 +555,7 @@ async fn main() {
             // (See the `source_center_hz` comment below for the sign rule.)
             let cfg = ReceiverConfig {
                 mode: Mode::Ft8,
-                source_rate_hz: rate_hz,
+                source_rate_hz: info.speed_hz,
                 // `--offset` = "target − NCO" (Hz), positive for a target
                 // *above* the NCO. The demod's `source_center_hz` is "the
                 // carrier's baseband location", and the firmware places an
@@ -576,7 +578,7 @@ async fn main() {
             let stop_tx = stop.clone();
             let demod = std::thread::Builder::new()
                 .name("ft8-diag-demod".into())
-                .spawn(move || run_diagnostic_demod(stop_tx, ring, rx, rate_hz, probe))
+                .spawn(move || run_diagnostic_demod(stop_tx, ring, rx, info.speed_hz, probe))
                 .expect("spawn demod thread");
 
             // Decode thread: 250 ms tick; once a wall-clock slot has fully

@@ -68,9 +68,8 @@ pub enum DatagramKind {
     Other,
 }
 
-/// RX NCO registers the session remembers and refreshes (C4 encodes up to 8
-/// receivers).
-pub const SESSION_RX_SLOTS: usize = 8;
+/// RX NCO registers the session remembers and refreshes.
+pub const SESSION_RX_SLOTS: usize = super::MAX_RX as usize;
 
 /// One driven HL2 session: the persistent C&C config **plus** the 32-bit
 /// send-sequence counter. `Copy` by design for the single-threaded `no_std`
@@ -132,7 +131,7 @@ impl Session {
     }
 
     /// The register-write chunk the next keep-alive should refresh, advancing
-    /// the round-robin cursor. Registers: index 0 = LNA, 1..=8 = RX1..RX8 NCO;
+    /// the round-robin cursor. Registers: index 0 = LNA, 1..=12 = RX1..RX12 NCO;
     /// unset ones are skipped. `None` when nothing has been written yet.
     fn next_refresh_chunk(&mut self) -> Option<[u8; super::CHUNK_SIZE]> {
         const REGS: u8 = 1 + SESSION_RX_SLOTS as u8;
@@ -243,7 +242,7 @@ impl Session {
     /// Register writes ride over UDP and are otherwise sent once, so a lost
     /// tune/LNA packet or a gateware reset would leave the radio silently
     /// wrong. Once any register has been written, the keep-alive's second
-    /// chunk carries one of them (LNA, RX1…RX8 NCO), cycling round-robin — the
+    /// chunk carries one of them (LNA, RX1…RX12 NCO), cycling round-robin — the
     /// same continuous refresh the reference hosts do. With no registers
     /// written yet both chunks are the baseline, as before.
     pub fn keepalive_frame(&mut self, n_recv: u8) -> [u8; DATA_PACKET_SIZE] {
@@ -421,6 +420,26 @@ mod tests {
             }
         };
         assert_eq!(f[8 + 512 + 4..8 + 512 + 8], 14_074_000u32.to_be_bytes());
+    }
+
+    #[test]
+    fn keepalive_refreshes_all_twelve_receivers() {
+        let mut s = Session::new(SPEED, OC);
+        for slot in 1..=12u8 {
+            let _ = s.tune_frame(slot, 1_000_000 * u32::from(slot), 12);
+        }
+        let mut seen = Vec::new();
+        for _ in 0..12 {
+            let f = s.keepalive_frame(12);
+            let hz = u32::from_be_bytes(f[8 + 512 + 4..8 + 512 + 8].try_into().unwrap());
+            seen.push((f[8 + 512 + 3], hz / 1_000_000));
+        }
+        // C0 per slot; note nothing lands on 0x09 << 1 (TX drive / PA).
+        let want: Vec<(u8, u32)> = [4, 6, 8, 10, 12, 14, 16, 0x24, 0x26, 0x28, 0x2A, 0x2C]
+            .into_iter()
+            .zip(1..=12)
+            .collect();
+        assert_eq!(seen, want);
     }
 
     #[test]

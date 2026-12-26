@@ -22,6 +22,12 @@ default-features = false
 workspace = true
 optional = true
 
+# Enlarging the pump's UDP receive buffer (tokio has no setter on an already
+# bound socket). Already in the tree through tokio.
+[dependencies.socket2]
+version = "0.6"
+optional = true
+
 # Digital-mode decoders — opt-out by dropping the mode feature.
 [dependencies.mfsk-core]
 version = "0.9.1"
@@ -76,7 +82,7 @@ dsp = ["num-traits/libm"]
 # the receive pump + the per-slot [`crate::receiver::BasebandFanout`].
 # Requires `std` (for `Arc<Mutex<BasebandRing>>`) and `dsp` (the pump builds
 # the `VirtualReceiver`s it hands to each slot's ring).
-client = ["std", "dsp", "dep:tokio"]
+client = ["std", "dsp", "dep:tokio", "dep:socket2"]
 
 # WSJT-family slot decoders. `dsp` for the shared 12 kHz USB core + `AudioEngine`
 # tap; `std` for the `Arc<Mutex<...>>` shared decoder handle + tap that the
