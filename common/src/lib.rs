@@ -338,6 +338,11 @@ pub struct DecodeRow {
     pub slot_ms: u64,
     /// The virtual receiver that produced this decode (slot / mode / offset).
     pub vrx: VrxState,
+    /// Identifies a message that arrives in pieces (multi-frame JS8). A row
+    /// with the same `id` and `vrx.slot` as an earlier one **replaces** it:
+    /// `text` is always the whole message so far. `None` = never updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
 }
 
 /// A batch of decoded messages from one slot / cycle window, pushed over the
@@ -681,6 +686,12 @@ pub trait DecodedMessage {
     /// resolved payload (`"CQ DE W1AW"`); JS8 → the decoder's display
     /// string. This becomes the [`DecodeRow::text`] shown in the UI log.
     fn display(&self) -> &str;
+    /// Identifies a message received in pieces: each piece repeats the id,
+    /// with [`display`](Self::display) giving the whole text so far. `None`
+    /// for modes whose messages are complete. Becomes [`DecodeRow::id`].
+    fn message_id(&self) -> Option<u64> {
+        None
+    }
     /// Extract the spot fields (who / where) from this message, or `None`
     /// if it is not worth spotting (no sender, or a self-spot against
     /// `st`). Each impl bakes in its mode's own message grammar *and* its
@@ -1757,6 +1768,7 @@ mod tests {
             snr_db: -3.0,
             slot_ms: 85_000_000_000,
             vrx: vrx_ft8,
+            id: None,
         };
         let js8 = DecodeRow {
             text: "N1MM: SNR +20".into(),
@@ -1765,11 +1777,13 @@ mod tests {
             snr_db: 9.8,
             slot_ms: 85_000_001_000,
             vrx: vrx_js8,
+            id: Some(85_000_001),
         };
         assert_eq!(
             serde_json::from_str::<DecodeRow>(&serde_json::to_string(&ft8).unwrap()).unwrap(),
             ft8.clone()
         );
+        assert!(!serde_json::to_string(&ft8).unwrap().contains("\"id\""));
         let l = DecodeLog {
             decodes: vec![ft8, js8],
         };

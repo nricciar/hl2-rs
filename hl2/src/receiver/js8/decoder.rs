@@ -1,10 +1,10 @@
-//! Multi-speed JS8Call decode (A / B / C / E).
+//! Multi-speed JS8Call decode (A / B / C / E / I).
 //!
 //! Mirror of the js8call `decodeEnqueueReadyExperiment` + decode loop:
 //! the demod thread appends raw pre-AGC `f32` audio via [`Js8Tap`] (a short
 //! critical section), and the API's decode thread polls the rolling buffer
 //! on a fixed tick and runs [`js8_step`]. Each JS8 speed has its own cycle
-//! length (A = 15 s, B = 10 s, C = 6 s, E = 30 s of 12 kHz audio); a mode
+//! length (A = 15 s, B = 10 s, C = 6 s, E = 30 s, I = 4 s of 12 kHz audio); a mode
 //! is decoded *as soon as its cycle data is ready* (not on a closed-slot
 //! boundary), re-arming roughly every 1.5 s afterwards — the same
 //! continuous-decode cadence the reference uses.
@@ -12,7 +12,7 @@
 //! The buffer is shared across all modes: it is 12 kHz audio in arrival
 //! order, and each mode slices its own `mode.nmax`-sample window
 //! (its full cycle). All modes consume the same samples with different
-//! symbol rates / sync waveforms, so one rolling buffer serves all four
+//! symbol rates / sync waveforms, so one rolling buffer serves all five
 //! decodes (the reference keeps one `d2[]` ring and runs each submode's
 //! decoder over it too).
 //!
@@ -24,6 +24,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::receiver::demod::RawSampleTap;
+use crate::receiver::js8::assemble::{Assembler, Joined};
 use crate::receiver::js8::decode::{Ctx, PassCache, decode_candidate_cached, subtract};
 use crate::receiver::js8::msg::DecodedFrame;
 use crate::receiver::js8::params::MODES;
@@ -76,13 +77,6 @@ pub const KNOWN_FREQS: &[u32] = &[
     432_075_000, // 70 cm
 ];
 
-/// Duplicate-emission suppression window (ms): the continuous decoder
-/// re-arms every ~1.5 s, so a clean signal keeps decoding — without
-/// suppression the UI log + PSK Reporter would see the same frame many
-/// times per minute. A repeat is re-emitted only after this window or
-/// a ≥ half-tone frequency shift.
-const EMIT_DEDUP_MS: u64 = 45_000;
-
 // ────────────────────────────────────────────────────────────────────────────
 // Decoded message
 
@@ -91,9 +85,14 @@ const EMIT_DEDUP_MS: u64 = 45_000;
 pub struct Js8Message {
     /// The unpacked frame (kind, callsign, grid, text…).
     pub frame: DecodedFrame,
-    /// The JS8 speed this frame was decoded as ("JS8A"/"JS8B"/"JS8C"/"JS8E").
+    /// The message this frame is part of, as far as received (the frame's
+    /// own text for a one-frame message).
+    pub text: String,
+    /// Identifies that message: the same for each of its frames.
+    pub message_id: u64,
+    /// The JS8 speed this frame was decoded as ("JS8A"/"JS8B"/"JS8C"/"JS8E"/"JS8I").
     pub submode: &'static str,
-    /// The submode id (`js8call` varicode: A=0, B=2? … — see
+    /// The submode id (`js8call` varicode: A=0, B=1, C=2, E=4, I=8 — see
     /// [`crate::receiver::js8::params::Mode::id`]) for the UI.
     pub mode_id: u8,
     /// Decoded frequency (Hz) in the audio passband.
@@ -125,11 +124,14 @@ impl DecodedMessage for Js8Message {
     fn mode(&self) -> &'static str {
         // Plain "JS8" — js8call posts a single mode name (mainwindow.cpp:9611)
         // regardless of speed, so the collector's mode filter matches. We do
-        // not post speed-specific JS8A/B/C/E (those are not a filter option).
+        // not post speed-specific JS8A/B/C/E/I (those are not a filter option).
         "JS8"
     }
     fn display(&self) -> &str {
-        &self.frame.message
+        &self.text
+    }
+    fn message_id(&self) -> Option<u64> {
+        Some(self.message_id)
     }
     fn spot_fields(&self, st: &SpotStation) -> Option<SpotFields> {
         js8_spot_fields(&self.frame, st)
@@ -146,9 +148,10 @@ impl DecodedMessage for Js8Message {
 /// **caller**, with `locator = grid` when that is a valid square.
 ///
 /// The caller is taken from:
-///   * the structured `callsign` field — heartbeats / compounds /
-///     compound-directed (`callsign` + optional `grid`) and directed frames
-///     (`callsign` = the `from`) which carry no grid;
+///   * the structured `callsign` field — heartbeats / compounds (`callsign` +
+///     optional `grid`) and directed frames (`callsign` = the `from`) which
+///     carry no grid. A compound-directed frame names only its addressee; its
+///     sender was spotted from the compound frame before it;
 ///   * else the first word of the free-text data payload only when it leads
 ///     the message as `CALL:` (js8call mainwindow.cpp:8292-8306), the other
 ///     common case; e.g. `K1ABC: ...`.
@@ -161,9 +164,7 @@ fn js8_spot_fields(
     f: &crate::receiver::js8::msg::DecodedFrame,
     st: &SpotStation,
 ) -> Option<SpotFields> {
-    use crate::receiver::js8::msg::{
-        FRAME_COMPOUND, FRAME_COMPOUND_DIRECTED, FRAME_DIRECTED, FRAME_HEARTBEAT,
-    };
+    use crate::receiver::js8::msg::{FRAME_COMPOUND, FRAME_DIRECTED, FRAME_HEARTBEAT};
     use hl2_common::spot::{base_callsign, callsign_is_valid, grid_is_square};
 
     let kind = f.kind;
@@ -171,10 +172,8 @@ fn js8_spot_fields(
     // Choose the sender: structured fields first, then a leading `CALL:`
     // word on data frames.
     let structured_call = f.callsign.trim();
-    let call = if matches!(
-        kind,
-        FRAME_HEARTBEAT | FRAME_COMPOUND | FRAME_COMPOUND_DIRECTED | FRAME_DIRECTED
-    ) && !structured_call.is_empty()
+    let call = if matches!(kind, FRAME_HEARTBEAT | FRAME_COMPOUND | FRAME_DIRECTED)
+        && !structured_call.is_empty()
     {
         Some(structured_call)
     } else {
@@ -264,13 +263,9 @@ pub struct Js8Decoder {
     group_delay_samples: f64,
     /// Per-mode (indexed by `MODES` position) total-sample count at the
     /// last successful re-arm. 0 = "never re-armed".
-    last_decode_total: [u64; 4],
-    /// Duplicate-emission suppression: the last time (ms) and frequency we
-    /// emitted each (mode, frame text) — the whole decoded frame, so the
-    /// continuation frames of a multi-frame message and different directed
-    /// messages from one sender are each emitted. Pruned of entries older
-    /// than [`EMIT_DEDUP_MS`] as it grows.
-    last_emit: std::collections::HashMap<(u8, String), (u64, f32)>,
+    last_decode_total: [u64; MODES.len()],
+    /// Drops re-decodes of a transmission and joins multi-frame messages.
+    assembler: Assembler,
 }
 
 impl Js8Decoder {
@@ -280,8 +275,8 @@ impl Js8Decoder {
             total: 0,
             utc_origin_ms: None,
             group_delay_samples: 0.0,
-            last_decode_total: [0; 4],
-            last_emit: std::collections::HashMap::new(),
+            last_decode_total: [0; MODES.len()],
+            assembler: Assembler::default(),
         }
     }
 
@@ -449,49 +444,6 @@ impl Js8Decoder {
             out.push((mi, window, utc));
         }
         out
-    }
-
-    /// Suppression check for an outgoing decode. Returns `true` if the
-    /// decode should be emitted now and records it; `false` if an
-    /// identical (mode, frame) was emitted within
-    /// [`EMIT_DEDUP_MS`] *and* the frequency has not moved by at least
-    /// half a tone (the reference's "repeats merge into the existing
-    /// `decodes` entry" behaviour, which keeps one row per sender).
-    fn should_emit(
-        &mut self,
-        mode_id: u8,
-        mode_name: &'static str,
-        msg: &Js8Message,
-        now_ms: u64,
-    ) -> bool {
-        let key = (mode_id, msg.frame.message.clone());
-        let tone = JS8_SAMPLE_RATE_HZ as f32
-            / MODES
-                .iter()
-                .find(|m| m.id == mode_id)
-                .map(|m| m.nsps)
-                .unwrap_or(1920) as f32;
-        let half_tone = tone * 0.5;
-        let prev = self.last_emit.get(&key);
-        if let Some(&(ts, f)) = prev {
-            let dt = now_ms.saturating_sub(ts);
-            if dt < EMIT_DEDUP_MS && (f - msg.freq_hz).abs() < half_tone {
-                if std::env::var_os("JS8_TRACE").is_some() {
-                    eprintln!(
-                        "JS8_TRACE   dedup suppress {}: dt={dt}ms dF={:.1}Hz (mode {mode_name})",
-                        msg.frame.callsign,
-                        (f - msg.freq_hz)
-                    );
-                }
-                return false;
-            }
-        }
-        if self.last_emit.len() >= 256 {
-            self.last_emit
-                .retain(|_, (ts, _)| now_ms.saturating_sub(*ts) < EMIT_DEDUP_MS);
-        }
-        self.last_emit.insert(key, (now_ms, msg.freq_hz));
-        true
     }
 }
 
@@ -678,17 +630,15 @@ fn decode_window(window: &[f32], mode: &crate::receiver::js8::params::Mode) -> V
 /// One decode tick. Called by the API's decode thread on a fixed cadence
 /// (recommended ~500 ms).
 ///
-/// For each JS8 speed in [`MODES`] (A / B / C / E), if the rolling
+/// For each JS8 speed in [`MODES`] (A / B / C / E / I), if the rolling
 /// buffer holds enough of that mode's cycle *and* ≥ 1.5 s have passed
 /// since this mode last re-armed, snapshot the trailing window (under
 /// the lock) and run the three-pass sync + decode + subtract loop on it
-/// (off the lock). Duplicates (same mode + callsign + grid within
-/// [`EMIT_DEDUP_MS`], frequency within half a tone) are suppressed to
-/// keep the UI log / PSK Reporter from flooding the same frame every
-/// 1.5 s — the reference merges repeated decodes into one row instead.
+/// (off the lock). Each transmission is reported once, however often its
+/// cycle is decoded, together with the message it belongs to
+/// ([`Assembler`]).
 ///
-/// Returns the unique decoded frames across all modes (empty if nothing
-/// decoded or everything was suppressed).
+/// Returns the new frames across all modes (empty if there are none).
 pub fn js8_step(
     decoder: &SharedDecoder,
     now_ms: u64,
@@ -717,22 +667,25 @@ pub fn js8_step(
             now_ms.saturating_sub(window.len() as u64 * 1000 / JS8_SAMPLES_PER_SEC)
         });
         for h in hits {
-            let msg = Js8Message {
+            let sent_ms = start_ms as i64 + (h.dt * 1000.0) as i64;
+            let joined = {
+                let mut g = decoder.lock().expect("Js8Decoder poisoned");
+                g.assembler.push(mode, &h.frame, h.freq, start_ms, sent_ms)
+            };
+            let Some(Joined { id, text }) = joined else {
+                continue;
+            };
+            all.push(Js8Message {
                 frame: h.frame,
+                text,
+                message_id: id,
                 submode: mode.name,
                 mode_id: mode.id,
                 freq_hz: h.freq,
                 dt_sec: h.dt,
                 snr_db: h.snr,
                 slot_ms: start_ms,
-            };
-            let emit = {
-                let mut g = decoder.lock().expect("Js8Decoder poisoned");
-                g.should_emit(mode.id, mode.name, &msg, now_ms)
-            };
-            if emit {
-                all.push(msg);
-            }
+            });
         }
     }
     Ok(all)
@@ -814,8 +767,8 @@ mod tests {
         assert!(msgs.is_empty(), "silence should yield no rows: {msgs:?}");
     }
 
-    /// A UTC epoch that is a multiple of every JS8 cycle (6/10/15/30 s).
-    const CYCLE_ALIGNED_UTC_MS: u64 = 1_700_000_010_000;
+    /// A UTC epoch that is a multiple of every JS8 cycle (4/6/10/15/30 s).
+    const CYCLE_ALIGNED_UTC_MS: u64 = 1_700_000_040_000;
 
     /// A clean JS8A heartbeat cycle (signal at `astart`, `nmax` samples).
     fn js8a_cycle() -> Vec<f32> {
@@ -937,13 +890,13 @@ mod tests {
         assert!((dt - astart).abs() < 0.2, "dt {dt}, expected ≈ {astart}");
     }
 
-    /// Full end-to-end: build a real JS8 signal in each of the four modes
+    /// Full end-to-end: build a real JS8 signal in each of the five modes
     /// (encoded heartbeat frame → 79 tones → 12 kHz cosine at 1.5 kHz,
     /// `nsps` samples per symbol, mode-appropriate `astart` offset) and
     /// run it through the continuous decoder. The pipeline must recover
     /// the frame per mode (callsign + grid, per `unpack_frame` for the
     /// heartbeat family), tagged with the right submode.
-    #[ignore = "slow: full decode across all four modes"]
+    #[ignore = "slow: full decode across all five modes"]
     #[test]
     fn self_synthesised_js8_all_modes_decode() {
         use crate::receiver::js8::frame::encode_tones;
@@ -1006,60 +959,123 @@ mod tests {
         }
     }
 
-    /// The decoder should not re-emit the same (mode, callsign, grid,
-    /// same-frequency) frame again within [`EMIT_DEDUP_MS`] — the
-    /// continuous re-arm cadence would otherwise flood the log and PSK
-    /// Reporter with the same station every ~1.5 s.
-    #[ignore = "slow: two full decode passes"]
-    #[test]
-    fn repeat_suppressed_within_window() {
-        use crate::receiver::js8::frame::encode_tones;
-        use crate::receiver::js8::msg::{pack_compound_frame, pack_grid};
-        use crate::receiver::js8::params::MODE_A;
-
-        let grid = pack_grid("FN42");
-        let words =
-            pack_compound_frame("N1MM", crate::receiver::js8::msg::FRAME_HEARTBEAT, grid, 0)
-                .expect("pack");
-        let tones_vec = encode_tones(words, 0, &MODE_A);
-        let nmax = MODE_A.nmax;
-        let f0 = 1_500.0f32;
-        let mut sig = vec![0.0f32; nmax];
-        let off = (MODE_A.astart * SAMPLE_RATE).round() as usize;
+    /// `mode.nmax` samples holding one frame at 1.5 kHz.
+    fn frame_cycle(
+        mode: &crate::receiver::js8::params::Mode,
+        words: [u8; 12],
+        flags: u8,
+    ) -> Vec<f32> {
+        let mut sig = vec![0.0f32; mode.nmax];
+        let off = (mode.astart * SAMPLE_RATE).round() as usize;
         let mut phi = 0.0f32;
-        let bfpi = std::f32::consts::TAU * f0 / SAMPLE_RATE;
-        for (i, t) in tones_vec.iter().enumerate() {
-            let dphi = bfpi + std::f32::consts::TAU * (*t as f32) / MODE_A.nsps as f32;
-            for s in 0..MODE_A.nsps {
-                sig[off + i * MODE_A.nsps + s] = 0.5 * phi.cos();
+        let tones = crate::receiver::js8::frame::encode_tones(words, flags, mode);
+        for (i, t) in tones.iter().enumerate() {
+            let dphi =
+                std::f32::consts::TAU * (1_500.0 / SAMPLE_RATE + *t as f32 / mode.nsps as f32);
+            for s in 0..mode.nsps {
+                sig[off + i * mode.nsps + s] = 0.5 * phi.cos();
                 phi = (phi + dphi).rem_euclid(std::f32::consts::TAU);
             }
         }
+        sig
+    }
 
+    /// Run whole cycles through [`js8_step`] in clocked 500 ms ticks, plus
+    /// 1.5 s for the closed-cycle pass over the last one.
+    fn run_cycles(
+        mode: &crate::receiver::js8::params::Mode,
+        cycles: &[Vec<f32>],
+    ) -> Vec<Js8Message> {
+        let mut stream = cycles.concat();
+        stream.resize(stream.len() + 18_000, 0.0);
         let d = shared();
-        d.lock().unwrap().add_samples_at_utc_ms(&sig, 0.0);
-        {
-            let msgs = js8_step(&d, 15_000).unwrap();
-            assert!(
-                !msgs.is_empty(),
-                "first step should decode the clean signal"
-            );
+        let mut out = Vec::new();
+        let mut fed = 0usize;
+        for chunk in stream.chunks(6_000) {
+            fed += chunk.len();
+            let now = CYCLE_ALIGNED_UTC_MS as f64 + fed as f64 / 12.0;
+            d.lock().unwrap().add_samples_at_utc_ms(chunk, now);
+            out.extend(js8_step(&d, now as u64).unwrap());
         }
-        // Append another full cycle of the same signal with the decoder's
-        // re-arm elapsed; the same (call, grid) at the same freq should be
-        // suppressed.
-        d.lock().unwrap().add_samples_at_utc_ms(&sig, 0.0);
-        // Re-arm has elapsed (1.5 s); the same (call, grid) at the same
-        // freq should be suppressed now.
-        let msgs2 = js8_step(&d, 16_500).unwrap();
-        let same: Vec<_> = msgs2
+        out.retain(|m| m.submode == mode.name);
+        out
+    }
+
+    /// Every cycle is decoded several times but logged once; the same frame
+    /// sent again in the next cycle is a new transmission.
+    #[ignore = "slow: full decode passes"]
+    #[test]
+    fn each_transmission_is_reported_once() {
+        use crate::receiver::js8::msg::{pack_compound_frame, pack_grid};
+        use crate::receiver::js8::params::MODE_C;
+        let words = pack_compound_frame("N1MM", FRAME_HEARTBEAT, pack_grid("FN42"), 0).unwrap();
+        let cycle = frame_cycle(&MODE_C, words, 3);
+        let slots: Vec<u64> = run_cycles(&MODE_C, &[cycle.clone(), cycle])
             .iter()
-            .filter(|m| m.submode == "JS8A" && m.frame.callsign == "N1MM")
+            .map(|m| m.slot_ms)
             .collect();
-        assert!(
-            same.is_empty(),
-            "repeat within {EMIT_DEDUP_MS} ms at the same freq should be suppressed, got: {same:?}"
+        let t0 = CYCLE_ALIGNED_UTC_MS;
+        assert_eq!(slots, [t0, t0 + MODE_C.cycle_ms]);
+    }
+
+    /// Noise that passes CRC-12 by chance in the OSD fallback must not be
+    /// reported. Each seed is a window that decodes to gibberish when OSD
+    /// accepts 8 matching Costas symbols.
+    #[test]
+    fn noise_does_not_decode() {
+        use crate::receiver::js8::params::MODE_I;
+        for seed in [33u64, 363, 478, 605] {
+            let mut x: u64 = 0x9E37_79B9_7F4A_7C15 ^ (seed + 1).wrapping_mul(0xD134_2543_DE82_EF95);
+            let mut uniform = || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 40) as f32 / 16_777_216.0
+            };
+            // Near-Gaussian: the sum of 12 uniform samples.
+            let noise: Vec<f32> = (0..MODE_I.nmax)
+                .map(|_| (0..12).map(|_| uniform()).sum::<f32>() - 6.0)
+                .collect();
+            let hits = decode_window(&noise, &MODE_I);
+            let texts: Vec<_> = hits.iter().map(|h| h.frame.message.as_str()).collect();
+            assert!(texts.is_empty(), "seed {seed}: {texts:?}");
+        }
+    }
+
+    /// Three frames on the air come out as one growing message.
+    #[ignore = "slow: full decode passes"]
+    #[test]
+    fn multi_frame_message_is_joined() {
+        use crate::receiver::js8::msg::{JS8_DATA, JS8_FIRST, JS8_LAST, pack_directed};
+        use crate::receiver::js8::params::MODE_I;
+        // "HELLO WORLD " and "73 DE K1ABC" as js8call compresses them.
+        let text = |bits: &str| -> [u8; 12] {
+            let mut b: Vec<u8> = bits.bytes().map(|c| c - b'0').collect();
+            b.push(0);
+            b.resize(72, 1);
+            core::array::from_fn(|i| b[i * 6..i * 6 + 6].iter().fold(0, |v, x| (v << 1) | x))
+        };
+        let hello = text("01111000101110000101101111011100101001");
+        let bye = text("10111011000110111111001101100100100101100000011110001110011101010");
+        let to = pack_directed("K1ABC", "W1AW", " ", None).unwrap();
+        let msgs = run_cycles(
+            &MODE_I,
+            &[
+                frame_cycle(&MODE_I, to, JS8_FIRST),
+                frame_cycle(&MODE_I, hello, JS8_DATA),
+                frame_cycle(&MODE_I, bye, JS8_DATA | JS8_LAST),
+            ],
         );
+        let texts: Vec<&str> = msgs.iter().map(|m| m.display()).collect();
+        assert_eq!(
+            texts,
+            [
+                "K1ABC: W1AW …",
+                "K1ABC: W1AW HELLO WORLD …",
+                "K1ABC: W1AW HELLO WORLD 73 DE K1ABC",
+            ]
+        );
+        assert!(msgs.iter().all(|m| m.message_id() == msgs[0].message_id()));
     }
 
     /// A signal between coarse sync bins (Mode A coarse grid = 3.125 Hz)
@@ -1201,6 +1217,7 @@ mod tests {
         Js8Message {
             frame: DecodedFrame {
                 kind: FRAME_HEARTBEAT,
+                flags: 0,
                 callsign: String::new(),
                 to: None,
                 grid: None,
@@ -1211,6 +1228,8 @@ mod tests {
                 text: String::new(),
                 message: String::new(),
             },
+            text: String::new(),
+            message_id: 0,
             submode: "JS8A",
             mode_id: 0,
             freq_hz: 1_500.0,
@@ -1260,40 +1279,6 @@ mod tests {
         SpotStation::new("K9ABC", "FN31")
     }
 
-    /// Emit dedup keys on the whole frame: continuation data frames and
-    /// different directed messages from one sender at the same frequency
-    /// each get through; an exact repeat within the window does not.
-    #[test]
-    fn emit_dedup_keys_on_frame_content() {
-        let mut d = Js8Decoder::new();
-        let t0 = 1_700_000_015_000;
-        let a = js8_data("K1ABC: HELLO ");
-        let b = js8_data("THERE HOW ARE ");
-        assert!(d.should_emit(0, "JS8A", &a, t0));
-        assert!(
-            d.should_emit(0, "JS8A", &b, t0 + 1_500),
-            "continuation frame suppressed"
-        );
-        assert!(
-            !d.should_emit(0, "JS8A", &a, t0 + 3_000),
-            "exact repeat not suppressed"
-        );
-
-        let mut q1 = js8_dir("K1ABC", "W1AW", "SNR?");
-        q1.frame.message = "K1ABC: W1AW SNR? ".into();
-        let mut q2 = js8_dir("K1ABC", "N0CALL", "GRID?");
-        q2.frame.message = "K1ABC: N0CALL GRID? ".into();
-        assert!(d.should_emit(0, "JS8A", &q1, t0));
-        assert!(
-            d.should_emit(0, "JS8A", &q2, t0 + 15_000),
-            "second directed frame suppressed"
-        );
-        assert!(
-            d.should_emit(0, "JS8A", &a, t0 + EMIT_DEDUP_MS + 1),
-            "repeat after window suppressed"
-        );
-    }
-
     #[test]
     fn js8_heartbeat_spots_call_and_grid() {
         let s = js8msg("R7IW", Some("LN35"))
@@ -1326,6 +1311,15 @@ mod tests {
             .expect("compound");
         assert_eq!(s.caller, "R7IW");
         assert_eq!(s.locator, "LN35");
+    }
+
+    /// Only the addressee is in the frame: it was not heard.
+    #[test]
+    fn js8_compound_directed_does_not_spot() {
+        let mut m = js8_base();
+        m.frame.kind = crate::receiver::js8::msg::FRAME_COMPOUND_DIRECTED;
+        m.frame.to = Some("J1Y/P".into());
+        assert!(m.spot_fields(&st()).is_none());
     }
 
     #[test]

@@ -365,7 +365,7 @@ input[type=number]:disabled {
 .decode-panel {
     margin-top: 1rem;
 }
-.decode-panel .ft8-log {
+.decode-panel .ft8-log:first-child {
     margin-top: 0;
     padding-top: 0;
     border-top: none;
@@ -1003,10 +1003,23 @@ input[type=number]:disabled {
     margin-top: 0.8rem;
     padding-top: 0.8rem;
     border-top: 1px solid var(--border);
+}
+/* Only the table scrolls: the title, filters and column heads stay put. */
+.log-scroll {
     max-height: 18rem;
     overflow-y: auto;
 }
+.log-scroll .ft8-table th {
+    position: sticky;
+    top: 0;
+    background: var(--panel);
+    /* A collapsed border scrolls away with the rows; a shadow stays. */
+    box-shadow: inset 0 -1px 0 var(--border);
+}
 .ft8-log h4 {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
     margin: 0 0 0.6rem;
     font-size: 0.8rem;
     font-weight: 600;
@@ -1046,12 +1059,7 @@ input[type=number]:disabled {
 }
 
 /* Skimmer table — shares the decode-log table styling. */
-.skim-log h4 {
-    display: flex;
-    align-items: center;
-    gap: 0.6rem;
-}
-.skim-filter {
+.log-filter {
     font-size: 0.75rem;
     padding: 0.05rem 0.3rem;
     background: #10151f;

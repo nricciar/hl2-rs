@@ -298,6 +298,7 @@ mod tests {
         Js8Message {
             frame: DecodedFrame {
                 kind: FRAME_HEARTBEAT,
+                flags: 0,
                 callsign: String::new(),
                 to: None,
                 grid: None,
@@ -308,6 +309,8 @@ mod tests {
                 text: String::new(),
                 message: String::new(),
             },
+            text: String::new(),
+            message_id: 0,
             submode: "JS8A",
             mode_id: 0,
             freq_hz: 1_500.0,

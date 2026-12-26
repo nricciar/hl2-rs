@@ -203,7 +203,7 @@ fn weighted_dist(cand: &[u64; 3], rx_hard: &[u64; 3], abs_llr: &[f32; N]) -> f32
 /// * `depth`: `1` (Order-1), `2` (Order-2, ~3,741 tests, <1 ms), or `3`
 ///   (Order-2 + pruned Order-3 over the 18 least-reliable MRB bits).
 ///
-/// To keep the false-positive rate under CRC-12 negligible (`< 10^-6`), OSD
+/// To keep down the codewords that pass CRC-12 by chance (1 in 4096), OSD
 /// finds the **global minimum weighted-distance codeword** per order first and
 /// checks CRC-12 + distance ratio (`d_min / sum(|llr|) < 0.28`) + hard-error
 /// budget (`nerr <= 44`) only on the distance winners.
@@ -343,7 +343,7 @@ pub fn osd174(
 
     // Track the global minimum-distance codeword across Order-1, Order-2, Order-3
     // (checking CRC only on the single best distance winner per order to keep
-    // false-positive probability < 10^-6).
+    // the chance of a false CRC match low).
     let mut best_cand = cw0;
     let mut best_d = d0;
 

@@ -3144,21 +3144,21 @@ fn decode_row<T: hl2_common::DecodedMessage>(m: &T, vrx: VrxState) -> hl2_common
         snr_db: m.snr_db(),
         slot_ms: m.slot_ms(),
         vrx,
+        id: m.message_id(),
     }
 }
 
 /// Spawn the continuous JS8 decode **thread**: every 500 ms it calls
 /// [`js8_step`], which — per the js8call `decodeEnqueueReadyExperiment`
-/// rules — snapshots and decodes any of the four JS8 speeds (A/B/C/E)
+/// rules — snapshots and decodes any of the five JS8 speeds (A/B/C/E/I)
 /// whose cycle data is (now or already) fully in the rolling buffer since
-/// the last re-arm (~1.5 s). Duplicate frames (same call + grid at the
-/// same frequency, within 45 s) are suppressed by the decoder before we
-/// see them, so a station that keeps transmitting is not re-logged every
-/// 1.5 s: the UI sees one row per distinct signal, the way the reference
-/// merges `decodes` into a single entry.
+/// the last re-arm (~1.5 s). Re-decodes of the same transmission are
+/// dropped by the decoder before we see them. Each frame of a multi-frame
+/// message arrives with the text so far and the message's id, so the UI
+/// keeps one row per message.
 ///
 /// A dedicated std thread, not a tokio task: the decode burst is heavy
-/// (FFT temporaries + multi-pass decode across up to four speeds) and
+/// (FFT temporaries + multi-pass decode across up to five speeds) and
 /// must not share a Rocket worker with the WS fan-out path — that is what
 /// stalled the UI's spectrum/audio on a hot decode and overflowed a
 /// worker's stack once. Same shape as the demod thread: `AtomicBool` stop
@@ -3199,7 +3199,7 @@ fn spawn_js8_decode(
                 // Defensive: skip the burst if stop was set since the last
                 // slice check — see the FT8/FT4 loops for the full
                 // rationale. `js8_step` is lighter than the FT8/FT4 bursts
-                // but can still take a few hundred ms for four speeds.
+                // but can still take a few hundred ms for five speeds.
                 if stop2.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
                 }

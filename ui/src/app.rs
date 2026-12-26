@@ -214,8 +214,41 @@ impl Vfo {
     }
 }
 
-/// Maximum rows kept in the FT8 decode log (newest-first, oldest dropped).
-const FT8_LOG_CAP: usize = 200;
+/// Decode-log rows kept **per mode**, so a busy FT8 band cannot push out the
+/// rows of a quieter mode somebody is filtering for. Also the most rows drawn.
+const DECODE_LOG_CAP: usize = 200;
+
+/// Modes that write to the decode log, in filter order.
+const LOG_MODES: [hl2_common::VrxMode; 6] = [
+    hl2_common::VrxMode::Ft8,
+    hl2_common::VrxMode::Ft4,
+    hl2_common::VrxMode::Js8,
+    hl2_common::VrxMode::Wspr,
+    hl2_common::VrxMode::Fst4,
+    hl2_common::VrxMode::Q65,
+];
+
+/// Add decoded rows to the log, latest activity last. A row continuing a
+/// message already listed (same slot and `id`) replaces it and moves up with
+/// the new rows, keeping the time the message started.
+fn append_decodes(log: &mut Vec<hl2_common::DecodeRow>, rows: Vec<hl2_common::DecodeRow>) {
+    for mut row in rows {
+        let earlier = row.id.and_then(|id| {
+            log.iter()
+                .rposition(|r| r.id == Some(id) && r.vrx.slot == row.vrx.slot)
+        });
+        if let Some(i) = earlier {
+            row.slot_ms = log.remove(i).slot_ms;
+        }
+        let mode = row.vrx.mode;
+        log.push(row);
+        if log.iter().filter(|r| r.vrx.mode == mode).count() > DECODE_LOG_CAP {
+            if let Some(oldest) = log.iter().position(|r| r.vrx.mode == mode) {
+                log.remove(oldest);
+            }
+        }
+    }
+}
 
 /// Skimmer "heard" list: how long a station stays listed after it was
 /// last in a spot snapshot, and how many rows are kept at most.
@@ -431,9 +464,12 @@ struct Shared {
     /// ambient level is tracked independently.
     vrx_floor_db: RefCell<BTreeMap<u8, f64>>,
     /// Decoded digital-mode rows (FT8 / FT4 / JS8), newest-first, capped
-    /// (see [`FT8_LOG_CAP`]). All modes share one buffer + one wire
+    /// (see [`DECODE_LOG_CAP`]). All modes share one buffer + one wire
     /// envelope; the mode of each row is read from its `vrx` snapshot.
     decode_log: RefCell<Vec<hl2_common::DecodeRow>>,
+    /// Decode-log filters (`None` = every slot / every mode).
+    log_filter: RefCell<Option<u8>>,
+    log_mode: RefCell<Option<hl2_common::VrxMode>>,
     /// Skimmers running, by slot, and the stretches of band each covers and
     /// for what (`SharedState.skimmers`).
     skimmers: RefCell<BTreeMap<u8, Vec<hl2_common::SkimRange>>>,
@@ -503,6 +539,8 @@ impl Shared {
             vrx_levels: RefCell::new(std::collections::BTreeMap::new()),
             vrx_floor_db: RefCell::new(std::collections::BTreeMap::new()),
             decode_log: RefCell::new(Vec::new()),
+            log_filter: RefCell::new(None),
+            log_mode: RefCell::new(None),
             skimmers: RefCell::new(BTreeMap::new()),
             skim_spots: RefCell::new(BTreeMap::new()),
             skim_heard: RefCell::new(Vec::new()),
@@ -544,12 +582,7 @@ impl Shared {
                 data: Vec<hl2_common::DecodeRow>,
             }
             if let Ok(env) = serde_json::from_str::<Envelope>(json) {
-                let mut log = sh.decode_log.borrow_mut();
-                log.extend(env.data);
-                if log.len() > FT8_LOG_CAP {
-                    let excess = log.len() - FT8_LOG_CAP;
-                    log.drain(..excess);
-                }
+                append_decodes(&mut sh.decode_log.borrow_mut(), env.data);
             }
             sh.notify();
             return;
@@ -2440,6 +2473,36 @@ fn vrx_mode_label(m: &hl2_common::VrxMode) -> String {
     }
 }
 
+/// `(slot, "RXn")` filter options.
+fn rx_options(slots: &[u8]) -> Vec<(u8, String)> {
+    slots.iter().map(|n| (*n, format!("RX{n}"))).collect()
+}
+
+/// A filter dropdown for the decode log and skimmer headers: `all` (= `None`)
+/// followed by `options`.
+fn log_filter_select<T: Copy + PartialEq + 'static>(
+    all: &'static str,
+    options: Vec<(T, String)>,
+    current: Option<T>,
+    on_pick: Callback<Option<T>>,
+) -> Html {
+    let values: Vec<T> = options.iter().map(|(v, _)| *v).collect();
+    let onchange = Callback::from(move |e: web_sys::Event| {
+        if let Some(sel) = e.target_dyn_into::<web_sys::HtmlSelectElement>() {
+            let i = sel.value().parse::<usize>().ok();
+            on_pick.emit(i.and_then(|i| values.get(i).copied()));
+        }
+    });
+    html! {
+        <select class="log-filter" title={all} {onchange}>
+            <option value="" selected={current.is_none()}>{all}</option>
+            {for options.iter().enumerate().map(|(i, (v, label))| html! {
+                <option key={label.clone()} value={i.to_string()} selected={current == Some(*v)}>{label}</option>
+            })}
+        </select>
+    }
+}
+
 /// Set a rendered `<select>`'s value on the live DOM element (no-op if it
 /// isn't mounted or already shows `want`). See the `use_effect` in [`app`]
 /// for why selects aren't driven through `value=` / `selected=`.
@@ -2689,7 +2752,20 @@ pub fn app() -> Html {
     let vrx_bw_cur: u32 = sh15.cfg_for(vrx_slot).bw_hz;
     let vrx_gain_cur: f32 = sh16.cfg_for(vrx_slot).gain_db;
     let vrx_play_gain_cur: f32 = *sh17.vrx_play_gain.borrow();
-    let decode_log: Vec<hl2_common::DecodeRow> = sh17.decode_log.borrow().clone();
+    let log_filter = *sh17.log_filter.borrow();
+    let log_mode = *sh17.log_mode.borrow();
+    let log_empty = sh17.decode_log.borrow().is_empty();
+    // The rows that pass the filters, latest activity first.
+    let decode_log: Vec<hl2_common::DecodeRow> = {
+        let log = sh17.decode_log.borrow();
+        log.iter()
+            .rev()
+            .filter(|r| log_filter.is_none_or(|f| r.vrx.slot == f))
+            .filter(|r| log_mode.is_none_or(|m| r.vrx.mode == m))
+            .take(DECODE_LOG_CAP)
+            .cloned()
+            .collect()
+    };
 
     // S-meter / SWR gauge value for the targeted slot. The live level is
     // from `vrx_levels[slot]` (dB FS, pre-AGC); the noise floor is the
@@ -2732,12 +2808,52 @@ pub fn app() -> Html {
                 }
             })
             .collect();
+        // Every slot decoding now or with rows left, plus the one filtered on.
+        let mut log_slots: Vec<u8> = sh17
+            .decode_log
+            .borrow()
+            .iter()
+            .map(|r| r.vrx.slot)
+            .chain(
+                sh17.vrx
+                    .borrow()
+                    .iter()
+                    .filter(|(_, v)| is_digital(v.mode))
+                    .map(|(slot, _)| *slot),
+            )
+            .chain(sh17.auto_monitors.borrow().keys().copied())
+            .chain(log_filter)
+            .collect();
+        log_slots.sort_unstable();
+        log_slots.dedup();
+        let sh_f = sh.clone();
+        let on_filter = Callback::from(move |f| {
+            *sh_f.log_filter.borrow_mut() = f;
+            sh_f.notify();
+        });
+        let sh_m = sh.clone();
+        let on_mode = Callback::from(move |m| {
+            *sh_m.log_mode.borrow_mut() = m;
+            sh_m.notify();
+        });
         html! {
             <div class="ft8-log">
-                <h4>{"Decode Log"}</h4>
+                <h4>
+                    {"Decode Log"}
+                    {log_filter_select("All RX", rx_options(&log_slots), log_filter, on_filter)}
+                    {log_filter_select(
+                        "All modes",
+                        LOG_MODES.iter().map(|m| (*m, vrx_mode_label(m))).collect(),
+                        log_mode,
+                        on_mode,
+                    )}
+                </h4>
+                <div class="log-scroll">
                 {if decode_log.is_empty() {
                     html! {
-                        <p class="muted">{"Waiting for a decoded message…"}</p>
+                        <p class="muted">
+                            {if log_empty { "Waiting for a decoded message…" } else { "No decodes match the filter." }}
+                        </p>
                     }
                 } else {
                     html! {
@@ -2759,6 +2875,7 @@ pub fn app() -> Html {
                         </table>
                     }
                 }}
+                </div>
             </div>
         }
     } else {
@@ -2821,45 +2938,33 @@ pub fn app() -> Html {
             })
             .collect();
         let sh_f = sh.clone();
-        let on_filter = Callback::from(move |e: web_sys::Event| {
-            if let Some(sel) = e.target_dyn_into::<web_sys::HtmlSelectElement>() {
-                *sh_f.skim_filter.borrow_mut() = sel.value().parse::<u8>().ok();
-                sh_f.notify();
-            }
+        let on_filter = Callback::from(move |f| {
+            *sh_f.skim_filter.borrow_mut() = f;
+            sh_f.notify();
         });
         let sh_k = sh.clone();
-        let on_kind = Callback::from(move |e: web_sys::Event| {
-            if let Some(sel) = e.target_dyn_into::<web_sys::HtmlSelectElement>() {
-                *sh_k.skim_kind.borrow_mut() = hl2_common::SkimKind::ALL
-                    .into_iter()
-                    .find(|k| k.label() == sel.value());
-                sh_k.notify();
-            }
+        let on_kind = Callback::from(move |k| {
+            *sh_k.skim_kind.borrow_mut() = k;
+            sh_k.notify();
         });
         let mut filter_slots: Vec<u8> = skim_slots.clone();
-        for h in sh17.skim_heard.borrow().iter() {
-            if !filter_slots.contains(&h.spot.slot) {
-                filter_slots.push(h.spot.slot);
-            }
-        }
+        filter_slots.extend(sh17.skim_heard.borrow().iter().map(|h| h.spot.slot));
+        filter_slots.extend(skim_filter);
         filter_slots.sort_unstable();
+        filter_slots.dedup();
         html! {
             <div class="ft8-log skim-log">
                 <h4>
                     {"Skimmer"}
-                    <select class="skim-filter" onchange={on_filter}>
-                        <option value="" selected={skim_filter.is_none()}>{"All RX"}</option>
-                        {for filter_slots.iter().map(|&n| html! {
-                            <option value={n.to_string()} selected={skim_filter == Some(n)}>{format!("RX{n}")}</option>
-                        })}
-                    </select>
-                    <select class="skim-filter" onchange={on_kind}>
-                        <option value="" selected={skim_kind.is_none()}>{"All modes"}</option>
-                        {for hl2_common::SkimKind::ALL.iter().map(|&k| html! {
-                            <option value={k.label()} selected={skim_kind == Some(k)}>{k.label()}</option>
-                        })}
-                    </select>
+                    {log_filter_select("All RX", rx_options(&filter_slots), skim_filter, on_filter)}
+                    {log_filter_select(
+                        "All modes",
+                        hl2_common::SkimKind::ALL.iter().map(|k| (*k, k.label().to_string())).collect(),
+                        skim_kind,
+                        on_kind,
+                    )}
                 </h4>
+                <div class="log-scroll">
                 {if skim_rows.is_empty() {
                     html! { <p class="muted">{"Listening…"}</p> }
                 } else {
@@ -2882,6 +2987,7 @@ pub fn app() -> Html {
                         </table>
                     }
                 }}
+                </div>
             </div>
         }
     } else {
@@ -3331,6 +3437,69 @@ pub fn app() -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn row(
+        slot: u8,
+        mode: &str,
+        id: Option<u64>,
+        slot_ms: u64,
+        text: &str,
+    ) -> hl2_common::DecodeRow {
+        hl2_common::DecodeRow {
+            text: text.into(),
+            freq_hz: 1500.0,
+            dt_sec: 0.5,
+            snr_db: 0.0,
+            slot_ms,
+            vrx: serde_json::from_value(serde_json::json!({
+                "slot": slot, "offset_hz": 0, "mode": mode, "bw_hz": 3000,
+                "gain_db": 0.0, "rate_hz": 12000, "muted": false,
+            }))
+            .unwrap(),
+            id,
+        }
+    }
+
+    #[test]
+    fn a_growing_message_is_replaced_and_moves_up() {
+        let mut log = Vec::new();
+        append_decodes(
+            &mut log,
+            vec![
+                row(1, "js8", Some(7), 1_000, "K1ABC: HELLO …"),
+                row(1, "ft8", None, 2_000, "CQ W1AW FN31"),
+                // Same id on another receiver, and rows without an id.
+                row(2, "js8", Some(7), 1_000, "other"),
+                row(1, "ft8", None, 3_000, "CQ W1AW FN31"),
+            ],
+        );
+        append_decodes(
+            &mut log,
+            vec![row(1, "js8", Some(7), 16_000, "K1ABC: HELLO WORLD")],
+        );
+        let texts: Vec<&str> = log.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "CQ W1AW FN31",
+                "other",
+                "CQ W1AW FN31",
+                "K1ABC: HELLO WORLD"
+            ]
+        );
+        assert_eq!(log[3].slot_ms, 1_000, "keeps the message's start time");
+    }
+
+    #[test]
+    fn a_busy_mode_does_not_push_out_a_quiet_one() {
+        let mut log = Vec::new();
+        append_decodes(&mut log, vec![row(1, "js8", Some(1), 0, "js8")]);
+        let busy = (0..DECODE_LOG_CAP as u64 + 50).map(|i| row(1, "ft8", None, i, "ft8"));
+        append_decodes(&mut log, busy.collect());
+        assert_eq!(log.len(), DECODE_LOG_CAP + 1);
+        assert_eq!(log[0].text, "js8");
+        assert_eq!(log[1].slot_ms, 50, "oldest FT8 rows dropped");
+    }
 
     #[test]
     fn fmt_dots_groups_digits() {

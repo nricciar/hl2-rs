@@ -22,7 +22,9 @@ use rustfft::{Fft, FftPlanner};
 use crate::receiver::js8::frame::encode_tones;
 use crate::receiver::js8::ldpc::{bpdecode174_soft, osd174};
 use crate::receiver::js8::msg::{DecodedFrame, check_crc, unpack_frame};
-use crate::receiver::js8::params::{Mode, N, NFILT, NFSRCH, NN, NROWS, SAMPLE_RATE};
+use crate::receiver::js8::params::{
+    Mode, N, NFILT, NFSRCH, NN, NROWS, NSYNC_MIN, NSYNC_MIN_OSD, SAMPLE_RATE,
+};
 use crate::receiver::js8::sync::{Spectra, Sync};
 
 /// Reusable per-pass FFT cache for [`Ctx::extract_cached`] and per-symbol
@@ -608,7 +610,7 @@ pub fn decode_candidate_cached(
             ibest, delfbest, nsync, sync
         );
     }
-    if nsync <= 6 {
+    if nsync < NSYNC_MIN {
         return None;
     }
 
@@ -776,7 +778,7 @@ pub fn decode_candidate_cached(
 
     // Pass 7: Ordered Statistics Decoding (OSD-2 / OSD-3) fallback when BP
     // stalled on a candidate with solid Costas sync.
-    if nsync >= 8 {
+    if nsync >= NSYNC_MIN_OSD {
         let depth = if nsync >= 14 { 3 } else { 2 };
         for (llr, rel) in [
             (&llr_coh3, &zsave_coh3),
