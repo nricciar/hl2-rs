@@ -624,60 +624,19 @@ struct Span {
     half: i64,
 }
 
-/// What a tune request does to a slot's (shared) NCO.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum NcoPlan {
-    /// Leave the NCO; the request fits the current window.
-    Keep,
-    /// Move the NCO here; everyone (and the request) fits around it.
-    Move(u32),
-    /// No NCO keeps everyone in the window.
-    Refuse,
-}
-
 fn fits(nco: i64, half_window: i64, sp: &Span) -> bool {
     (sp.center - nco).abs() + sp.half <= half_window
 }
 
-/// The "existing receivers have priority" rule for putting `me` on a slot
-/// whose window (±`half_window` around `cur`) is shared with `others`:
-///
-/// * nobody else there (or the slot is untuned) → the NCO follows me;
-/// * I fit in the current window → keep it (only my offset moves);
-/// * everyone (me included) fits around some NCO → move it to the middle;
-/// * otherwise refuse.
-fn plan_nco(cur: Option<u32>, half_window: u32, others: &[Span], me: Span) -> NcoPlan {
-    let hw = half_window as i64;
-    let to_nco = |c: i64| c.clamp(0, u32::MAX as i64) as u32;
-    let cur = cur.filter(|n| *n != 0);
-    if others.is_empty() || cur.is_none() {
-        return if cur == Some(to_nco(me.center)) {
-            NcoPlan::Keep
-        } else {
-            NcoPlan::Move(to_nco(me.center))
-        };
-    }
-    let n = cur.unwrap_or(0) as i64;
-    if fits(n, hw, &me) && others.iter().all(|o| fits(n, hw, o)) {
-        return NcoPlan::Keep;
-    }
-    let lo = others
-        .iter()
-        .chain(std::iter::once(&me))
-        .map(|s| s.center - s.half)
-        .min()
-        .unwrap_or(me.center);
-    let hi = others
-        .iter()
-        .chain(std::iter::once(&me))
-        .map(|s| s.center + s.half)
-        .max()
-        .unwrap_or(me.center);
-    if hi - lo <= 2 * hw {
-        NcoPlan::Move(to_nco((lo + hi) / 2))
-    } else {
-        NcoPlan::Refuse
-    }
+/// The offset that puts a receiver (`half` Hz wide each side) on `freq_hz`
+/// in the ±`half_window` window around `nco`; `None` when it doesn't fit. A
+/// receiver tune never moves the NCO: that is what `ClientCmd::Tune` is for.
+fn window_offset(nco: u32, half_window: i64, freq_hz: u32, half: i64) -> Option<i32> {
+    let me = Span {
+        center: freq_hz as i64,
+        half,
+    };
+    fits(nco as i64, half_window, &me).then_some((me.center - nco as i64) as i32)
 }
 
 /// Move a running receiver's offset in place (no rebuild), keeping bw/gain.
@@ -699,6 +658,15 @@ fn slot_busy_msg(slot: u8, freq_hz: u32) -> String {
     format!(
         "RX{slot} is shared: {:.3} MHz would push another receiver or an auto-decoder out of its window",
         freq_hz as f64 / 1e6
+    )
+}
+
+fn outside_window_msg(slot: u8, freq_hz: u32, nco: u32, half_window: i64) -> String {
+    format!(
+        "{:.3} MHz is outside RX{slot}'s window ({:.3}–{:.3} MHz); tune the NCO to move the window",
+        freq_hz as f64 / 1e6,
+        (nco as i64 - half_window) as f64 / 1e6,
+        (nco as i64 + half_window) as f64 / 1e6,
     )
 }
 
@@ -972,7 +940,7 @@ impl Radio {
                 config,
             } => self.start_cmd(id, initial_tuning, config).await,
             ClientCmd::Stop => self.stop_cmd(id).await,
-            ClientCmd::Tune { slot, freq_hz } => self.tune_cmd(id, *slot, *freq_hz).await,
+            ClientCmd::Tune { slot, freq_hz } => self.tune_cmd(id, *slot, *freq_hz, client).await,
             ClientCmd::TuneVrx { slot, freq_hz } => {
                 self.tune_vrx_cmd(id, *slot, *freq_hz, client).await
             }
@@ -1258,10 +1226,12 @@ impl Radio {
         ServerResponse::ok(id, &state)
     }
 
-    /// Raw NCO tune. The NCO is shared: refused when any receiver (anyone's)
-    /// or running auto-decode target would leave the new window. Receivers
-    /// keep their absolute frequency; auto-decoders are rebuilt around it.
-    async fn tune_cmd(&self, id: u64, slot: u8, freq_hz: u32) -> ServerResponse {
+    /// Tune `slot`'s NCO. `client`'s own receiver keeps its offset, so it
+    /// moves along with the NCO; everyone else's keeps its absolute frequency.
+    /// The NCO is shared: refused when another user's receiver or a running
+    /// auto-decode target would leave the new window. Auto-decoders are
+    /// rebuilt around it.
+    async fn tune_cmd(&self, id: u64, slot: u8, freq_hz: u32, client: &ClientId) -> ServerResponse {
         let (state0, _) = self.snapshot().await;
         if !state0.started {
             return ServerResponse::err(id, &state0, "HL2 not started");
@@ -1270,7 +1240,7 @@ impl Radio {
         let blocked = {
             let guard = self.session.lock().await;
             guard.as_ref().is_some_and(|s| {
-                s.slot_spans(slot, None)
+                s.slot_spans(slot, Some(client))
                     .iter()
                     .any(|sp| !fits(freq_hz as i64, half, sp))
             })
@@ -1278,7 +1248,7 @@ impl Radio {
         if blocked {
             return ServerResponse::err(id, &state0, slot_busy_msg(slot, freq_hz));
         }
-        match self.retune_slot(slot, freq_hz).await {
+        match self.retune_slot(slot, freq_hz, Some(client)).await {
             Ok(()) => {
                 let (state, _) = self.snapshot().await;
                 ServerResponse::ok(id, &state)
@@ -1287,8 +1257,9 @@ impl Radio {
         }
     }
 
-    /// Put `client`'s receiver on `slot` at `freq_hz` (absolute), moving the
-    /// shared NCO only as [`plan_nco`] allows.
+    /// Put `client`'s receiver on `slot` at `freq_hz` (absolute) by moving its
+    /// offset only: refused when it would leave the slot's window. An untuned
+    /// slot has no window yet, so there the NCO is tuned to `freq_hz`.
     async fn tune_vrx_cmd(
         &self,
         id: u64,
@@ -1300,43 +1271,41 @@ impl Radio {
         if !state0.started {
             return ServerResponse::err(id, &state0, "HL2 not started");
         }
-        let half = (self.speed_hz.load(std::sync::atomic::Ordering::Relaxed) / 2) as u32;
-        let (nco, others, my_bw) = {
-            let guard = self.session.lock().await;
-            match guard.as_ref() {
-                Some(s) => (
-                    s.tuning.get(&slot).copied(),
-                    s.slot_spans(slot, Some(client)),
-                    s.vrx
-                        .get(&(client.clone(), slot))
-                        .map(|v| v.state.bw_hz as i64),
-                ),
-                None => (None, Vec::new(), None),
-            }
-        };
-        let me = Span {
-            center: freq_hz as i64,
-            half: my_bw.unwrap_or(DEFAULT_RX_HALF_HZ).max(1),
-        };
-        match plan_nco(nco, half, &others, me) {
-            NcoPlan::Refuse => {
-                return ServerResponse::err(id, &state0, slot_busy_msg(slot, freq_hz));
-            }
-            NcoPlan::Keep => {}
-            NcoPlan::Move(m) => {
-                if let Err(e) = self.retune_slot(slot, m).await {
-                    return ServerResponse::err(id, &state0, e);
-                }
-            }
-        }
-        // Place my receiver at the requested frequency inside the window.
-        {
+        let half = (self.speed_hz.load(std::sync::atomic::Ordering::Relaxed) / 2) as i64;
+        // `Err(None)` = untuned slot, `Err(Some(nco))` = outside its window.
+        let placed: Result<(), Option<u32>> = {
             let mut guard = self.session.lock().await;
-            if let Some(s) = guard.as_mut() {
-                let nco = s.tuning.get(&slot).copied().unwrap_or(freq_hz);
-                let off = (freq_hz as i64 - nco as i64) as i32;
-                if let Some(v) = s.vrx.get_mut(&(client.clone(), slot)) {
-                    set_vrx_offset(v, off);
+            match guard.as_mut() {
+                None => return ServerResponse::err(id, &state0, "HL2 not started"),
+                Some(s) => match s.tuning.get(&slot).copied().filter(|n| *n != 0) {
+                    None => Err(None),
+                    Some(nco) => {
+                        let mine = s.vrx.get_mut(&(client.clone(), slot));
+                        let my_half = mine
+                            .as_ref()
+                            .map_or(DEFAULT_RX_HALF_HZ, |v| v.state.bw_hz.max(1) as i64);
+                        match window_offset(nco, half, freq_hz, my_half) {
+                            Some(off) => {
+                                if let Some(v) = mine {
+                                    set_vrx_offset(v, off);
+                                }
+                                Ok(())
+                            }
+                            None => Err(Some(nco)),
+                        }
+                    }
+                },
+            }
+        };
+        match placed {
+            Ok(()) => {}
+            Err(Some(nco)) => {
+                let msg = outside_window_msg(slot, freq_hz, nco, half);
+                return ServerResponse::err(id, &state0, msg);
+            }
+            Err(None) => {
+                if let Err(e) = self.retune_slot(slot, freq_hz, Some(client)).await {
+                    return ServerResponse::err(id, &state0, e);
                 }
             }
         }
@@ -1345,10 +1314,16 @@ impl Radio {
     }
 
     /// Move `slot`'s NCO to `nco_hz`: every receiver on the slot keeps its
-    /// absolute frequency (offsets shift in place), a newly activated slot's
-    /// receivers are re-bound to its dedicated ring, and the slot's
+    /// absolute frequency (offsets shift in place) except `keep_offset`'s,
+    /// which keeps its offset and moves along with the NCO. A newly activated
+    /// slot's receivers are re-bound to its dedicated ring, and the slot's
     /// auto-decoders (built NCO-relative) are rebuilt for the new window.
-    async fn retune_slot(&self, slot: u8, nco_hz: u32) -> Result<(), String> {
+    async fn retune_slot(
+        &self,
+        slot: u8,
+        nco_hz: u32,
+        keep_offset: Option<&ClientId>,
+    ) -> Result<(), String> {
         let (ctrl, old) = {
             let guard = self.session.lock().await;
             match guard.as_ref().filter(|s| s.started) {
@@ -1397,8 +1372,8 @@ impl Radio {
             s.tuning.insert(slot, nco_hz);
             self.slot_ncos.set(slot, nco_hz);
             if let Some(old) = old.filter(|o| *o != 0) {
-                for ((_, sl), v) in s.vrx.iter_mut() {
-                    if *sl == slot {
+                for ((owner, sl), v) in s.vrx.iter_mut() {
+                    if *sl == slot && keep_offset != Some(owner) {
                         let abs = old as i64 + v.state.offset_hz as i64;
                         set_vrx_offset(v, (abs - nco_hz as i64) as i32);
                     }
@@ -3493,64 +3468,26 @@ mod filter_tests {
 mod nco_tests {
     use super::*;
 
-    const HW: u32 = 96_000; // 192 kHz DDC → ±96 kHz window
-
-    fn sp(center: i64, half: i64) -> Span {
-        Span { center, half }
-    }
+    const HW: i64 = 96_000; // 192 kHz DDC → ±96 kHz window
 
     #[test]
-    fn alone_the_nco_follows_me() {
+    fn receiver_tune_moves_only_the_offset() {
+        assert_eq!(window_offset(7_074_000, HW, 7_150_000, 3_000), Some(76_000));
+        assert_eq!(window_offset(7_074_000, HW, 7_074_000, 3_000), Some(0));
         assert_eq!(
-            plan_nco(Some(7_074_000), HW, &[], sp(14_074_000, 3_000)),
-            NcoPlan::Move(14_074_000)
-        );
-        // Untuned slot: the first tune sets it even if (stale) others exist.
-        assert_eq!(
-            plan_nco(None, HW, &[sp(7_074_000, 3_000)], sp(7_100_000, 3_000)),
-            NcoPlan::Move(7_100_000)
-        );
-        assert_eq!(
-            plan_nco(Some(7_074_000), HW, &[], sp(7_074_000, 3_000)),
-            NcoPlan::Keep
+            window_offset(7_074_000, HW, 7_000_000, 3_000),
+            Some(-74_000)
         );
     }
 
     #[test]
-    fn shared_slot_keeps_nco_when_i_fit() {
-        let others = [sp(7_074_000, 3_000)];
-        assert_eq!(
-            plan_nco(Some(7_074_000), HW, &others, sp(7_150_000, 3_000)),
-            NcoPlan::Keep
-        );
-    }
-
-    #[test]
-    fn shared_slot_moves_nco_when_everyone_fits() {
-        let others = [sp(7_074_000, 3_000)];
-        // 7.200 is outside 7.074 ± 96 k, but 7.071..7.203 spans 132 kHz < 192 kHz.
-        assert_eq!(
-            plan_nco(Some(7_074_000), HW, &others, sp(7_200_000, 3_000)),
-            NcoPlan::Move((7_071_000 + 7_203_000) / 2)
-        );
-    }
-
-    #[test]
-    fn shared_slot_refuses_when_no_nco_fits() {
-        let others = [sp(7_074_000, 3_000)];
-        assert_eq!(
-            plan_nco(Some(7_074_000), HW, &others, sp(14_074_000, 3_000)),
-            NcoPlan::Refuse
-        );
-        // An auto-decode target pins the window just like a receiver.
-        let auto = [
-            sp(7_074_000, AUTO_TARGET_HALF_HZ),
-            sp(7_078_000, AUTO_TARGET_HALF_HZ),
-        ];
-        assert_eq!(
-            plan_nco(Some(7_074_000), HW, &auto, sp(7_300_000, 3_000)),
-            NcoPlan::Refuse
-        );
+    fn receiver_tune_outside_the_window_is_refused() {
+        // The whole passband has to fit, not just the carrier.
+        assert_eq!(window_offset(7_074_000, HW, 7_167_000, 3_000), Some(93_000));
+        assert_eq!(window_offset(7_074_000, HW, 7_167_001, 3_000), None);
+        assert_eq!(window_offset(7_074_000, HW, 14_074_000, 3_000), None);
+        // Large jumps must not wrap the i32 offset into range.
+        assert_eq!(window_offset(1, HW, u32::MAX, 3_000), None);
     }
 
     #[test]

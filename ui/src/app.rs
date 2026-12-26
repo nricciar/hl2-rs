@@ -183,6 +183,37 @@ impl VrxSlotCfg {
     }
 }
 
+/// The two VFOs of an RX slot: two offsets inside its window that the user
+/// flips between. They share one receiver (one is *live*, the other parked)
+/// and one mode / BW / gain; only the offset differs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Vfo {
+    #[default]
+    A,
+    B,
+}
+
+impl Vfo {
+    fn other(self) -> Self {
+        match self {
+            Vfo::A => Vfo::B,
+            Vfo::B => Vfo::A,
+        }
+    }
+    fn letter(self) -> &'static str {
+        match self {
+            Vfo::A => "A",
+            Vfo::B => "B",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Vfo::A => "VFO A",
+            Vfo::B => "VFO B",
+        }
+    }
+}
+
 /// Maximum rows kept in the FT8 decode log (newest-first, oldest dropped).
 const FT8_LOG_CAP: usize = 200;
 
@@ -354,10 +385,19 @@ struct Shared {
     vrx: RefCell<std::collections::BTreeMap<u8, hl2_common::VrxState>>,
     /// Other users' receivers on this radio, by slot (they pin the NCO).
     other_vrx: RefCell<BTreeMap<u8, Vec<hl2_common::VrxState>>>,
-    /// The absolute frequency this user wants to listen to per slot. The
-    /// slot's NCO is shared; the server places our receiver at this
-    /// frequency (offset from the NCO) via `tunevrx`.
+    /// The absolute frequency (NCO + offset) of our **live** VFO per slot.
     my_freq: RefCell<BTreeMap<u8, u32>>,
+    /// What the frequency control drives per slot: `true` = the NCO, `false`
+    /// = the live VFO. A missing slot = no choice made yet (NCO).
+    tune_nco: RefCell<BTreeMap<u8, bool>>,
+    /// Which VFO our receiver on the slot is on (missing = A).
+    live_vfo: RefCell<BTreeMap<u8, Vfo>>,
+    /// The other VFO's offset (Hz) per slot; missing until VFO B is first
+    /// used. Local to this tab: the server only knows the live one.
+    parked: RefCell<BTreeMap<u8, i32>>,
+    /// Why the last tuning step was refused, and on which slot: shown under
+    /// that slot's digits until the next one.
+    tune_note: RefCell<Option<(u8, String)>>,
     /// Auto-decode monitors (headless), keyed by RX slot, mirrored from
     /// `SharedState.auto_monitors`. Presence of a slot = auto decode is on
     /// for that slot; the `Vec` carries the (mode, target-frequency) readout.
@@ -441,6 +481,10 @@ impl Shared {
             vrx: RefCell::new(std::collections::BTreeMap::new()),
             other_vrx: RefCell::new(BTreeMap::new()),
             my_freq: RefCell::new(BTreeMap::new()),
+            tune_nco: RefCell::new(BTreeMap::new()),
+            live_vfo: RefCell::new(BTreeMap::new()),
+            parked: RefCell::new(BTreeMap::new()),
+            tune_note: RefCell::new(None),
             auto_monitors: RefCell::new(std::collections::BTreeMap::new()),
             vrx_cfg: RefCell::new(std::collections::BTreeMap::new()),
             vrx_levels: RefCell::new(std::collections::BTreeMap::new()),
@@ -563,7 +607,7 @@ impl Shared {
                     // Default start frequency: RX1 at 14.074 MHz. Server-side
                     // this registers the RX1 slot in the fanout
                     sh.my_freq.borrow_mut().insert(1, 14_074_000);
-                    Shared::send_tune_vrx(sh, 1, 14_074_000);
+                    Shared::send_tune(sh, 1, 14_074_000);
                 }
             }
 
@@ -579,6 +623,8 @@ impl Shared {
             *sh.oc_bits.borrow_mut() = resp.state.oc_bits;
             *sh.filter_bank.borrow_mut() = resp.state.filter_bank;
             *sh.active_band.borrow_mut() = resp.state.active_band;
+            // Needs the previous NCOs, so before they are overwritten.
+            sh.follow_parked(&resp.state);
             // Mirror the per-slot NCO map so the frequency heading can show
             // the currently selected source's tune (see `freq_for`).
             *sh.tuning.borrow_mut() = resp.state.tuning.clone();
@@ -654,6 +700,15 @@ impl Shared {
             // decoders the server is running against known band frequencies).
             *sh.auto_monitors.borrow_mut() = resp.state.auto_monitors.clone();
             sh.set_cw_skimmers(resp.state.cw_skimmers.clone());
+            // Auto decode on → the control defaults to the VFO, unless the
+            // user already chose. Only ever set here, never unset: an NCO
+            // move briefly drops the slot's decoders from the state while
+            // the server rebuilds them.
+            for slot in 1..=Self::RX_SLOTS as u8 {
+                if sh.auto_on(slot) {
+                    sh.tune_nco.borrow_mut().entry(slot).or_insert(false);
+                }
+            }
             // Reconcile the server's per-slot receiver set with what the
             // operator wants per the auto-lifecycle model (active tab spawned
             // + their mute; non-active unmuted kept alive; non-active muted
@@ -683,6 +738,10 @@ impl Shared {
         }
 
         if let Some(err) = &resp.error {
+            if resp.id == TUNE_VRX_ID || resp.id == TUNE_ID {
+                *sh.tune_note.borrow_mut() =
+                    sh.spectrum_source.borrow().map(|slot| (slot, err.clone()));
+            }
             let new = format!("error: {}", err);
             let changed = *sh.status.borrow() != new;
             *sh.status.borrow_mut() = new;
@@ -827,6 +886,10 @@ impl Shared {
         self.vrx.borrow_mut().clear();
         self.other_vrx.borrow_mut().clear();
         self.my_freq.borrow_mut().clear();
+        self.tune_nco.borrow_mut().clear();
+        self.live_vfo.borrow_mut().clear();
+        self.parked.borrow_mut().clear();
+        *self.tune_note.borrow_mut() = None;
         self.vrx_levels.borrow_mut().clear();
         self.vrx_floor_db.borrow_mut().clear();
         self.auto_monitors.borrow_mut().clear();
@@ -1108,9 +1171,8 @@ impl Shared {
     /// Send a `setvrx` command **for the currently-targeted slot**
     /// ([`Shared::vrx_slot`]), enabling / rebuilding that slot's virtual
     /// receiver with the panel's current editor values (`vrx_sideband` /
-    /// `vrx_bw_hz` / `vrx_gain_db`). Offset is fixed at 0 (one receiver per
-    /// slot, centred on the tune). NCO offset is part of the wire `VrxCfg`
-    /// but not exposed in the panel yet.
+    /// `vrx_bw_hz` / `vrx_gain_db`), at the live VFO's offset. The settings
+    /// are per slot: both VFOs use them.
     ///
     /// Server-side, a same-mode `setvrx` (change to BW / gain / offset) is
     /// applied **in-place** on the running receiver (no decode-thread
@@ -1141,9 +1203,9 @@ impl Shared {
 
     /// Enable / disable the auto-decoder on one RX slot (`autodecode { slot,
     /// enabled }`). While enabled, the server runs a headless FT8/JS8 decoder
-    /// for every known band frequency inside the slot's EP6 window and the
-    /// slot's NCO stepper is locked in the UI (the decoders are built against
-    /// that NCO; a stray `Tune` tears them down on the server).
+    /// for every known band frequency inside the slot's EP6 window. They pin
+    /// the slot's NCO (the server refuses a `tune` that would push one out),
+    /// so the frequency control defaults to the VFO while it is on.
     fn send_auto_decode(sh: &Rc<Self>, slot: u8, enabled: bool) {
         let msg = format!(
             r#"{{"id":11,"cmd":"autodecode","data":{{"slot":{slot},"enabled":{enabled}}}}}"#
@@ -1330,38 +1392,63 @@ impl Shared {
         }
     }
 
-    /// The NCO (Hz) the frequency heading shows:
+    /// The frequency (Hz) the frequency control shows and steps:
     ///
-    /// * **EP6 slot**: the slot's NCO from the tuning map, or `0` when it
-    ///   hasn't been tuned yet. A `0` readout is meaningful and *active* —
-    ///   the stepper is greyed off (`.off`) only for EP4 or when the radio
-    ///   is stopped; for an untuned EP6 slot it renders `0.000.000` and
-    ///   the first digit-click sends `tune(slot, new_hz)` to activate it.
+    /// * **EP6 slot**: the slot's NCO, or the live VFO (NCO + offset),
+    ///   whichever the toggle selects (see [`Shared::nco_mode`]). An untuned
+    ///   slot shows its last frequency or `0`; the first digit-click tunes
+    ///   (and so activates) it.
     /// * **EP4** (raw wideband): no NCO exists, so `0` — the stepper
     ///   additionally gets the `ep4` flag from the caller, forcing the `.off`
     ///   class and a descriptive tooltip.
-    ///
-    /// With a shared NCO this is *our* listening frequency on the slot
-    /// (`my_freq`), falling back to the NCO when we haven't picked one.
     fn freq_for(&self) -> Option<u32> {
-        match *self.spectrum_source.borrow() {
-            Some(slot) => Some(
-                self.my_freq
-                    .borrow()
-                    .get(&slot)
-                    .copied()
-                    .unwrap_or_else(|| self.tuning.borrow().get(&slot).copied().unwrap_or(0)),
-            ),
-            None => Some(0),
-        }
+        let Some(slot) = *self.spectrum_source.borrow() else {
+            return Some(0);
+        };
+        Some(match self.nco(slot) {
+            Some(nco) if self.nco_mode(slot) => nco,
+            Some(nco) => add_offset(nco, self.my_offset(slot)),
+            None => self.my_freq.borrow().get(&slot).copied().unwrap_or(0),
+        })
     }
 
-    /// Our receiver's offset from the slot's (shared) NCO: where `my_freq`
+    /// The slot's NCO (Hz), `None` while untuned.
+    fn nco(&self, slot: u8) -> Option<u32> {
+        self.tuning.borrow().get(&slot).copied().filter(|n| *n != 0)
+    }
+
+    /// Whether the frequency control drives the NCO (else the live VFO). An
+    /// untuned slot has no window to move a VFO in, so there it always does.
+    fn nco_mode(&self, slot: u8) -> bool {
+        self.nco(slot).is_none() || self.tune_nco.borrow().get(&slot).copied().unwrap_or(true)
+    }
+
+    fn live_vfo(&self, slot: u8) -> Vfo {
+        self.live_vfo
+            .borrow()
+            .get(&slot)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Auto decode is running on `slot` (digital decoders or CW skimmer).
+    fn auto_on(&self, slot: u8) -> bool {
+        self.auto_monitors
+            .borrow()
+            .get(&slot)
+            .is_some_and(|v| !v.is_empty())
+            || self
+                .cw_skimmers
+                .borrow()
+                .get(&slot)
+                .is_some_and(|v| !v.is_empty())
+    }
+
+    /// Our live VFO's offset from the slot's (shared) NCO: where `my_freq`
     /// sits in the window, else wherever the server has it, else centred.
     fn my_offset(&self, slot: u8) -> i32 {
-        let nco = self.tuning.borrow().get(&slot).copied().filter(|n| *n != 0);
         let half = (*self.speed_hz.borrow() / 2) as i64;
-        if let (Some(nco), Some(f)) = (nco, self.my_freq.borrow().get(&slot).copied()) {
+        if let (Some(nco), Some(f)) = (self.nco(slot), self.my_freq.borrow().get(&slot).copied()) {
             let off = f as i64 - nco as i64;
             if off.abs() < half {
                 return off as i32;
@@ -1374,11 +1461,103 @@ impl Shared {
             .unwrap_or(0)
     }
 
-    /// Put our receiver on `slot` at `freq_hz`; the server moves the shared
-    /// NCO only if every other receiver still fits (else it refuses).
+    /// The largest offset that keeps our receiver inside the slot's window
+    /// (the server applies the same rule).
+    fn max_offset(&self, slot: u8) -> i32 {
+        (*self.speed_hz.borrow() / 2) as i32 - self.cfg_for(slot).bw_hz as i32
+    }
+
+    /// Point the frequency control at the NCO (`None`) or at a VFO. Picking
+    /// the parked VFO also makes it live: our receiver moves to its offset
+    /// (in place, no rebuild).
+    fn select_tuning(sh: &Rc<Self>, slot: u8, vfo: Option<Vfo>) {
+        *sh.tune_note.borrow_mut() = None;
+        sh.tune_nco.borrow_mut().insert(slot, vfo.is_none());
+        if let (Some(vfo), Some(nco)) = (vfo, sh.nco(slot)) {
+            if vfo != sh.live_vfo(slot) {
+                let cur = sh.my_offset(slot);
+                let max = sh.max_offset(slot).max(0);
+                let next = sh
+                    .parked
+                    .borrow()
+                    .get(&slot)
+                    .map_or(cur, |o| (*o).clamp(-max, max));
+                sh.parked.borrow_mut().insert(slot, cur);
+                sh.live_vfo.borrow_mut().insert(slot, vfo);
+                if next != cur {
+                    Shared::tune_vfo(sh, slot, add_offset(nco, next));
+                }
+            }
+        }
+        sh.notify();
+    }
+
+    /// Move the live VFO to `freq_hz`; refused outside the slot's window.
+    fn tune_vfo(sh: &Rc<Self>, slot: u8, freq_hz: u32) {
+        if let Some(nco) = sh.nco(slot) {
+            let max = sh.max_offset(slot).max(0) as i64;
+            if (freq_hz as i64 - nco as i64).abs() > max {
+                *sh.tune_note.borrow_mut() = Some((
+                    slot,
+                    format!(
+                        "{} is outside the window; use NCO to move it",
+                        fmt_dots(freq_hz)
+                    ),
+                ));
+                return;
+            }
+        }
+        *sh.tune_note.borrow_mut() = None;
+        sh.my_freq.borrow_mut().insert(slot, freq_hz);
+        if *sh.started.borrow() {
+            Shared::send_tune_vrx(sh, slot, freq_hz);
+        }
+    }
+
+    /// Move the slot's NCO to `freq_hz`; the live VFO keeps its offset.
+    fn tune_nco(sh: &Rc<Self>, slot: u8, freq_hz: u32) {
+        *sh.tune_note.borrow_mut() = None;
+        let off = sh.my_offset(slot);
+        sh.my_freq
+            .borrow_mut()
+            .insert(slot, add_offset(freq_hz, off));
+        if *sh.started.borrow() {
+            // Shown at once; the server's reply is the truth (it may refuse).
+            sh.tuning.borrow_mut().insert(slot, freq_hz);
+            Shared::send_tune(sh, slot, freq_hz);
+        }
+    }
+
+    /// The server only knows the live VFO, so carry the parked ones along
+    /// when a new state moves an NCO (see [`parked_shift`]).
+    fn follow_parked(&self, st: &hl2_common::SharedState) {
+        for (slot, off) in self.parked.borrow_mut().iter_mut() {
+            let new_nco = st.tuning.get(slot).copied().filter(|n| *n != 0);
+            if let (Some(old), Some(new)) = (self.nco(*slot), new_nco) {
+                let new_off = st.vrx.get(slot).map(|v| v.offset_hz);
+                *off += parked_shift(old, new, self.my_offset(*slot), new_off);
+            }
+        }
+    }
+
+    /// Move the slot's NCO, i.e. its spectrum window. Our receiver keeps its
+    /// offset; the server refuses if it would strand another user's receiver
+    /// or an auto-decoder.
+    fn send_tune(sh: &Rc<Self>, slot: u8, freq_hz: u32) {
+        let msg = format!(
+            r#"{{"id":{TUNE_ID},"cmd":"tune","data":{{"slot":{slot},"freq_hz":{freq_hz}}}}}"#
+        );
+        if let Some(c) = sh.client.borrow().as_ref() {
+            let _ = c.send_text(&msg);
+        }
+    }
+
+    /// Put our receiver on `slot` at `freq_hz` by moving its offset; the NCO
+    /// stays put.
     fn send_tune_vrx(sh: &Rc<Self>, slot: u8, freq_hz: u32) {
-        let msg =
-            format!(r#"{{"id":4,"cmd":"tunevrx","data":{{"slot":{slot},"freq_hz":{freq_hz}}}}}"#);
+        let msg = format!(
+            r#"{{"id":{TUNE_VRX_ID},"cmd":"tunevrx","data":{{"slot":{slot},"freq_hz":{freq_hz}}}}}"#
+        );
         if let Some(c) = sh.client.borrow().as_ref() {
             let _ = c.send_text(&msg);
         }
@@ -1502,6 +1681,41 @@ fn is_current(sh: &Shared, my_id: u64) -> bool {
     sh.client.borrow().as_ref().map(|c| c.id()) == Some(my_id)
 }
 
+/// Request ids of the tuning commands, so a refusal can be shown next to the
+/// frequency control.
+const TUNE_VRX_ID: u64 = 4;
+const TUNE_ID: u64 = 17;
+
+fn add_offset(nco: u32, off: i32) -> u32 {
+    nco.saturating_add_signed(off)
+}
+
+/// How far a parked VFO's offset moves when the slot's NCO goes from
+/// `old_nco` to `new_nco`, judged by what the server did to our live
+/// receiver's offset (`old_off` → `new_off`, `None` = no receiver there):
+///
+/// * the offset absorbed the move → someone else moved the NCO and our
+///   receiver kept its frequency, so the parked VFO keeps its too;
+/// * the offset stayed → our own NCO tune (or a refused one being rolled
+///   back): both VFOs ride along with the NCO.
+fn parked_shift(old_nco: u32, new_nco: u32, old_off: i32, new_off: Option<i32>) -> i32 {
+    let d = new_nco as i64 - old_nco as i64;
+    let absorbed = new_off.is_none_or(|o| o as i64 - old_off as i64 == -d);
+    // Past the i32 range the parked VFO is far outside any window anyway.
+    if absorbed {
+        i32::try_from(-d).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+/// `14_074_000` → `"14.074.000"`, grouped like the digit stepper.
+fn fmt_dots(hz: u32) -> String {
+    let s = fmt_freq(hz);
+    let cut = s.len() - 6;
+    format!("{}.{}.{}", &s[..cut], &s[cut..cut + 3], &s[cut + 3..])
+}
+
 /// The display string for the frequency heading: fixed 8-digit decimal Hz,
 /// zero-padded (`14_074_000` → `"14074000"`). The digit stepper works on this
 /// string, one position per digit. Positions run MSB→LSB, so position `p`
@@ -1553,7 +1767,7 @@ fn freq_stepper(sh: Rc<Shared>, freq: Option<u32>, started: bool, ep4: bool) -> 
         return html! { <div class="fstep off"><span class="fstep-dot">{"— . — — — . — — —"}</span></div> };
     };
     let str_freq = fmt_freq(hz);
-    // The NCO is shared and the server arbitrates (a tune that would push
+    // The NCO is shared and the server arbitrates (a `tune` that would push
     // another user's receiver or an auto-decode target out of the window is
     // refused), so the stepper is never locked client-side.
     let enabled = started && !ep4;
@@ -1589,17 +1803,110 @@ fn freq_stepper(sh: Rc<Shared>, freq: Option<u32>, started: bool, ep4: bool) -> 
 }
 
 fn step_and_send(sh: &Rc<Shared>, f: impl Fn(u32) -> u32) {
-    let cur = sh.freq_for().unwrap_or(14_000_000);
-    let next = f(cur);
-    let slot = match *sh.spectrum_source.borrow() {
-        Some(s) => s,
-        None => *sh.tuning.borrow().keys().next().unwrap_or(&1),
+    let Some(slot) = *sh.spectrum_source.borrow() else {
+        return; // EP4: nothing to tune (the stepper is disabled there)
     };
-    sh.my_freq.borrow_mut().insert(slot, next);
-    if *sh.started.borrow() {
-        Shared::send_tune_vrx(sh, slot, next);
+    let next = f(sh.freq_for().unwrap_or(0));
+    if sh.nco_mode(slot) {
+        Shared::tune_nco(sh, slot, next);
+    } else {
+        Shared::tune_vfo(sh, slot, next);
     }
     sh.notify();
+}
+
+/// `[ NCO | VFO A | VFO B ]`: what the frequency control drives. The dot marks
+/// the VFO we hear, which matters while NCO is selected.
+fn vfo_toggle(sh: &Rc<Shared>, slot: Option<u8>, started: bool) -> Html {
+    let tuned = slot.is_some_and(|s| sh.nco(s).is_some());
+    let nco_mode = slot.is_none_or(|s| sh.nco_mode(s));
+    let live = slot.map_or(Vfo::A, |s| sh.live_vfo(s));
+    let button = |vfo: Option<Vfo>| {
+        let on = match vfo {
+            None => nco_mode,
+            Some(v) => !nco_mode && v == live,
+        };
+        let is_live = vfo == Some(live);
+        // A VFO lives inside the NCO's window: the slot must be tuned.
+        let disabled = !started || slot.is_none() || (vfo.is_some() && !tuned);
+        let title = match vfo {
+            None => "Digits tune the NCO: moves the spectrum window, and your receiver with it"
+                .to_string(),
+            Some(v) if v == live => format!(
+                "Digits tune {} inside the window; the spectrum stays put (you hear this VFO)",
+                v.label()
+            ),
+            Some(v) => format!(
+                "Listen on {} and tune it inside the window; the spectrum stays put",
+                v.label()
+            ),
+        };
+        let sh = sh.clone();
+        let onclick = Callback::from(move |_: MouseEvent| {
+            if let Some(slot) = slot {
+                Shared::select_tuning(&sh, slot, vfo);
+            }
+        });
+        html! {
+            <button type="button" class={classes!("vfo-btn", on.then_some("on"), is_live.then_some("live"))}
+                {title} {disabled} aria-pressed={on.to_string()} {onclick}>
+                {vfo.map_or("NCO", Vfo::label)}
+            </button>
+        }
+    };
+    html! {
+        <div class="vfo-toggle" role="group" aria-label="Frequency control tunes">
+            {button(None)}
+            {button(Some(Vfo::A))}
+            {button(Some(Vfo::B))}
+        </div>
+    }
+}
+
+/// The line under the digits: the half of (NCO, VFO) they are *not* showing,
+/// our offset, and why the last step was refused, if it was.
+fn vfo_info(sh: &Rc<Shared>, slot: Option<u8>, started: bool) -> Html {
+    let tuned = slot.and_then(|s| sh.nco(s).map(|n| (s, n)));
+    let Some((slot, nco)) = tuned.filter(|_| started) else {
+        return html! { <div class="vfo-info">{"\u{a0}"}</div> };
+    };
+    let off = sh.my_offset(slot);
+    let other = if sh.nco_mode(slot) {
+        format!(
+            "{} {}",
+            sh.live_vfo(slot).label(),
+            fmt_dots(add_offset(nco, off))
+        )
+    } else {
+        format!("NCO {}", fmt_dots(nco))
+    };
+    let zero = {
+        let sh = sh.clone();
+        Callback::from(move |_: MouseEvent| {
+            if let Some(nco) = sh.nco(slot) {
+                Shared::tune_vfo(&sh, slot, nco);
+            }
+            sh.notify();
+        })
+    };
+    html! {
+        <div class="vfo-info">
+            <span>{other}</span>
+            <span>{format!("offset {:+.3} kHz", off as f64 / 1000.0)}</span>
+            {if off != 0 {
+                html! {
+                    <button type="button" class="vfo-zero" onclick={zero}
+                        title="Zero the offset: put this VFO back on the NCO">{"zero"}</button>
+                }
+            } else {
+                Html::default()
+            }}
+            {match sh.tune_note.borrow().as_ref() {
+                Some((s, n)) if *s == slot => html! { <span class="vfo-note" role="status">{n.clone()}</span> },
+                _ => Html::default(),
+            }}
+        </div>
+    }
 }
 
 /// One J16 pin of the filter table as a compact toggle chip (same look as
@@ -1959,15 +2266,17 @@ fn draw_all(sh: &Shared) {
     // AM amber — a symmetric band about the tune.) On EP4 there is no DDC'd
     // baseband to place them against, so no overlays.
     let shown = *sh.spectrum_source.borrow();
-    let vrx_bands: Vec<(i32, String, u32)> = match (folded, shown) {
-        (false, Some(slot)) => sh
-            .vrx
-            .borrow()
-            .get(&slot)
-            .map(|v| vec![(v.offset_hz, vrx_mode_str_sideband(v), v.bw_hz)])
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    };
+    let vrx_band: Option<(i32, String, u32, &str)> = shown.and_then(|slot| {
+        let vrx = sh.vrx.borrow();
+        let v = vrx.get(&slot)?;
+        let label = sh.live_vfo(slot).letter();
+        Some((v.offset_hz, vrx_mode_str_sideband(v), v.bw_hz, label))
+    });
+    // The parked VFO, with the same mode / BW as the live one.
+    let parked_band: Option<(i32, &str)> = shown.and_then(|slot| {
+        let off = sh.parked.borrow().get(&slot).copied()?;
+        Some((off, sh.live_vfo(slot).other().letter()))
+    });
     // Other users' receivers on the displayed slot, drawn dimmed.
     let other_bands: Vec<(i32, String, u32)> = match (folded, shown) {
         (false, Some(slot)) => sh
@@ -2037,8 +2346,15 @@ fn draw_all(sh: &Shared) {
                 &pan, sb, *bw, w as usize, 250, center_hz, span_hz, *offset,
             );
         }
-        for (offset, sb, bw) in &vrx_bands {
-            canvas::draw_vrx_passband(&pan, sb, *bw, w as usize, 250, center_hz, span_hz, *offset);
+        if let Some((offset, sb, bw, label)) = &vrx_band {
+            if let Some((off, label)) = parked_band.filter(|(o, _)| o != offset) {
+                canvas::draw_parked_passband(
+                    &pan, sb, *bw, w as usize, 250, center_hz, span_hz, off, label,
+                );
+            }
+            canvas::draw_vrx_passband(
+                &pan, sb, *bw, w as usize, 250, center_hz, span_hz, *offset, label,
+            );
         }
         if !auto_bands.is_empty() {
             canvas::draw_auto_passbands(&pan, &auto_bands, w as usize, 250, center_hz, span_hz);
@@ -2058,8 +2374,15 @@ fn draw_all(sh: &Shared) {
         for (offset, sb, bw) in &other_bands {
             canvas::draw_other_passband(&wf, sb, *bw, w as usize, 256, center_hz, span_hz, *offset);
         }
-        for (offset, sb, bw) in &vrx_bands {
-            canvas::draw_vrx_passband(&wf, sb, *bw, w as usize, 256, center_hz, span_hz, *offset);
+        if let Some((offset, sb, bw, label)) = &vrx_band {
+            if let Some((off, label)) = parked_band.filter(|(o, _)| o != offset) {
+                canvas::draw_parked_passband(
+                    &wf, sb, *bw, w as usize, 256, center_hz, span_hz, off, label,
+                );
+            }
+            canvas::draw_vrx_passband(
+                &wf, sb, *bw, w as usize, 256, center_hz, span_hz, *offset, label,
+            );
         }
         if !auto_bands.is_empty() {
             canvas::draw_auto_passbands(&wf, &auto_bands, w as usize, 256, center_hz, span_hz);
@@ -2203,17 +2526,7 @@ pub fn app() -> Html {
     // Auto decode (headless digital + CW decoders on the *displayed* slot):
     // on/off state + compact mode-only readout with per-mode frequency tooltips.
     let auto_slot: Option<u8> = *sh.spectrum_source.borrow();
-    let auto_on: bool = auto_slot.is_some_and(|s| {
-        sh.auto_monitors
-            .borrow()
-            .get(&s)
-            .is_some_and(|v| !v.is_empty())
-            || sh
-                .cw_skimmers
-                .borrow()
-                .get(&s)
-                .is_some_and(|v| !v.is_empty())
-    });
+    let auto_on: bool = auto_slot.is_some_and(|s| sh.auto_on(s));
     let empty = yew::virtual_dom::VNode::VList(std::rc::Rc::new(yew::virtual_dom::VList::new()));
     let auto_row: Html = if let Some(slot) = auto_slot {
         // Group active monitors by mode so the bar shows compact mode names
@@ -2261,12 +2574,22 @@ pub fn app() -> Html {
                 <input
                     type="checkbox"
                     checked={auto_on}
-                    title={"Run headless digital & CW decoders on every known band frequency in this slot's window; locks the NCO while on. Hover a mode name for its frequency."}
+                    title={"Run headless digital & CW decoders on every known band frequency in this slot's window. They pin the NCO, so the frequency control switches to the VFO while on. Hover a mode name for its frequency."}
                     onchange={Callback::from(move |e: web_sys::Event| {
                         if let Some(dom) = e.target() {
                             if let Ok(cx) = dom.dyn_into::<HtmlInputElement>() {
                                 let on = cx.checked();
                                 if *sh_ad.started.borrow() {
+                                    // Off → back to the NCO. On → forget an
+                                    // earlier NCO choice, so the control
+                                    // switches to the VFO once the server
+                                    // reports decoders running.
+                                    *sh_ad.tune_note.borrow_mut() = None;
+                                    if !on {
+                                        sh_ad.tune_nco.borrow_mut().insert(slot, true);
+                                    } else if sh_ad.nco_mode(slot) {
+                                        sh_ad.tune_nco.borrow_mut().remove(&slot);
+                                    }
                                     Shared::send_auto_decode(&sh_ad, slot, on);
                                 }
                             }
@@ -2684,7 +3007,11 @@ pub fn app() -> Html {
 
                   <div class="controls-grid">
                       <div class="col-left">
-                           {freq_stepper(sh.clone(), freq, started, sh.spectrum_source.borrow().is_none())}
+                           <div class="tune-row">
+                               {freq_stepper(sh.clone(), freq, started, auto_slot.is_none())}
+                               {vfo_toggle(&sh, auto_slot, started)}
+                           </div>
+                           {vfo_info(&sh, auto_slot, started)}
                       </div>
 
                            // EP4 has no virtual receiver / audio, so the
@@ -2961,6 +3288,36 @@ pub fn app() -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fmt_dots_groups_digits() {
+        assert_eq!(fmt_dots(14_074_000), "14.074.000");
+        assert_eq!(fmt_dots(7_074_123), "07.074.123");
+        assert_eq!(fmt_dots(0), "00.000.000");
+        assert_eq!(fmt_dots(144_200_000), "144.200.000");
+    }
+
+    #[test]
+    fn parked_vfo_rides_along_with_my_own_nco_tune() {
+        // Our offset stayed: we moved the NCO.
+        assert_eq!(parked_shift(14_074_000, 14_100_000, 2_000, Some(2_000)), 0);
+        // Refused and rolled back by the server's echo.
+        assert_eq!(parked_shift(14_100_000, 14_074_000, 2_000, Some(2_000)), 0);
+    }
+
+    #[test]
+    fn parked_vfo_keeps_its_frequency_when_someone_else_tunes() {
+        // NCO up 26 kHz, our receiver stayed on frequency.
+        assert_eq!(
+            parked_shift(14_074_000, 14_100_000, 2_000, Some(-24_000)),
+            -26_000
+        );
+        // No receiver of ours on the slot (muted background tab).
+        assert_eq!(parked_shift(14_074_000, 14_100_000, 0, None), -26_000);
+        // NCO unchanged: only the live VFO moved.
+        assert_eq!(parked_shift(14_074_000, 14_074_000, 0, Some(1_000)), 0);
+        assert_eq!(parked_shift(14_074_000, 14_074_000, 0, None), 0);
+    }
 
     #[test]
     fn fmt_freq_zero_pads_to_eight_digits() {

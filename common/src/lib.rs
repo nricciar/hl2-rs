@@ -872,15 +872,16 @@ pub enum ClientCmd {
     },
     /// Stop the HL2 (all clients see `started=false`).
     Stop,
-    /// Write the NCO for a single receiver slot. The NCO is shared: refused
-    /// if another user's receiver or a running auto-decode target would fall
-    /// outside the slot's new window; other users' receivers keep their
-    /// absolute frequency (their offsets shift).
+    /// Tune the NCO of one receiver slot (moves the spectrum window). **My**
+    /// receiver on the slot keeps its offset, so it moves along; other users'
+    /// receivers keep their absolute frequency (their offsets shift). The NCO
+    /// is shared: refused if another user's receiver or a running auto-decode
+    /// target would fall outside the slot's new window.
     Tune { slot: u8, freq_hz: u32 },
-    /// Put **my** receiver on `slot` at absolute frequency `freq_hz`. Alone on
-    /// the slot → the NCO follows (offset 0). Otherwise my receiver's offset
-    /// moves within the current window, or the NCO moves if everyone still
-    /// fits, else the command is refused and nothing changes.
+    /// Put **my** receiver on `slot` at absolute frequency `freq_hz` by moving
+    /// its offset. Never moves the NCO: refused if the receiver wouldn't fit
+    /// in the slot's current window. (An untuned slot has no window yet; there
+    /// the NCO is tuned to `freq_hz`.)
     TuneVrx { slot: u8, freq_hz: u32 },
     /// Set the RX low-noise-amplifier gain (dB). Range −12…+48
     SetLnaGain { gain_db: i8 },

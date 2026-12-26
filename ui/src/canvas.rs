@@ -333,7 +333,18 @@ pub fn paint_waterfall(
     draw_center_cursor_and_ruler(ctx, center_hz, span_hz, w, h, false, folded);
 }
 
-/// Shade the virtual-receiver channel-select passband on the spectrum.
+/// Whose band [`passband`] draws, and so how.
+#[derive(Clone, Copy)]
+enum BandStyle<'a> {
+    /// The VFO we hear: filled, tagged with its letter.
+    Live(&'a str),
+    /// Our other VFO: outline only, tagged with its letter.
+    Parked(&'a str),
+    /// Another user's receiver: a faint neutral strip.
+    Other,
+}
+
+/// Shade the live VFO's channel-select passband on the spectrum.
 pub fn draw_vrx_passband(
     ctx: &CanvasRenderingContext2d,
     sideband: &str,
@@ -343,9 +354,30 @@ pub fn draw_vrx_passband(
     center_hz: Option<u32>,
     span_hz: u32,
     offset_hz: i32,
+    label: &str,
 ) {
+    let style = BandStyle::Live(label);
     passband(
-        ctx, sideband, bw_hz, w, h, center_hz, span_hz, offset_hz, false,
+        ctx, sideband, bw_hz, w, h, center_hz, span_hz, offset_hz, style,
+    );
+}
+
+/// Outline the parked VFO's passband.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_parked_passband(
+    ctx: &CanvasRenderingContext2d,
+    sideband: &str,
+    bw_hz: u32,
+    w: usize,
+    h: usize,
+    center_hz: Option<u32>,
+    span_hz: u32,
+    offset_hz: i32,
+    label: &str,
+) {
+    let style = BandStyle::Parked(label);
+    passband(
+        ctx, sideband, bw_hz, w, h, center_hz, span_hz, offset_hz, style,
     );
 }
 
@@ -363,7 +395,15 @@ pub fn draw_other_passband(
     offset_hz: i32,
 ) {
     passband(
-        ctx, sideband, bw_hz, w, h, center_hz, span_hz, offset_hz, true,
+        ctx,
+        sideband,
+        bw_hz,
+        w,
+        h,
+        center_hz,
+        span_hz,
+        offset_hz,
+        BandStyle::Other,
     );
 }
 
@@ -377,7 +417,7 @@ fn passband(
     center_hz: Option<u32>,
     span_hz: u32,
     offset_hz: i32,
-    dim: bool,
+    style: BandStyle,
 ) {
     let Some(center) = center_hz else { return };
     if bw_hz == 0 || w == 0 || h == 0 {
@@ -420,7 +460,7 @@ fn passband(
     if x1 <= x0 {
         return;
     }
-    let color = if dim {
+    let color = if matches!(style, BandStyle::Other) {
         "rgba(200, 200, 200, 0.08)" // neutral — another user's receiver
     } else if sideband == "lsb" {
         "rgba(96, 160, 255, 0.18)" // blue — LSB below the tune
@@ -431,11 +471,13 @@ fn passband(
     } else {
         "rgba(76, 215, 125, 0.18)" // green — USB above the tune
     };
-    ctx.set_fill_style_str(color);
-    let bw = (x1 - x0 + 1.0).max(1.0);
-    ctx.fill_rect(x0 - 0.5, 0.0, bw, h as f64);
+    if !matches!(style, BandStyle::Parked(_)) {
+        ctx.set_fill_style_str(color);
+        let bw = (x1 - x0 + 1.0).max(1.0);
+        ctx.fill_rect(x0 - 0.5, 0.0, bw, h as f64);
+    }
     // Hairline at each band edge so a very-narrow passband is still visible.
-    ctx.set_stroke_style_str(if dim {
+    ctx.set_stroke_style_str(if matches!(style, BandStyle::Other) {
         "rgba(255, 255, 255, 0.12)"
     } else {
         "rgba(255, 255, 255, 0.25)"
@@ -447,6 +489,21 @@ fn passband(
         ctx.line_to(x, h as f64);
         let _ = ctx.stroke();
     }
+    // The VFO letter, centred on the carrier near the bottom (clear of the
+    // ruler and the CW labels at the top).
+    let (label, ink) = match style {
+        BandStyle::Live(l) => (l, "rgba(255, 255, 255, 0.95)"),
+        BandStyle::Parked(l) => (l, "rgba(255, 255, 255, 0.6)"),
+        BandStyle::Other => return,
+    };
+    let x = xf(centre).clamp(7.0, (w as f64 - 7.0).max(7.0));
+    let y = h as f64 - 18.0;
+    ctx.set_fill_style_str("rgba(15, 18, 24, 0.75)");
+    ctx.fill_rect(x - 6.0, y - 10.0, 12.0, 13.0);
+    ctx.set_fill_style_str(ink);
+    ctx.set_font("bold 11px monospace");
+    ctx.set_text_align("center");
+    let _ = ctx.fill_text(label, x, y);
 }
 
 /// Shade the auto-decoder passbands on the spectrum: one grey, mostly
