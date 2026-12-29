@@ -279,6 +279,7 @@ pub enum VrxMode {
     Wspr,
     Fst4,
     Q65,
+    Vara,
 }
 
 /// A client's request to create (or update) the single virtual receiver

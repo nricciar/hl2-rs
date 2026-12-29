@@ -45,6 +45,7 @@ enum VrxModeChoice {
     Wspr,
     Fst4,
     Q65,
+    Vara,
 }
 
 /// Each tick on the S-meter bar: `(label, position)` where `position` is
@@ -120,6 +121,7 @@ impl VrxModeChoice {
             VrxModeChoice::Wspr => "wspr",
             VrxModeChoice::Fst4 => "fst4",
             VrxModeChoice::Q65 => "q65",
+            VrxModeChoice::Vara => "vara",
         }
     }
     fn parse(s: &str) -> Self {
@@ -136,6 +138,7 @@ impl VrxModeChoice {
             "wspr" => VrxModeChoice::Wspr,
             "fst4" => VrxModeChoice::Fst4,
             "q65" => VrxModeChoice::Q65,
+            "vara" => VrxModeChoice::Vara,
             _ => VrxModeChoice::Usb,
         }
     }
@@ -152,7 +155,8 @@ impl VrxModeChoice {
             | VrxModeChoice::Ft4
             | VrxModeChoice::Wspr
             | VrxModeChoice::Fst4
-            | VrxModeChoice::Q65 => 3_000,
+            | VrxModeChoice::Q65
+            | VrxModeChoice::Vara => 3_000,
             VrxModeChoice::Usb | VrxModeChoice::Lsb => 2_600,
         }
     }
@@ -219,13 +223,14 @@ impl Vfo {
 const DECODE_LOG_CAP: usize = 200;
 
 /// Modes that write to the decode log, in filter order.
-const LOG_MODES: [hl2_common::VrxMode; 6] = [
+const LOG_MODES: [hl2_common::VrxMode; 7] = [
     hl2_common::VrxMode::Ft8,
     hl2_common::VrxMode::Ft4,
     hl2_common::VrxMode::Js8,
     hl2_common::VrxMode::Wspr,
     hl2_common::VrxMode::Fst4,
     hl2_common::VrxMode::Q65,
+    hl2_common::VrxMode::Vara,
 ];
 
 /// Add decoded rows to the log, latest activity last. A row continuing a
@@ -1069,6 +1074,7 @@ impl Shared {
                 hl2_common::VrxMode::Wspr => VrxModeChoice::Wspr,
                 hl2_common::VrxMode::Fst4 => VrxModeChoice::Fst4,
                 hl2_common::VrxMode::Q65 => VrxModeChoice::Q65,
+                hl2_common::VrxMode::Vara => VrxModeChoice::Vara,
             };
             cfg.insert(
                 slot,
@@ -1352,6 +1358,7 @@ impl Shared {
                 VrxModeChoice::Wspr => hl2_common::VrxMode::Wspr,
                 VrxModeChoice::Fst4 => hl2_common::VrxMode::Fst4,
                 VrxModeChoice::Q65 => hl2_common::VrxMode::Q65,
+                VrxModeChoice::Vara => hl2_common::VrxMode::Vara,
                 VrxModeChoice::Usb => hl2_common::VrxMode::Usb,
             },
             bw_hz: c.bw_hz,
@@ -1747,6 +1754,7 @@ fn vrx_cmd_msg(slot: u8, offset_hz: i32, mode: &str, bw_hz: u32, gain_db: f32) -
         "wspr" => hl2_common::VrxMode::Wspr,
         "fst4" => hl2_common::VrxMode::Fst4,
         "q65" => hl2_common::VrxMode::Q65,
+        "vara" => hl2_common::VrxMode::Vara,
         _ => hl2_common::VrxMode::Usb,
     };
     let cfg = hl2_common::VrxCfg {
@@ -2509,6 +2517,7 @@ fn vrx_mode_label(m: &hl2_common::VrxMode) -> String {
         hl2_common::VrxMode::Wspr => "WSPR".to_string(),
         hl2_common::VrxMode::Fst4 => "FST4".to_string(),
         hl2_common::VrxMode::Q65 => "Q65".to_string(),
+        hl2_common::VrxMode::Vara => "VARA".to_string(),
         hl2_common::VrxMode::Am => "AM".to_string(),
         hl2_common::VrxMode::Fm => "FM".to_string(),
         hl2_common::VrxMode::FmNarrow => "NFM".to_string(),
@@ -2670,6 +2679,7 @@ pub fn app() -> Html {
                     hl2_common::VrxMode::Wspr => "WSPR",
                     hl2_common::VrxMode::Fst4 => "FST4",
                     hl2_common::VrxMode::Q65 => "Q65",
+                    hl2_common::VrxMode::Vara => "VARA",
                     _ => "MODE",
                 };
                 let freq = format!("{} MHz", fmt_freq(m.freq_hz));
@@ -2784,6 +2794,7 @@ pub fn app() -> Html {
                 | hl2_common::VrxMode::Wspr
                 | hl2_common::VrxMode::Fst4
                 | hl2_common::VrxMode::Q65
+                | hl2_common::VrxMode::Vara
         )
     };
     let digital_on: bool = sh13.vrx.borrow().values().any(|v| is_digital(v.mode))
@@ -3260,6 +3271,7 @@ pub fn app() -> Html {
                               <option value="wspr">{"WSPR"}</option>
                               <option value="fst4">{"FST4"}</option>
                               <option value="q65">{"Q65"}</option>
+                              <option value="vara">{"VARA"}</option>
                           </select>
                      </div>
                      <div class="cfg-block">

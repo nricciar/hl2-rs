@@ -35,10 +35,10 @@ use hl2::protocol::{ADC_CLOCK_HZ, IQ_PAIRS_PER_BLOCK};
 use hl2::receiver::{
     AUTO_MODES, AudioConfig, AutoLna, AutoMode, BufSink, BufSinkHandle, ChannelSpec,
     FftChannelizer, Fst4Period, Fst4Tap, Ft4Tap, Ft8Tap, Js8SharedDecoder, Js8Tap, Mode, Q65Period,
-    Q65Tap, ReceiverConfig, Sideband, VirtualReceiver, WsprTap, decode_closed_slot,
-    fst4_decode_closed_slot, fst4_shared, ft4_decode_closed_slot, ft4_shared, js8_shared, js8_step,
-    q65_decode_closed_slot, q65_shared, shared, wideband_peak_dbfs, wspr_decode_closed_slot,
-    wspr_shared,
+    Q65Tap, ReceiverConfig, Sideband, VaraSharedDecoder, VaraTap, VirtualReceiver, WsprTap,
+    decode_closed_slot, fst4_decode_closed_slot, fst4_shared, ft4_decode_closed_slot, ft4_shared,
+    js8_shared, js8_step, q65_decode_closed_slot, q65_shared, shared, vara_shared, vara_step,
+    wideband_peak_dbfs, wspr_decode_closed_slot, wspr_shared,
 };
 use hl2::{DEFAULT_LNA_GAIN_DB, Hl2, Hl2Event, discover};
 use hl2_common::{
@@ -59,6 +59,7 @@ fn auto_to_vrx_mode(m: AutoMode) -> VrxMode {
         AutoMode::Wspr => VrxMode::Wspr,
         AutoMode::Fst4 => VrxMode::Fst4,
         AutoMode::Q65 => VrxMode::Q65,
+        AutoMode::Vara => VrxMode::Vara,
     }
 }
 
@@ -2372,6 +2373,7 @@ async fn spawn_vrx(
         VrxMode::Wspr => (Mode::Wspr, VRX_FT8_RATE_HZ),
         VrxMode::Fst4 => (Mode::Fst4, VRX_FT8_RATE_HZ),
         VrxMode::Q65 => (Mode::Q65, VRX_FT8_RATE_HZ),
+        VrxMode::Vara => (Mode::Vara, VRX_FT8_RATE_HZ),
     };
     let state = VrxState {
         slot: cfg.slot,
@@ -2472,6 +2474,22 @@ async fn spawn_vrx(
             let tap = std::sync::Arc::new(Q65Tap::from_shared(dec.clone()))
                 as std::sync::Arc<dyn hl2::receiver::RawSampleTap>;
             let task = spawn_q65_decode(
+                dec,
+                fanout.clone(),
+                cfg.slot,
+                state,
+                Some(owner.clone()),
+                vrx_rf.clone(),
+                pskrep.clone(),
+            );
+            (Some(tap), Some(task))
+        }
+        VrxMode::Vara => {
+            let dec = vara_shared();
+            arm_vara_env_watches(&dec);
+            let tap = std::sync::Arc::new(VaraTap::from_shared(dec.clone()))
+                as std::sync::Arc<dyn hl2::receiver::RawSampleTap>;
+            let task = spawn_vara_decode(
                 dec,
                 fanout.clone(),
                 cfg.slot,
@@ -2734,6 +2752,22 @@ fn spawn_slot_auto_bank(
                     dec.lock().unwrap().set_group_delay_samples(group_delay);
                     let tap = std::sync::Arc::new(Q65Tap::from_shared(dec.clone()));
                     let task = spawn_q65_decode(
+                        dec,
+                        fanout.clone(),
+                        slot,
+                        vrx_state,
+                        None,
+                        rf.clone(),
+                        pskrep.clone(),
+                    );
+                    (tap, task)
+                }
+                AutoMode::Vara => {
+                    let dec = vara_shared();
+                    dec.lock().unwrap().set_group_delay_samples(group_delay);
+                    arm_vara_env_watches(&dec);
+                    let tap = std::sync::Arc::new(VaraTap::from_shared(dec.clone()));
+                    let task = spawn_vara_decode(
                         dec,
                         fanout.clone(),
                         slot,
@@ -3261,6 +3295,108 @@ fn spawn_js8_decode(
             }
         })
         .expect("spawn js8 decode thread");
+    DecodeTask {
+        stop,
+        thread: Some(th),
+    }
+}
+
+fn arm_vara_env_watches(shared: &VaraSharedDecoder) {
+    if let Ok(raw) = std::env::var("HL2_VARA_WATCH") {
+        if let Ok(mut guard) = shared.lock() {
+            for call in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                guard.watch_callsign(call);
+            }
+        }
+    }
+}
+
+fn append_vara_log(rf_hz: u32, msgs: &[hl2::receiver::VaraMessage]) {
+    let Ok(path) = std::env::var("HL2_VARA_LOG") else {
+        return;
+    };
+    if path.is_empty() {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write;
+        for m in msgs {
+            let _ = writeln!(
+                f,
+                "{},{},{:.1},{:.1},{}",
+                m.slot_ms, rf_hz, m.snr_db, m.cfo_hz, m.text
+            );
+        }
+    }
+}
+
+fn spawn_vara_decode(
+    shared: VaraSharedDecoder,
+    fanout: std::sync::Arc<Fanout>,
+    vrx_slot: u8,
+    vrx: VrxState,
+    owner: Option<ClientId>,
+    rf: RfRef,
+    pskrep: crate::pskrep_hook::SharedPsk,
+) -> DecodeTask {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let slot_name = vrx_slot;
+    let th = std::thread::Builder::new()
+        .name(format!("vrx-vara-decode-rx{slot_name}"))
+        .stack_size(MODE_DECODE_THREAD_STACK)
+        .spawn(move || {
+            loop {
+                if stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                for _ in 0..5 {
+                    if stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                if stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                match vara_step(&shared, now_ms) {
+                    Ok(msgs) if !msgs.is_empty() => {
+                        let mut vrx = vrx;
+                        vrx.offset_hz = rf.offset_hz();
+                        let rf_hz = rf.rf_hz();
+                        if std::env::var("HL2_DEBUG").is_ok() {
+                            for m in &msgs {
+                                eprintln!(
+                                    "[HUB] vara {} Hz ({:+.1} dB): {}",
+                                    rf_hz, m.snr_db, m.text
+                                );
+                            }
+                        }
+                        append_vara_log(rf_hz, &msgs);
+                        let (log, _spotted) = on_decodes(&msgs, vrx, rf_hz, &pskrep);
+                        let _ = fanout.send(WsEvent::Log {
+                            owner: owner.clone(),
+                            log,
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        if std::env::var("HL2_DEBUG").is_ok() {
+                            eprintln!("[HUB] vara decode err: {e}");
+                        }
+                    }
+                }
+            }
+        })
+        .expect("spawn vara decode thread");
     DecodeTask {
         stop,
         thread: Some(th),
