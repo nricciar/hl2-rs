@@ -34,7 +34,7 @@
 pub mod am;
 pub mod blanker;
 pub mod core;
-/// FT8/FT4/JS8/WSPR/FST4/Q65/VARA 12 kHz USB core — present only when a digital mode is enabled.
+/// FT8/FT4/JS8/WSPR/FST4/Q65/JTTY/VARA 12 kHz USB core — present only when a digital mode is enabled.
 #[cfg(any(
     feature = "ft8",
     feature = "ft4",
@@ -42,6 +42,7 @@ pub mod core;
     feature = "wspr",
     feature = "fst4",
     feature = "q65",
+    feature = "jtty",
     feature = "vara"
 ))]
 pub mod digital;
@@ -73,6 +74,7 @@ pub use core::{DemodCore, StandardDemod};
     feature = "wspr",
     feature = "fst4",
     feature = "q65",
+    feature = "jtty",
     feature = "vara"
 ))]
 pub use digital::DigitalCore;
@@ -93,6 +95,7 @@ pub type AmDemodulator = StandardDemod<AmCore>;
     feature = "wspr",
     feature = "fst4",
     feature = "q65",
+    feature = "jtty",
     feature = "vara"
 ))]
 pub type DigitalDemodulator = StandardDemod<DigitalCore>;
@@ -206,6 +209,9 @@ pub fn make_demod_tap(
             .demodulator(audio, tap),
         #[cfg(feature = "q65")]
         Mode::Q65 => digital::DigitalCore::new(source_rate_hz, source_center_hz, audio, "q65")
+            .demodulator(audio, tap),
+        #[cfg(feature = "jtty")]
+        Mode::Jtty => digital::DigitalCore::new(source_rate_hz, source_center_hz, audio, "jtty")
             .demodulator(audio, tap),
         #[cfg(feature = "vara")]
         Mode::Vara => digital::DigitalCore::new(source_rate_hz, source_center_hz, audio, "vara")

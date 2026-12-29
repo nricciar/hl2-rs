@@ -45,6 +45,7 @@ enum VrxModeChoice {
     Wspr,
     Fst4,
     Q65,
+    Jtty,
     Vara,
 }
 
@@ -121,6 +122,7 @@ impl VrxModeChoice {
             VrxModeChoice::Wspr => "wspr",
             VrxModeChoice::Fst4 => "fst4",
             VrxModeChoice::Q65 => "q65",
+            VrxModeChoice::Jtty => "jtty",
             VrxModeChoice::Vara => "vara",
         }
     }
@@ -138,6 +140,7 @@ impl VrxModeChoice {
             "wspr" => VrxModeChoice::Wspr,
             "fst4" => VrxModeChoice::Fst4,
             "q65" => VrxModeChoice::Q65,
+            "jtty" => VrxModeChoice::Jtty,
             "vara" => VrxModeChoice::Vara,
             _ => VrxModeChoice::Usb,
         }
@@ -156,6 +159,7 @@ impl VrxModeChoice {
             | VrxModeChoice::Wspr
             | VrxModeChoice::Fst4
             | VrxModeChoice::Q65
+            | VrxModeChoice::Jtty
             | VrxModeChoice::Vara => 3_000,
             VrxModeChoice::Usb | VrxModeChoice::Lsb => 2_600,
         }
@@ -223,24 +227,26 @@ impl Vfo {
 const DECODE_LOG_CAP: usize = 200;
 
 /// Modes that write to the decode log, in filter order.
-const LOG_MODES: [hl2_common::VrxMode; 7] = [
+const LOG_MODES: [hl2_common::VrxMode; 8] = [
     hl2_common::VrxMode::Ft8,
     hl2_common::VrxMode::Ft4,
     hl2_common::VrxMode::Js8,
     hl2_common::VrxMode::Wspr,
     hl2_common::VrxMode::Fst4,
     hl2_common::VrxMode::Q65,
+    hl2_common::VrxMode::Jtty,
     hl2_common::VrxMode::Vara,
 ];
 
 /// Add decoded rows to the log, latest activity last. A row continuing a
-/// message already listed (same slot and `id`) replaces it and moves up with
-/// the new rows, keeping the time the message started.
+/// message already listed (same slot, mode, and `id`) replaces it and moves up
+/// with the new rows, keeping the time the message started.
 fn append_decodes(log: &mut Vec<hl2_common::DecodeRow>, rows: Vec<hl2_common::DecodeRow>) {
     for mut row in rows {
         let earlier = row.id.and_then(|id| {
-            log.iter()
-                .rposition(|r| r.id == Some(id) && r.vrx.slot == row.vrx.slot)
+            log.iter().rposition(|r| {
+                r.id == Some(id) && r.vrx.slot == row.vrx.slot && r.vrx.mode == row.vrx.mode
+            })
         });
         if let Some(i) = earlier {
             row.slot_ms = log.remove(i).slot_ms;
@@ -1074,6 +1080,7 @@ impl Shared {
                 hl2_common::VrxMode::Wspr => VrxModeChoice::Wspr,
                 hl2_common::VrxMode::Fst4 => VrxModeChoice::Fst4,
                 hl2_common::VrxMode::Q65 => VrxModeChoice::Q65,
+                hl2_common::VrxMode::Jtty => VrxModeChoice::Jtty,
                 hl2_common::VrxMode::Vara => VrxModeChoice::Vara,
             };
             cfg.insert(
@@ -1358,6 +1365,7 @@ impl Shared {
                 VrxModeChoice::Wspr => hl2_common::VrxMode::Wspr,
                 VrxModeChoice::Fst4 => hl2_common::VrxMode::Fst4,
                 VrxModeChoice::Q65 => hl2_common::VrxMode::Q65,
+                VrxModeChoice::Jtty => hl2_common::VrxMode::Jtty,
                 VrxModeChoice::Vara => hl2_common::VrxMode::Vara,
                 VrxModeChoice::Usb => hl2_common::VrxMode::Usb,
             },
@@ -1754,6 +1762,7 @@ fn vrx_cmd_msg(slot: u8, offset_hz: i32, mode: &str, bw_hz: u32, gain_db: f32) -
         "wspr" => hl2_common::VrxMode::Wspr,
         "fst4" => hl2_common::VrxMode::Fst4,
         "q65" => hl2_common::VrxMode::Q65,
+        "jtty" => hl2_common::VrxMode::Jtty,
         "vara" => hl2_common::VrxMode::Vara,
         _ => hl2_common::VrxMode::Usb,
     };
@@ -2517,6 +2526,7 @@ fn vrx_mode_label(m: &hl2_common::VrxMode) -> String {
         hl2_common::VrxMode::Wspr => "WSPR".to_string(),
         hl2_common::VrxMode::Fst4 => "FST4".to_string(),
         hl2_common::VrxMode::Q65 => "Q65".to_string(),
+        hl2_common::VrxMode::Jtty => "JTTY".to_string(),
         hl2_common::VrxMode::Vara => "VARA".to_string(),
         hl2_common::VrxMode::Am => "AM".to_string(),
         hl2_common::VrxMode::Fm => "FM".to_string(),
@@ -2679,6 +2689,7 @@ pub fn app() -> Html {
                     hl2_common::VrxMode::Wspr => "WSPR",
                     hl2_common::VrxMode::Fst4 => "FST4",
                     hl2_common::VrxMode::Q65 => "Q65",
+                    hl2_common::VrxMode::Jtty => "JTTY",
                     hl2_common::VrxMode::Vara => "VARA",
                     _ => "MODE",
                 };
@@ -2794,6 +2805,7 @@ pub fn app() -> Html {
                 | hl2_common::VrxMode::Wspr
                 | hl2_common::VrxMode::Fst4
                 | hl2_common::VrxMode::Q65
+                | hl2_common::VrxMode::Jtty
                 | hl2_common::VrxMode::Vara
         )
     };
@@ -3271,6 +3283,7 @@ pub fn app() -> Html {
                               <option value="wspr">{"WSPR"}</option>
                               <option value="fst4">{"FST4"}</option>
                               <option value="q65">{"Q65"}</option>
+                              <option value="jtty">{"JTTY"}</option>
                               <option value="vara">{"VARA"}</option>
                           </select>
                      </div>

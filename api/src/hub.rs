@@ -34,10 +34,11 @@ use crate::spectrum::display_mags_into;
 use hl2::protocol::{ADC_CLOCK_HZ, IQ_PAIRS_PER_BLOCK};
 use hl2::receiver::{
     AUTO_MODES, AudioConfig, AutoLna, AutoMode, BufSink, BufSinkHandle, ChannelSpec,
-    FftChannelizer, Fst4Period, Fst4Tap, Ft4Tap, Ft8Tap, Js8SharedDecoder, Js8Tap, Mode, Q65Period,
-    Q65Tap, ReceiverConfig, Sideband, VaraSharedDecoder, VaraTap, VirtualReceiver, WsprTap,
-    decode_closed_slot, fst4_decode_closed_slot, fst4_shared, ft4_decode_closed_slot, ft4_shared,
-    js8_shared, js8_step, q65_decode_closed_slot, q65_shared, shared, vara_shared, vara_step,
+    FftChannelizer, Fst4Period, Fst4Tap, Ft4Tap, Ft8Tap, Js8SharedDecoder, Js8Tap,
+    JttySharedDecoder, JttyTap, Mode, Q65Period, Q65Tap, ReceiverConfig, Sideband,
+    VaraSharedDecoder, VaraTap, VirtualReceiver, WsprTap, decode_closed_slot,
+    fst4_decode_closed_slot, fst4_shared, ft4_decode_closed_slot, ft4_shared, js8_shared, js8_step,
+    jtty_shared, jtty_step, q65_decode_closed_slot, q65_shared, shared, vara_shared, vara_step,
     wideband_peak_dbfs, wspr_decode_closed_slot, wspr_shared,
 };
 use hl2::{DEFAULT_LNA_GAIN_DB, Hl2, Hl2Event, discover};
@@ -59,6 +60,7 @@ fn auto_to_vrx_mode(m: AutoMode) -> VrxMode {
         AutoMode::Wspr => VrxMode::Wspr,
         AutoMode::Fst4 => VrxMode::Fst4,
         AutoMode::Q65 => VrxMode::Q65,
+        AutoMode::Jtty => VrxMode::Jtty,
         AutoMode::Vara => VrxMode::Vara,
     }
 }
@@ -2373,6 +2375,7 @@ async fn spawn_vrx(
         VrxMode::Wspr => (Mode::Wspr, VRX_FT8_RATE_HZ),
         VrxMode::Fst4 => (Mode::Fst4, VRX_FT8_RATE_HZ),
         VrxMode::Q65 => (Mode::Q65, VRX_FT8_RATE_HZ),
+        VrxMode::Jtty => (Mode::Jtty, VRX_FT8_RATE_HZ),
         VrxMode::Vara => (Mode::Vara, VRX_FT8_RATE_HZ),
     };
     let state = VrxState {
@@ -2474,6 +2477,21 @@ async fn spawn_vrx(
             let tap = std::sync::Arc::new(Q65Tap::from_shared(dec.clone()))
                 as std::sync::Arc<dyn hl2::receiver::RawSampleTap>;
             let task = spawn_q65_decode(
+                dec,
+                fanout.clone(),
+                cfg.slot,
+                state,
+                Some(owner.clone()),
+                vrx_rf.clone(),
+                pskrep.clone(),
+            );
+            (Some(tap), Some(task))
+        }
+        VrxMode::Jtty => {
+            let dec = jtty_shared();
+            let tap = std::sync::Arc::new(JttyTap::from_shared(dec.clone()))
+                as std::sync::Arc<dyn hl2::receiver::RawSampleTap>;
+            let task = spawn_jtty_decode(
                 dec,
                 fanout.clone(),
                 cfg.slot,
@@ -2752,6 +2770,21 @@ fn spawn_slot_auto_bank(
                     dec.lock().unwrap().set_group_delay_samples(group_delay);
                     let tap = std::sync::Arc::new(Q65Tap::from_shared(dec.clone()));
                     let task = spawn_q65_decode(
+                        dec,
+                        fanout.clone(),
+                        slot,
+                        vrx_state,
+                        None,
+                        rf.clone(),
+                        pskrep.clone(),
+                    );
+                    (tap, task)
+                }
+                AutoMode::Jtty => {
+                    let dec = jtty_shared();
+                    dec.lock().unwrap().set_group_delay_samples(group_delay);
+                    let tap = std::sync::Arc::new(JttyTap::from_shared(dec.clone()));
+                    let task = spawn_jtty_decode(
                         dec,
                         fanout.clone(),
                         slot,
@@ -3295,6 +3328,71 @@ fn spawn_js8_decode(
             }
         })
         .expect("spawn js8 decode thread");
+    DecodeTask {
+        stop,
+        thread: Some(th),
+    }
+}
+
+fn spawn_jtty_decode(
+    shared: JttySharedDecoder,
+    fanout: std::sync::Arc<Fanout>,
+    vrx_slot: u8,
+    vrx: VrxState,
+    owner: Option<ClientId>,
+    rf: RfRef,
+    pskrep: crate::pskrep_hook::SharedPsk,
+) -> DecodeTask {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let slot_name = vrx_slot;
+    let th = std::thread::Builder::new()
+        .name(format!("vrx-jtty-decode-rx{slot_name}"))
+        .stack_size(MODE_DECODE_THREAD_STACK)
+        .spawn(move || {
+            loop {
+                if stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                // JTTY steps every quarter frame (472 ms); poll at ~500 ms in
+                // 100 ms slices so stop/retune joins promptly.
+                for _ in 0..5 {
+                    if stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                if stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                match jtty_step(&shared, now_ms) {
+                    Ok(msgs) if !msgs.is_empty() => {
+                        let mut vrx = vrx;
+                        vrx.offset_hz = rf.offset_hz();
+                        let rf_hz = rf.rf_hz();
+                        let (log, spotted) = on_decodes(&msgs, vrx, rf_hz, &pskrep);
+                        if spotted > 0 && std::env::var("HL2_DEBUG").is_ok() {
+                            eprintln!("[HUB] jtty: {spotted} spot(s) queued");
+                        }
+                        let _ = fanout.send(WsEvent::Log {
+                            owner: owner.clone(),
+                            log,
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        if std::env::var("HL2_DEBUG").is_ok() {
+                            eprintln!("[HUB] jtty decode err: {e}");
+                        }
+                    }
+                }
+            }
+        })
+        .expect("spawn jtty decode thread");
     DecodeTask {
         stop,
         thread: Some(th),

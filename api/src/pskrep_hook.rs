@@ -261,7 +261,7 @@ pub async fn run_sender(state: SharedPsk) {
 mod tests {
     use super::*;
     use hl2::receiver::js8::msg::{DecodedFrame, FRAME_DIRECTED, FRAME_HEARTBEAT};
-    use hl2::receiver::{Ft4Message, Ft8Message, Js8Message};
+    use hl2::receiver::{Ft4Message, Ft8Message, Js8Message, JttyMessage};
     use hl2_common::SpotSink;
 
     fn st() -> Station {
@@ -443,5 +443,25 @@ mod tests {
     #[test]
     fn js8_data_frame_without_call_does_not_spot() {
         assert!(spot(&js8data("HELLO WORLD"), 14_075_000).is_none());
+    }
+
+    #[test]
+    fn jtty_completed_cq_spots_and_self_spot_is_suppressed() {
+        let mk = |text: &str, complete: bool| JttyMessage {
+            text: text.into(),
+            message_id: 42,
+            freq_hz: 1_500.0,
+            snr_db: 3.0,
+            slot_ms: 1_700_000_015_000,
+            complete,
+            calls: Vec::new(),
+        };
+        let s = spot(&mk("CQ R7IW CQ LN35", true), 14_090_000).expect("JTTY CQ spots");
+        assert_eq!(s.caller, "R7IW");
+        assert_eq!(s.locator, "LN35");
+        assert_eq!(s.freq_hz, 14_091_500);
+        assert_eq!(s.mode, "JTTY");
+        assert!(spot(&mk("CQ R7IW CQ LN35", false), 14_090_000).is_none());
+        assert!(spot(&mk("CQ K9ABC CQ", true), 14_090_000).is_none());
     }
 }

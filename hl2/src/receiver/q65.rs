@@ -7,8 +7,9 @@
 
 use std::sync::{Arc, Mutex};
 
+use mfsk_core::decoder::{Decoder, SlotInput};
 use mfsk_core::msg::ap::ApHint;
-use mfsk_core::q65::{DecodeRequest, Q65a15, Q65a30, Q65a60, SearchParams};
+use mfsk_core::q65::{Q65a15, Q65a30, Q65a60};
 
 use hl2_common::{DecodedMessage, SpotFields, SpotStation};
 
@@ -223,45 +224,34 @@ fn decode_window(
     if robust_normalize(&mut audio) == 0.0 {
         return Vec::new();
     }
-    let nominal = period.nominal_start_sample();
-    let params = SearchParams::default();
+    let slot = SlotInput::f32(&audio).period((slot_ms / period.slot_ms()) as i64);
 
-    let results = match period {
+    let rows = match period {
         Q65Period::S15 => {
-            let mut req = DecodeRequest::<Q65a15>::new(&audio, Q65_SAMPLE_RATE_HZ, nominal, params);
-            if let Some(ap) = ap_hint {
-                req = req.ap_hint(ap);
-            }
-            req.decode()
+            let mut d = Decoder::<Q65a15>::with_defaults();
+            d.set_ap_hint(ap_hint.cloned());
+            d.decode(&slot).rows
         }
         Q65Period::S30 => {
-            let mut req = DecodeRequest::<Q65a30>::new(&audio, Q65_SAMPLE_RATE_HZ, nominal, params);
-            if let Some(ap) = ap_hint {
-                req = req.ap_hint(ap);
-            }
-            req.decode()
+            let mut d = Decoder::<Q65a30>::with_defaults();
+            d.set_ap_hint(ap_hint.cloned());
+            d.decode(&slot).rows
         }
         Q65Period::S60 => {
-            let mut req = DecodeRequest::<Q65a60>::new(&audio, Q65_SAMPLE_RATE_HZ, nominal, params);
-            if let Some(ap) = ap_hint {
-                req = req.ap_hint(ap);
-            }
-            req.decode()
+            let mut d = Decoder::<Q65a60>::with_defaults();
+            d.set_ap_hint(ap_hint.cloned());
+            d.decode(&slot).rows
         }
     };
 
-    results
-        .into_iter()
-        .map(|r| {
-            let dt_sec = (r.start_sample as f32 - nominal as f32) / Q65_SAMPLE_RATE_HZ as f32;
-            Q65Decoded {
-                text: r.message,
-                freq_hz: r.freq_hz,
-                dt_sec,
-                snr_db: r.snr_db,
-                slot_ms,
-                period,
-            }
+    rows.into_iter()
+        .map(|r| Q65Decoded {
+            text: r.decoded.text,
+            freq_hz: r.decoded.freq_hz,
+            dt_sec: r.decoded.dt_sec,
+            snr_db: r.decoded.snr_db,
+            slot_ms,
+            period,
         })
         .collect()
 }

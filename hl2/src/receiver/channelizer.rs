@@ -365,25 +365,26 @@ mod tests {
     #[cfg(all(feature = "ft8", feature = "ft4"))]
     #[test]
     fn simultaneously_extracts_and_decodes_ft8_and_ft4_from_one_iq_stream() {
-        use mfsk_core::ft4::encode::{message_to_tones as ft4_tones, tones_to_f32 as ft4_wave};
-        use mfsk_core::ft8::wave_gen::{message_to_tones as ft8_tones, tones_to_f32 as ft8_wave};
-        use mfsk_core::msg::wsjt77::pack77;
+        use mfsk_core::Mode;
+        use mfsk_core::encoder::{TxAudio, encode};
 
         let rate = 96_000u32;
         let decim = (rate / CHAN_OUT_RATE_HZ) as usize;
         let ft8_off = -14_000.0f64; // e.g. 7.074 MHz when NCO = 7.088 MHz
         let ft4_off = 17_500.0f64; // e.g. 7.0475 / another sub-band 31.5 kHz away
 
-        let w8 = ft8_wave(
-            &ft8_tones(&pack77("CQ", "W1AW", "FN31").expect("pack8")),
-            1_500.0,
-            0.3,
-        );
-        let w4 = ft4_wave(
-            &ft4_tones(&pack77("CQ", "K9ZZ", "EN52").expect("pack4")),
-            1_800.0,
-            0.3,
-        );
+        let w8: Vec<f32> = encode(Mode::Ft8, "CQ W1AW FN31")
+            .expect("pack8")
+            .synthesize(&TxAudio::new(CHAN_OUT_RATE_HZ, 1_500.0))
+            .into_iter()
+            .map(|s| s * 0.3)
+            .collect();
+        let w4: Vec<f32> = encode(Mode::Ft4, "CQ K9ZZ EN52")
+            .expect("pack4")
+            .synthesize(&TxAudio::new(CHAN_OUT_RATE_HZ, 1_800.0))
+            .into_iter()
+            .map(|s| s * 0.3)
+            .collect();
 
         // Upsample real audio to complex HL2-inverted baseband at `ft8_off` and `ft4_off`
         // by mixing onto complex carrier e^{-j 2π offset t} (since our channelizer

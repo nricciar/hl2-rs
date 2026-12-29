@@ -279,6 +279,7 @@ pub enum VrxMode {
     Wspr,
     Fst4,
     Q65,
+    Jtty,
     Vara,
 }
 

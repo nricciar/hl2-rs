@@ -6,9 +6,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use mfsk_core::engine::protocol::ProtocolId;
+use mfsk_core::decoder::{Decoder, SlotInput};
 use mfsk_core::fst4::{Fst4s15, Fst4s30, Fst4s60, Fst4s120};
-use mfsk_core::msg::decode_request::DecodeRequest;
 
 use hl2_common::{DecodedMessage, SpotFields, SpotStation};
 
@@ -214,43 +213,40 @@ fn decode_window(window: &[f32], slot_ms: u64, period: Fst4Period) -> Vec<Fst4Me
         .map(|v| (v.clamp(-1.0, 1.0) * 32_767.0) as i16)
         .collect();
 
-    let results = match period {
+    let slot = SlotInput::i16(&samples).period((slot_ms / period.slot_ms()) as i64);
+    let rows = match period {
         Fst4Period::S15 => {
-            DecodeRequest::<Fst4s15>::new(&samples, 100.0, 3_400.0, 0.8, 100)
-                .decode()
-                .results
+            let mut d = Decoder::<Fst4s15>::with_defaults();
+            d.params_mut().band_hz = (100.0, 3_400.0);
+            d.decode(&slot).rows
         }
         Fst4Period::S30 => {
-            DecodeRequest::<Fst4s30>::new(&samples, 100.0, 3_400.0, 0.8, 100)
-                .decode()
-                .results
+            let mut d = Decoder::<Fst4s30>::with_defaults();
+            d.params_mut().band_hz = (100.0, 3_400.0);
+            d.decode(&slot).rows
         }
         Fst4Period::S60 => {
-            DecodeRequest::<Fst4s60>::new(&samples, 100.0, 3_400.0, 0.8, 100)
-                .decode()
-                .results
+            let mut d = Decoder::<Fst4s60>::with_defaults();
+            d.params_mut().band_hz = (100.0, 3_400.0);
+            d.decode(&slot).rows
         }
         Fst4Period::S120 => {
-            DecodeRequest::<Fst4s120>::new(&samples, 100.0, 3_400.0, 0.8, 100)
-                .decode()
-                .results
+            let mut d = Decoder::<Fst4s120>::with_defaults();
+            d.params_mut().band_hz = (100.0, 3_400.0);
+            d.decode(&slot).rows
         }
     };
 
-    let mut msgs = Vec::with_capacity(results.len());
-    for r in &results {
-        if let Some(d) = r.to_decoded(ProtocolId::Fst4, None) {
-            msgs.push(Fst4Message {
-                text: d.text,
-                freq_hz: d.freq_hz,
-                dt_sec: d.dt_sec,
-                snr_db: d.snr_db,
-                slot_ms,
-                period,
-            });
-        }
-    }
-    msgs
+    rows.into_iter()
+        .map(|r| Fst4Message {
+            text: r.decoded.text,
+            freq_hz: r.decoded.freq_hz,
+            dt_sec: r.decoded.dt_sec,
+            snr_db: r.decoded.snr_db,
+            slot_ms,
+            period,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -259,12 +255,12 @@ mod tests {
 
     #[test]
     fn self_synthesised_fst4_15_decodes() {
-        use mfsk_core::fst4::encode::{FST4_15_GFSK, message_to_tones, tones_to_f32_with_gfsk};
+        use mfsk_core::engine::tx::{message_to_tones, synthesize};
         use mfsk_core::msg::wsjt77::pack77;
 
         let msg77 = pack77("CQ", "W1AW", "FN31").expect("pack77");
-        let tones = message_to_tones(&msg77);
-        let wave = tones_to_f32_with_gfsk(&tones, 1_500.0, 0.5, &FST4_15_GFSK);
+        let tones = message_to_tones::<Fst4s15>(&msg77);
+        let wave = synthesize::<Fst4s15>(&tones, FST4_SAMPLE_RATE_HZ, 1_500.0, 0.5);
 
         let mut window = vec![0.0f32; Fst4Period::S15.window_samples()];
         let start = 6_000usize; // +0.5 s nominal start for FST4-15
