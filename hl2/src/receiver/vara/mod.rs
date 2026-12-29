@@ -17,6 +17,7 @@ pub mod frontend;
 pub mod fsk;
 pub mod ofdm;
 pub mod params;
+pub mod payload;
 pub mod psk;
 pub mod rnd;
 pub mod tables;

@@ -264,6 +264,43 @@ impl LevelSpec {
             Waveform::OfdmQam { .. } => 9.2,
         }
     }
+
+    /// Short modulation label for logs/UI (e.g. `"8FSK"`, `"DQPSK"`, `"OFDM-16QAM"`).
+    pub const fn mod_name(&self) -> &'static str {
+        match (self.waveform, self.bps) {
+            (Waveform::Fsk { .. }, 3) => "8FSK",
+            (Waveform::Fsk { .. }, 4) => "16FSK",
+            (Waveform::Fsk { .. }, _) => "FSK",
+            (Waveform::Psk { .. }, 1) => "DBPSK",
+            (Waveform::Psk { .. }, _) => "DQPSK",
+            (Waveform::OfdmDpsk { .. }, 2) => "OFDM-DQPSK",
+            (Waveform::OfdmDpsk { .. }, _) => "OFDM-D8PSK",
+            (Waveform::OfdmQam { .. }, 4) => "OFDM-16QAM",
+            (Waveform::OfdmQam { .. }, _) => "OFDM-32QAM",
+        }
+    }
+
+    /// Nominal Turbo code rate label (`"1/3"`, `"1/2"`, `"2/3"`, `"3/4"`, `"4/5"`, `"5/6"`).
+    pub const fn rate_label(&self) -> &'static str {
+        match self.p {
+            1 => "1/3",
+            2 => "1/2",
+            4 => "2/3",
+            6 => "3/4",
+            8 => "4/5",
+            10 => "5/6",
+            _ => "?",
+        }
+    }
+
+    /// Nominal on-air net bitrate in bit/s (`8 * F / frame_time`, matching VARA `BITRATE`).
+    pub fn net_bps(&self) -> u32 {
+        let secs = self.frame_ms() / 1000.0;
+        if secs <= 0.0 {
+            return 0;
+        }
+        ((8.0 * (self.frame_bytes() as f64)) / secs).round() as u32
+    }
 }
 
 // ── Carrier frequency lists for parallel single-carrier DPSK ("PSK") ─────────

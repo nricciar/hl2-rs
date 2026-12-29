@@ -3,6 +3,12 @@
 //!
 //! Works on both live 12 kHz USB audio from `hl2-rs`'s `DigitalCore` /
 //! `FftChannelizer` and offline 48 kHz audio (e.g. WAV recordings).
+//!
+//! Higher-layer payloads (VarAC Advanced Beacons & broadcasts, AX.25 / APRS,
+//! Winlink B2F control lines, plaintext / `FILES`-deflate chat) are decoded in
+//! [`super::payload`], while bulk binary/compressed transfers collapse into a
+//! single live-updating `XFER` row via [`DecodedMessage::message_id`] so large
+//! transfers never flood the UI decode log with hex spam.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -17,12 +23,14 @@ use super::control::{
     detect_control_frames,
 };
 use super::frame::{
-    CompressionMode, DecodedVaraFrame, HeaderFrame, ParsedDataFrame, classify_frame,
+    CompressionMode, ControlByte, CtrlFormat, DecodedVaraFrame, HeaderFrame, ParsedDataFrame,
+    classify_frame,
 };
 use super::frontend::{InputRate, VaraFrontend};
 use super::fsk::scan_fsk_level;
 use super::ofdm::{OfdmFftCache, scan_ofdm_level_cached};
 use super::params::{Bandwidth, FS3_HZ, Waveform};
+use super::payload::{PayloadKind, classify_payload, flatten_line};
 use super::psk::scan_psk_level;
 
 /// 12 kHz — the `hl2-rs` digital receiver input rate (matches `VRX_FT8_RATE_HZ`).
@@ -34,6 +42,9 @@ const BB_CAP_3K: usize = 16 * (FS3_HZ as usize);
 
 /// Live scan cadence in 3 kHz samples (~1.5 s between sweeps).
 const REARM_SAMPLES_3K: u64 = 4_500;
+
+/// Gap (in 3 kHz samples, 25 s) after which an active chat/XFER stream starts a new row id.
+const STREAM_TIMEOUT_3K: u64 = 25 * (FS3_HZ as u64);
 
 /// Standard VarAC / VARA HF calling frequencies (USB dial, Hz).
 pub const KNOWN_FREQS: &[u32] = &[
@@ -66,13 +77,16 @@ pub enum VaraEvent {
     Header {
         bw: Bandwidth,
         level: u8,
+        iterations: usize,
         header: HeaderFrame,
     },
-    /// Decoded ARQ or unproto data frame.
+    /// Decoded ARQ or unproto data frame with semantic payload classification.
     Data {
         bw: Bandwidth,
         level: u8,
+        iterations: usize,
         frame: ParsedDataFrame,
+        kind: PayloadKind,
     },
 }
 
@@ -80,8 +94,10 @@ pub enum VaraEvent {
 #[derive(Debug, Clone, PartialEq)]
 pub struct VaraMessage {
     pub event: VaraEvent,
-    /// Human-readable summary line for UI log / stdout logging.
+    /// Human-readable summary line for UI log / CSV logging.
     pub text: String,
+    /// Optional row-update id for multi-frame `CHAT` turns or bulk `XFER` progress.
+    pub msg_id: Option<u64>,
     /// Nominal audio centre + measured CFO (Hz, around 1500 Hz).
     pub freq_hz: f32,
     /// Estimated carrier frequency offset (Hz).
@@ -119,164 +135,117 @@ impl DecodedMessage for VaraMessage {
         &self.text
     }
 
+    fn message_id(&self) -> Option<u64> {
+        self.msg_id
+    }
+
     fn spot_fields(&self, _st: &SpotStation) -> Option<SpotFields> {
         // Passive decode/log only — keep PSK Reporter posting off for VARA.
         None
     }
 }
 
-/// Try to decode VARA KISS generic-data 7-bit packed ASCII (spec §Host "KISS port"):
-/// bit 0 == `0` followed by 7-bit MSB-first printable ASCII characters, padded to a byte
-/// boundary with `1` bits (e.g. VarAC Advanced Beacons: `!20GCN86QVKD6HWZ`).
-fn try_unpack_kiss_7bit(bytes: &[u8]) -> Option<String> {
-    if bytes.len() < 4 || (bytes[0] & 0x80) != 0 {
-        return None;
+fn fmt_ctrl_fmt(f: CtrlFormat) -> &'static str {
+    match f {
+        CtrlFormat::F0 => "F0",
+        CtrlFormat::F1 => "F1",
+        CtrlFormat::F2 => "F2",
     }
-    let total_bits = bytes.len() * 8;
-    let mut out = String::with_capacity(total_bits / 7);
-    let mut bit_pos = 1usize; // skip leading 0 flag bit
-    while bit_pos + 7 <= total_bits {
-        let mut v = 0u8;
-        for j in 0..7 {
-            let p = bit_pos + j;
-            let b = (bytes[p / 8] >> (7 - (p % 8))) & 1;
-            v = (v << 1) | b;
-        }
-        bit_pos += 7;
-        // Stop on 0x7F (all-1s padding) or control characters
-        if v == 0x7F {
-            break;
-        }
-        if !((0x20..=0x7E).contains(&v) || v == b'\r' || v == b'\n') {
-            return None;
-        }
-        out.push(if v == b'\r' || v == b'\n' {
-            ' '
-        } else {
-            v as char
-        });
-    }
-    // Remaining padding bits in the final byte (if < 7) should be all 1s or all 0s
-    let trimmed = out.trim_end();
-    if trimmed.len() < 4 {
-        return None;
-    }
-    // Require at least half alphanumeric to avoid false-matching random binary
-    let alnum = trimmed
-        .bytes()
-        .filter(|b| b.is_ascii_alphanumeric())
-        .count();
-    if alnum * 2 < trimmed.len() {
-        return None;
-    }
-    Some(trimmed.to_string())
 }
 
-fn format_payload_preview(bytes: &[u8], compressed: bool) -> String {
-    if bytes.is_empty() {
-        return String::from("(empty)");
+/// Compact PHY + FEC summary tag: `2300 L10 OFDM-DQPSK r=1/2 2011bps · 2it`.
+fn fmt_phy_tag(bw: Bandwidth, level: u8, iterations: usize) -> String {
+    let spec = bw.record(level);
+    format!(
+        "{} L{level} {} r={} {}bps · {iterations}it",
+        bw.hz(),
+        spec.mod_name(),
+        spec.rate_label(),
+        spec.net_bps()
+    )
+}
+
+/// Compact ARQ control-byte suffix (only non-trivial fields).
+fn fmt_arq_suffix(ctrl: ControlByte, next_level: Option<u8>) -> String {
+    let mut parts = Vec::new();
+    parts.push(format!("rep={}", fmt_ctrl_fmt(ctrl.reply)));
+    if ctrl.hint > 0 {
+        parts.push(format!("q={}", ctrl.hint));
     }
-    let printable = bytes
-        .iter()
-        .filter(|&&b| (0x20..=0x7E).contains(&b) || b == b'\r' || b == b'\n' || b == b'\t')
-        .count();
-    if !compressed && printable * 5 >= bytes.len() * 4 {
-        let s: String = bytes
-            .iter()
-            .take(96)
-            .map(|&b| match b {
-                b'\r' | b'\n' => ' ',
-                0x20..=0x7E => b as char,
-                _ => '.',
-            })
-            .collect();
-        let trimmed = s.trim();
-        if bytes.len() > 96 {
-            format!("\"{trimmed}…\"")
-        } else {
-            format!("\"{trimmed}\"")
-        }
-    } else if !compressed {
-        // Also check 7-bit packed KISS unproto text (VarAC beacons / broadcasts),
-        // stripping any unstripped 0x14 terminator tail if present.
-        let slice = bytes
-            .iter()
-            .rposition(|&b| b == 0x14)
-            .filter(|&p| p >= 4 && p + 4 >= bytes.len())
-            .map(|p| &bytes[..p])
-            .unwrap_or(bytes);
-        if let Some(txt) = try_unpack_kiss_7bit(slice) {
-            return format!("\"{txt}\"");
-        }
-        let hex: Vec<String> = bytes.iter().take(20).map(|b| format!("{b:02X}")).collect();
-        if bytes.len() > 20 {
-            format!("{} …", hex.join(" "))
-        } else {
-            hex.join(" ")
-        }
+    if let Some(nl) = next_level {
+        parts.push(format!("LAST→L{nl}"));
+    }
+    parts.join(" ")
+}
+
+fn fmt_byte_size(bytes: usize) -> String {
+    if bytes >= 1024 {
+        format!("{:.1} KB", (bytes as f64) / 1024.0)
     } else {
-        let hex: Vec<String> = bytes.iter().take(20).map(|b| format!("{b:02X}")).collect();
-        if bytes.len() > 20 {
-            format!("{} …", hex.join(" "))
-        } else {
-            hex.join(" ")
+        format!("{bytes}B")
+    }
+}
+
+fn format_ctrl_event(name: &str, tag: &CtrlTag, hits: usize) -> String {
+    match tag {
+        CtrlTag::Unproto => format!("CTRL {name} ({hits} hits)"),
+        CtrlTag::ConnectReq { callee, bw } => {
+            format!("CTRL {name} → {callee} ({} Hz)", bw.hz())
+        }
+        CtrlTag::ConnectReply { callee, bw, q } => {
+            format!("CTRL {name} ← {callee} ({} Hz, hdr=L{q})", bw.hz())
+        }
+        CtrlTag::Session { callee, bw } => {
+            format!("CTRL {name} ({callee} {} Hz)", bw.hz())
         }
     }
 }
 
-fn format_event(ev: &VaraEvent) -> String {
-    match ev {
-        VaraEvent::Control {
-            name, tag, hits, ..
-        } => match tag {
-            CtrlTag::Unproto => format!("CTRL {name} ({hits} hits)"),
-            CtrlTag::ConnectReq { callee, bw } => {
-                format!("CTRL {name} -> {callee} ({} Hz)", bw.hz())
-            }
-            CtrlTag::ConnectReply { callee, bw, q } => {
-                format!("CTRL {name} <- {callee} ({} Hz, q={q})", bw.hz())
-            }
-            CtrlTag::Session { callee, bw } => {
-                format!("CTRL {name} ({callee} {} Hz)", bw.hz())
-            }
-        },
-        VaraEvent::Cq(cq) => match cq.bandwidth {
-            Some(bw) => format!("CQ {} ({} Hz)", cq.callsign, bw.hz()),
-            None => format!("CQ {}", cq.callsign),
-        },
-        VaraEvent::Header { bw, level, header } => {
-            let comp = match header.compression {
-                CompressionMode::Off => "off",
-                CompressionMode::Text => "text",
-                CompressionMode::Files => "files",
-                CompressionMode::Unknown(_) => "?",
-            };
-            let reg = if header.registered { "reg" } else { "unreg" };
-            format!(
-                "HDR {} [{} L{level} offer={} {reg} comp={comp}]",
-                header.callsign,
-                bw.hz(),
-                header.offer_level
-            )
-        }
-        VaraEvent::Data { bw, level, frame } => {
-            let ctag = if frame.control.compressed {
-                " comp"
-            } else {
-                ""
-            };
-            let nl = frame
-                .next_level
-                .map(|n| format!(" next=L{n}"))
-                .unwrap_or_default();
-            let preview = format_payload_preview(&frame.payload, frame.control.compressed);
-            format!(
-                "DATA [{} L{level} {}B{ctag}{nl}] {preview}",
-                bw.hz(),
-                frame.payload.len()
-            )
-        }
-    }
+fn format_header_event(
+    bw: Bandwidth,
+    level: u8,
+    iterations: usize,
+    header: &HeaderFrame,
+) -> String {
+    let comp = match header.compression {
+        CompressionMode::Off => "off",
+        CompressionMode::Text => "text",
+        CompressionMode::Files => "files",
+        CompressionMode::Unknown(_) => "?",
+    };
+    let reg = if header.registered { "reg" } else { "unreg" };
+    let phy = fmt_phy_tag(bw, level, iterations);
+    format!(
+        "HDR {} [{phy} · offer=L{} {reg} comp={comp} rep={}]",
+        header.callsign,
+        header.offer_level,
+        fmt_ctrl_fmt(header.reply_format)
+    )
+}
+
+/// Active multi-frame plaintext chat turn tracker (updates one UI row in place).
+#[derive(Debug, Clone)]
+struct ChatStream {
+    id: u64,
+    bw: Bandwidth,
+    marker: Option<u8>,
+    caller: Option<String>,
+    text: String,
+    frames: usize,
+    last_3k: u64,
+}
+
+/// Active multi-frame bulk/compressed transfer tracker (collapses N frames into one `XFER` row).
+#[derive(Debug, Clone)]
+struct XferStream {
+    id: u64,
+    bw: Bandwidth,
+    marker: Option<u8>,
+    caller: Option<String>,
+    frames: usize,
+    total_bytes: usize,
+    compressed: bool,
+    last_3k: u64,
 }
 
 /// Configuration for [`VaraDecoder`].
@@ -330,8 +299,18 @@ pub struct VaraDecoder {
     watches: Vec<CtrlWatch>,
     /// Recent session hints: `(bw, likely_level)` learned from headers / `next_level`.
     hinted_levels: Vec<(Bandwidth, u8)>,
+    /// Last observed session caller callsign (learned from Header frame).
+    last_caller: Option<String>,
     /// Last observed caller terminator marker for cleaner passive payload trimming.
     last_marker: Option<u8>,
+    /// Negotiated link compression mode from the most recent Header frame.
+    last_compression: CompressionMode,
+    /// Monotonic id counter for collapsible `CHAT` / `XFER` rows.
+    next_msg_id: u64,
+    /// Active plaintext chat stream being stitched into one updating row.
+    active_chat: Option<ChatStream>,
+    /// Active bulk/compressed transfer collapsed into one updating `XFER` row.
+    active_xfer: Option<XferStream>,
     /// Recent emitted keys to suppress duplicates across overlapping windows.
     seen: VecDeque<DedupKey>,
     /// Optional channelizer group-delay metadata (for `AutoMode` compatibility).
@@ -354,7 +333,12 @@ impl VaraDecoder {
             next_scan_3k: 3_000, // wait for at least 1 s of audio
             watches: default_unproto_watches(),
             hinted_levels: Vec::new(),
+            last_caller: None,
             last_marker: None,
+            last_compression: CompressionMode::Off,
+            next_msg_id: 1,
+            active_chat: None,
+            active_xfer: None,
             seen: VecDeque::with_capacity(128),
             group_delay_samples: 0.0,
         }
@@ -472,20 +456,30 @@ impl VaraDecoder {
             }
         }
 
+        // Collect all raw frame hits sorted chronologically before state-machine classification
+        // so Header frames update session context before subsequent Data frames!
+        struct RawHit {
+            bw: Bandwidth,
+            level: u8,
+            bytes: Vec<u8>,
+            iterations: usize,
+            abs_3k: u64,
+            cfo_hz: f32,
+            snr_db: f32,
+        }
+        let mut raw_hits: Vec<RawHit> = Vec::new();
+
         for (bw, lvl) in fsk_targets {
-            let hits = scan_fsk_level(window, bw, lvl, self.cfg.max_cfo_hz);
-            for h in hits {
-                if let Some(msg) = self.accept_raw_frame(
-                    h.bw,
-                    h.level,
-                    &h.frame.bytes,
-                    start_3k + (h.start_sample_3k as u64),
-                    h.cfo_hz,
-                    h.snr_db,
-                    now_ms,
-                ) {
-                    out.push(msg);
-                }
+            for h in scan_fsk_level(window, bw, lvl, self.cfg.max_cfo_hz) {
+                raw_hits.push(RawHit {
+                    bw: h.bw,
+                    level: h.level,
+                    bytes: h.frame.bytes,
+                    iterations: h.frame.iterations,
+                    abs_3k: start_3k + (h.start_sample_3k as u64),
+                    cfo_hz: h.cfo_hz,
+                    snr_db: h.snr_db,
+                });
             }
         }
 
@@ -506,33 +500,29 @@ impl VaraDecoder {
                 match bw.record(lvl).waveform {
                     Waveform::Psk { .. } => {
                         for h in scan_psk_level(window, bw, lvl) {
-                            if let Some(msg) = self.accept_raw_frame(
-                                h.bw,
-                                h.level,
-                                &h.frame.bytes,
-                                start_3k + (h.start_sample_3k as u64),
-                                h.cfo_hz,
-                                h.snr_db,
-                                now_ms,
-                            ) {
-                                out.push(msg);
-                            }
+                            raw_hits.push(RawHit {
+                                bw: h.bw,
+                                level: h.level,
+                                bytes: h.frame.bytes,
+                                iterations: h.frame.iterations,
+                                abs_3k: start_3k + (h.start_sample_3k as u64),
+                                cfo_hz: h.cfo_hz,
+                                snr_db: h.snr_db,
+                            });
                         }
                     }
                     Waveform::OfdmDpsk { .. } | Waveform::OfdmQam { .. } => {
                         let cache = ofdm_cache.get_or_insert_with(|| OfdmFftCache::build(window));
                         for h in scan_ofdm_level_cached(window, cache, bw, lvl) {
-                            if let Some(msg) = self.accept_raw_frame(
-                                h.bw,
-                                h.level,
-                                &h.frame.bytes,
-                                start_3k + (h.start_sample_3k as u64),
-                                h.cfo_hz,
-                                h.snr_db,
-                                now_ms,
-                            ) {
-                                out.push(msg);
-                            }
+                            raw_hits.push(RawHit {
+                                bw: h.bw,
+                                level: h.level,
+                                bytes: h.frame.bytes,
+                                iterations: h.frame.iterations,
+                                abs_3k: start_3k + (h.start_sample_3k as u64),
+                                cfo_hz: h.cfo_hz,
+                                snr_db: h.snr_db,
+                            });
                         }
                     }
                     Waveform::Fsk { .. } => {}
@@ -540,8 +530,30 @@ impl VaraDecoder {
             }
         }
 
+        raw_hits.sort_by_key(|h| h.abs_3k);
+        for h in raw_hits {
+            if let Some(msg) = self.accept_raw_frame(
+                h.bw,
+                h.level,
+                &h.bytes,
+                h.iterations,
+                h.abs_3k,
+                h.cfo_hz,
+                h.snr_db,
+                now_ms,
+            ) {
+                out.push(msg);
+            }
+        }
+
         out.sort_by_key(|m| m.sample_3k);
         out
+    }
+
+    fn alloc_msg_id(&mut self) -> u64 {
+        let id = self.next_msg_id;
+        self.next_msg_id = self.next_msg_id.wrapping_add(1).max(1);
+        id
     }
 
     fn remember_hint(&mut self, bw: Bandwidth, level: u8) {
@@ -573,7 +585,6 @@ impl VaraDecoder {
         now_ms: u64,
     ) -> Option<VaraMessage> {
         let abs_3k = start_3k + (det.end_sample_3k as u64);
-        // Bucket by ~0.5 s (1500 samples @ 3 kHz) to suppress duplicate detections of same burst
         let bucket = abs_3k / 1_500;
         if !self.record_seen(DedupKey::Ctrl {
             code: det.code,
@@ -581,17 +592,19 @@ impl VaraDecoder {
         }) {
             return None;
         }
+        let name = code_name(det.code);
+        let text = format_ctrl_event(name, &det.tag, det.hits);
         let event = VaraEvent::Control {
             code: det.code,
-            name: code_name(det.code),
+            name,
             tag: det.tag.clone(),
             hits: det.hits,
             score: det.score,
         };
-        let text = format_event(&event);
         Some(VaraMessage {
             event,
             text,
+            msg_id: None,
             freq_hz: 1_500.0 + det.cfo_hz,
             cfo_hz: det.cfo_hz,
             snr_db: det.snr_norm_db,
@@ -606,12 +619,12 @@ impl VaraDecoder {
         bw: Bandwidth,
         level: u8,
         raw: &[u8],
+        iterations: usize,
         abs_3k: u64,
         cfo_hz: f32,
         snr_db: f32,
         now_ms: u64,
     ) -> Option<VaraMessage> {
-        // Bucket by ~1 s (3000 samples @ 3 kHz) so overlapping window scans emit each frame once
         let bucket = abs_3k / 3_000;
         if !self.record_seen(DedupKey::Frame {
             bw,
@@ -623,27 +636,203 @@ impl VaraDecoder {
         }
 
         let classified = classify_frame(bw, level, raw, self.last_marker)?;
-        let event = match classified {
-            DecodedVaraFrame::Cq(cq) => VaraEvent::Cq(cq),
+        let phy = fmt_phy_tag(bw, level, iterations);
+
+        let (event, text, msg_id) = match classified {
+            DecodedVaraFrame::Cq(cq) => {
+                let txt = match cq.bandwidth {
+                    Some(cbw) => format!("CQ {} ({} Hz) [{phy}]", cq.callsign, cbw.hz()),
+                    None => format!("CQ {} [{phy}]", cq.callsign),
+                };
+                (VaraEvent::Cq(cq), txt, None)
+            }
             DecodedVaraFrame::Header(header) => {
+                let txt = format_header_event(bw, level, iterations, &header);
+                self.last_caller = Some(header.callsign.clone());
                 self.last_marker = Some(super::call::term_marker(&header.callsign));
+                self.last_compression = header.compression;
+                self.active_chat = None;
+                self.active_xfer = None;
                 self.remember_hint(bw, header.offer_level);
-                VaraEvent::Header { bw, level, header }
+                (
+                    VaraEvent::Header {
+                        bw,
+                        level,
+                        iterations,
+                        header,
+                    },
+                    txt,
+                    None,
+                )
             }
             DecodedVaraFrame::Data(frame) => {
                 if let Some(nl) = frame.next_level {
                     self.remember_hint(bw, nl);
                 }
                 if let Some(m) = frame.marker {
-                    self.last_marker = Some(m);
+                    if self.last_marker != Some(m) {
+                        self.last_marker = Some(m);
+                        // New session marker clears stale caller name
+                        self.last_caller = None;
+                        self.last_compression = CompressionMode::Off;
+                    }
                 }
-                VaraEvent::Data { bw, level, frame }
+                let files_mode = self.last_compression == CompressionMode::Files;
+                let kind = classify_payload(&frame.payload, frame.control.compressed, files_mode);
+                let arq = fmt_arq_suffix(frame.control, frame.next_level);
+                let caller_prefix = self
+                    .last_caller
+                    .as_deref()
+                    .map(|c| format!("{c} "))
+                    .unwrap_or_default();
+
+                let (txt, msg_id) = match &kind {
+                    PayloadKind::VaracBeacon(b) => {
+                        self.active_chat = None;
+                        self.active_xfer = None;
+                        (format!("BEACON {} · {} [{phy}]", b.callsign, b.grid), None)
+                    }
+                    PayloadKind::Broadcast(s) => {
+                        self.active_chat = None;
+                        self.active_xfer = None;
+                        (format!("BCAST [{phy}] \"{s}\""), None)
+                    }
+                    PayloadKind::Aprs(ax) => {
+                        self.active_chat = None;
+                        self.active_xfer = None;
+                        let tag = if ax.is_aprs { "APRS" } else { "AX25" };
+                        let path = if ax.path.is_empty() {
+                            String::new()
+                        } else {
+                            format!(",{}", ax.path.join(","))
+                        };
+                        (
+                            format!("{tag} {}>{}{path} [{phy}] {}", ax.src, ax.dst, ax.info),
+                            None,
+                        )
+                    }
+                    PayloadKind::Winlink(wl) => {
+                        self.active_chat = None;
+                        self.active_xfer = None;
+                        (
+                            format!("WINLINK {caller_prefix}[{phy} · {arq}] {}", wl.summary),
+                            None,
+                        )
+                    }
+                    PayloadKind::ChatText(chunk) => {
+                        self.active_xfer = None;
+                        let cont = self.active_chat.as_ref().is_some_and(|st| {
+                            st.bw == bw
+                                && st.marker == frame.marker
+                                && abs_3k.saturating_sub(st.last_3k) <= STREAM_TIMEOUT_3K
+                        });
+                        let st = if cont {
+                            let s = self.active_chat.as_mut().unwrap();
+                            if !s.text.is_empty() && !chunk.is_empty() {
+                                s.text.push(' ');
+                            }
+                            s.text.push_str(chunk);
+                            s.frames += 1;
+                            s.last_3k = abs_3k;
+                            s.clone()
+                        } else {
+                            let id = self.alloc_msg_id();
+                            let s = ChatStream {
+                                id,
+                                bw,
+                                marker: frame.marker,
+                                caller: self.last_caller.clone(),
+                                text: chunk.clone(),
+                                frames: 1,
+                                last_3k: abs_3k,
+                            };
+                            self.active_chat = Some(s.clone());
+                            s
+                        };
+                        let who = st
+                            .caller
+                            .as_deref()
+                            .map(|c| format!("{c} "))
+                            .unwrap_or_default();
+                        let preview = flatten_line(&st.text, 160);
+                        let fcnt = if st.frames > 1 {
+                            format!(" · {}fr", st.frames)
+                        } else {
+                            String::new()
+                        };
+                        let line = format!("CHAT {who}[{phy}{fcnt} · {arq}] \"{preview}\"");
+                        // End of turn closes this chat stream so the next turn gets a fresh row
+                        if frame.control.last {
+                            self.active_chat = None;
+                        }
+                        (line, Some(st.id))
+                    }
+                    PayloadKind::Bulk { bytes, compressed } => {
+                        self.active_chat = None;
+                        let cont = self.active_xfer.as_ref().is_some_and(|st| {
+                            st.bw == bw
+                                && st.marker == frame.marker
+                                && abs_3k.saturating_sub(st.last_3k) <= STREAM_TIMEOUT_3K
+                        });
+                        let st = if cont {
+                            let s = self.active_xfer.as_mut().unwrap();
+                            s.frames += 1;
+                            s.total_bytes += *bytes;
+                            s.compressed |= *compressed;
+                            s.last_3k = abs_3k;
+                            s.clone()
+                        } else {
+                            let id = self.alloc_msg_id();
+                            let s = XferStream {
+                                id,
+                                bw,
+                                marker: frame.marker,
+                                caller: self.last_caller.clone(),
+                                frames: 1,
+                                total_bytes: *bytes,
+                                compressed: *compressed,
+                                last_3k: abs_3k,
+                            };
+                            self.active_xfer = Some(s.clone());
+                            s
+                        };
+                        let who = st
+                            .caller
+                            .as_deref()
+                            .map(|c| format!("{c} "))
+                            .unwrap_or_default();
+                        let ctag = if st.compressed { " comp" } else { " bin" };
+                        let plural = if st.frames == 1 { "frame" } else { "frames" };
+                        let line = format!(
+                            "XFER {who}[{phy} · {arq}] {} {plural} · {}{ctag}",
+                            st.frames,
+                            fmt_byte_size(st.total_bytes)
+                        );
+                        if frame.control.last {
+                            self.active_xfer = None;
+                        }
+                        (line, Some(st.id))
+                    }
+                };
+
+                (
+                    VaraEvent::Data {
+                        bw,
+                        level,
+                        iterations,
+                        frame,
+                        kind,
+                    },
+                    txt,
+                    msg_id,
+                )
             }
         };
-        let text = format_event(&event);
+
         Some(VaraMessage {
             event,
             text,
+            msg_id,
             freq_hz: 1_500.0 + cfo_hz,
             cfo_hz,
             snr_db,
@@ -709,8 +898,7 @@ impl Default for VaraDecoder {
 }
 
 /// Inspect the power spectrum of `bb_3k` to order likely active bandwidths
-/// (500 Hz vs 2300 Hz vs 2750 Hz). Always keeps 500 Hz and 2300 Hz available
-/// when energy is present outside the narrow core.
+/// (500 Hz vs 2300 Hz vs 2750 Hz).
 fn estimate_active_bandwidths(bb_3k: &[Complex32]) -> Vec<Bandwidth> {
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(64);
@@ -729,10 +917,6 @@ fn estimate_active_bandwidths(bb_3k: &[Complex32]) -> Vec<Bandwidth> {
         blocks += 1;
     }
 
-    // 64-pt FFT at 3 kHz -> 46.875 Hz/bin:
-    // 500 Hz: bins 27..=37 (1265–1734 Hz)
-    // 2300 Hz wings: bins 8..=26 and 38..=56 (375–1218 & 1781–2625 Hz)
-    // 2750 Hz outer edges: bins 3..=7 and 57..=61 (140–328 & 2671–2859 Hz)
     let p_500: f32 = acc[27..=37].iter().sum::<f32>() / 11.0;
     let p_2300_wing: f32 =
         (acc[8..=26].iter().sum::<f32>() + acc[38..=56].iter().sum::<f32>()) / 38.0;
@@ -793,11 +977,8 @@ impl crate::receiver::demod::RawSampleTap for VaraTap {
 /// Run one decode step on a shared [`VaraDecoder`] (called periodically by `hl2-api`).
 ///
 /// Copies the rolling baseband window under a brief lock, runs the DSP scan
-/// without holding the audio-tap mutex, and commits dedup/hints afterwards.
+/// without holding the audio-tap mutex, and commits dedup/session state afterwards.
 pub fn vara_step(shared: &VaraSharedDecoder, now_ms: u64) -> Result<Vec<VaraMessage>, String> {
-    // Take window snapshot under short lock, then run scan.
-    // Note: we briefly hold a second lock only for dedup/hints — or keep a lightweight
-    // snapshot so the audio tap never stalls during DSP!
     let (window, start_3k, mut worker) = {
         let mut guard = shared
             .lock()
@@ -813,7 +994,12 @@ pub fn vara_step(shared: &VaraSharedDecoder, now_ms: u64) -> Result<Vec<VaraMess
             next_scan_3k: guard.next_scan_3k,
             watches: guard.watches.clone(),
             hinted_levels: guard.hinted_levels.clone(),
+            last_caller: guard.last_caller.clone(),
             last_marker: guard.last_marker,
+            last_compression: guard.last_compression,
+            next_msg_id: guard.next_msg_id,
+            active_chat: guard.active_chat.clone(),
+            active_xfer: guard.active_xfer.clone(),
             seen: guard.seen.clone(),
             group_delay_samples: guard.group_delay_samples,
         };
@@ -824,7 +1010,12 @@ pub fn vara_step(shared: &VaraSharedDecoder, now_ms: u64) -> Result<Vec<VaraMess
 
     if let Ok(mut guard) = shared.lock() {
         guard.hinted_levels = worker.hinted_levels;
+        guard.last_caller = worker.last_caller;
         guard.last_marker = worker.last_marker;
+        guard.last_compression = worker.last_compression;
+        guard.next_msg_id = worker.next_msg_id;
+        guard.active_chat = worker.active_chat;
+        guard.active_xfer = worker.active_xfer;
         guard.seen = worker.seen;
     }
 
@@ -844,11 +1035,6 @@ mod tests {
 
     #[test]
     fn offline_monitor_decodes_cq_header_psk_and_ofdm_session() {
-        // Synthesize a realistic multi-burst VARA HF recording:
-        // 1. CQ announce + 500 Hz record 15 CQ frame from K1ABC
-        // 2. 2300 Hz L4 Header frame from N0CALL-1 (offering L10)
-        // 3. 2300 Hz L5 PSK data frame
-        // 4. 2300 Hz L10 OFDM DQPSK data frame
         let book = unproto_codebook();
         let cq_ctrl = book.get(CtrlFormat::F0, code::CQ);
         let cq_bytes = pack_cq_frame("K1ABC", Bandwidth::Bw500);
@@ -862,6 +1048,7 @@ mod tests {
             reply_format: CtrlFormat::F2,
             hint: 3,
         };
+        let marker = super::super::call::term_marker("N0CALL-1");
         let hdr_raw = hdr.pack(Bandwidth::Bw2300.record(4).frame_bytes());
         let psk_raw = pack_data_frame(
             Bandwidth::Bw2300.record(5).frame_bytes(),
@@ -870,7 +1057,7 @@ mod tests {
             false,
             2,
             Some(10),
-            super::super::call::term_marker("N0CALL-1"),
+            marker,
         );
         let ofdm_raw = pack_data_frame(
             Bandwidth::Bw2300.record(10).frame_bytes(),
@@ -879,7 +1066,7 @@ mod tests {
             false,
             0,
             None,
-            super::super::call::term_marker("N0CALL-1"),
+            marker,
         );
 
         let mut audio = vec![0.0_f32; 4_800];
@@ -912,20 +1099,45 @@ mod tests {
         );
         assert!(
             msgs.iter()
-                .any(|m| matches!(&m.event, VaraEvent::Data { level: 5, frame, .. } if frame.payload == b"QSO START ON VARA PSK")),
-            "missing L5 PSK data frame in {msgs:?}"
+                .any(|m| m.text.contains("CHAT N0CALL-1")
+                    && m.text.contains("QSO START ON VARA PSK")),
+            "missing formatted CHAT PSK row in {msgs:?}"
         );
         assert!(
-            msgs.iter()
-                .any(|m| matches!(&m.event, VaraEvent::Data { level: 10, frame, .. } if frame.payload == b"HIGH SPEED OFDM DATA STREAM!")),
-            "missing L10 OFDM data frame in {msgs:?}"
+            msgs.iter().any(|m| m.text.contains("OFDM-DQPSK")
+                && m.text.contains("HIGH SPEED OFDM DATA STREAM!")),
+            "missing formatted OFDM row in {msgs:?}"
         );
     }
 
     #[test]
+    fn bulk_transfer_frames_collapse_under_same_message_id() {
+        let mut dec = VaraDecoder::new();
+        let f = Bandwidth::Bw2300.record(10).frame_bytes();
+        let bin1: Vec<u8> = (0..100).map(|i| (i * 13) as u8).collect();
+        let bin2: Vec<u8> = (0..120).map(|i| (i * 17 + 1) as u8).collect();
+        let raw1 = pack_data_frame(f, &bin1, CtrlFormat::F2, true, 6, None, 0x5A);
+        let raw2 = pack_data_frame(f, &bin2, CtrlFormat::F2, true, 4, Some(12), 0x5A);
+
+        let m1 = dec
+            .accept_raw_frame(Bandwidth::Bw2300, 10, &raw1, 2, 3_000, 0.0, 10.0, 1000)
+            .expect("first xfer frame");
+        let m2 = dec
+            .accept_raw_frame(Bandwidth::Bw2300, 10, &raw2, 2, 14_000, 0.0, 11.0, 2000)
+            .expect("second xfer frame");
+
+        assert!(m1.msg_id.is_some());
+        assert_eq!(
+            m1.msg_id, m2.msg_id,
+            "consecutive bulk frames should share row id"
+        );
+        assert!(m1.text.starts_with("XFER "), "m1: {}", m1.text);
+        assert!(m2.text.contains("2 frames · 220B comp"), "m2: {}", m2.text);
+        assert!(m2.text.contains("LAST→L12"), "m2: {}", m2.text);
+    }
+
+    #[test]
     fn live_12khz_tap_decodes_cq_frame() {
-        // Modulate a CQ burst at 48 kHz, decimate 4:1 to 12 kHz (matching hl2-rs DigitalCore),
-        // push via VaraTap, and decode via vara_step!
         let book = unproto_codebook();
         let cq_ctrl = book.get(CtrlFormat::F0, code::CQ);
         let cq_bytes = pack_cq_frame("VE3XYZ-2", Bandwidth::Bw2300);
@@ -934,10 +1146,8 @@ mod tests {
         audio48.extend(modulate_control_48k(cq_ctrl, 1));
         audio48.extend(vec![0.0_f32; 1_920]);
         audio48.extend(modulate_fsk_48k(Bandwidth::Bw500, 15, &[&cq_bytes]));
-        // Add 2 s of trailing audio so the periodic 1.5 s live re-arm triggers after frame end
         audio48.extend(vec![0.0_f32; 96_000]);
 
-        // Simple 4:1 box-filtered decimation (all energy is in 1170-1970 Hz, well below 6 kHz)
         let audio12: Vec<f32> = audio48
             .chunks_exact(4)
             .map(|c| 0.25 * (c[0] + c[1] + c[2] + c[3]))

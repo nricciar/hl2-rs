@@ -27,6 +27,7 @@ Hermes Lite 2 SDR client implemented in Rust. Project is a work in progress with
 * FST4 - mfsk-core provided fst4 decoder
 * Q65 - mfsk-core provided q65 decoder
 * WSPR - mfsk-core provided wspr decoder
+* JTTY - mfsk-core provided jtty decoder
 * JS8Call - `hl2/src/receiver/js8` decoder based on js8call
 * RTTY / PSK31 / PSK63 / PSK125 Skimmer - wideband multi-station decoding, modems based on sdroxide
 * CW Skimmer (`cw` feature) - wideband multi-station CW decoding
