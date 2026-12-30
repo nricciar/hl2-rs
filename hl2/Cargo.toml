@@ -99,6 +99,9 @@ js8 = ["std", "dsp", "dep:rustfft", "dep:hl2-common"]
 # VARA HF passive decoder / protocol core (carries `rustfft`).
 vara = ["std", "dsp", "dep:rustfft", "dep:hl2-common"]
 
+# AX.25 / APRS AFSK decoder (300-baud HF USB + 1200-baud NFM) and KISS framing.
+ax25 = ["std", "dsp", "dep:hl2-common"]
+
 # Wideband RTTY / PSK skimmer (`receiver::skim`), plus the callsign and
 # noise-floor code the CW skimmer shares with it. GPL only: no model.
 skim = ["std", "dsp", "dep:rustfft", "dep:hl2-common"]
@@ -111,7 +114,7 @@ cw = ["skim", "dep:hl2-deepcw", "dep:crossbeam-channel"]
 
 # Sugar: every digital mode at once. Drop a single mode with
 # `default-features = false, features = ["std", "client", "ft8", "ft4"]`.
-digital = ["ft8", "ft4", "js8", "wspr", "fst4", "q65", "jtty", "skim", "vara"]
+digital = ["ft8", "ft4", "js8", "wspr", "fst4", "q65", "jtty", "skim", "vara", "ax25"]
 
 # ALSA sink via `cpal`.
 alsa = ["std", "dsp", "dep:cpal"]

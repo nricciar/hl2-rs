@@ -289,6 +289,12 @@ pub enum VrxMode {
     Q65,
     Jtty,
     Vara,
+    /// HF AX.25 / APRS (300-baud Bell 103 AFSK over 12 kHz USB).
+    #[serde(alias = "aprs_hf")]
+    AprsHf,
+    /// FM AX.25 / APRS (1200-baud Bell 202 AFSK over 12 kHz NFM).
+    #[serde(alias = "aprs_fm")]
+    AprsFm,
 }
 
 /// A client's request to create (or update) the single virtual receiver

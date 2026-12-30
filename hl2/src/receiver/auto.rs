@@ -58,6 +58,14 @@ pub enum AutoMode {
     /// ([`super::vara::VaraMessage`] / [`super::vara::VaraDecoder`]).
     #[cfg(feature = "vara")]
     Vara,
+    /// HF AX.25 / APRS (300-baud Bell 103 AFSK over USB)
+    /// ([`super::ax25::Ax25Message`] / [`super::ax25::Ax25Decoder`]).
+    #[cfg(feature = "ax25")]
+    AprsHf,
+    /// FM AX.25 / APRS (1200-baud Bell 202 AFSK over NFM)
+    /// ([`super::ax25::Ax25Message`] / [`super::ax25::Ax25Decoder`]).
+    #[cfg(feature = "ax25")]
+    AprsFm,
 }
 
 impl AutoMode {
@@ -81,6 +89,10 @@ impl AutoMode {
             Self::Jtty => "jtty",
             #[cfg(feature = "vara")]
             Self::Vara => "vara",
+            #[cfg(feature = "ax25")]
+            Self::AprsHf => "aprshf",
+            #[cfg(feature = "ax25")]
+            Self::AprsFm => "aprsfm",
         }
     }
 
@@ -106,6 +118,20 @@ impl AutoMode {
             Self::Jtty => super::jtty::KNOWN_FREQS,
             #[cfg(feature = "vara")]
             Self::Vara => super::vara::KNOWN_FREQS,
+            #[cfg(feature = "ax25")]
+            Self::AprsHf => super::ax25::KNOWN_FREQS_HF,
+            #[cfg(feature = "ax25")]
+            Self::AprsFm => super::ax25::KNOWN_FREQS_FM,
+        }
+    }
+
+    /// True if this mode uses an FM discriminator (`FmCore`) rather than the
+    /// shared 12 kHz USB `FftChannelizer`.
+    pub const fn is_fm(&self) -> bool {
+        match self {
+            #[cfg(feature = "ax25")]
+            Self::AprsFm => true,
+            _ => false,
         }
     }
 
@@ -142,4 +168,8 @@ pub const AUTO_MODES: &[AutoMode] = &[
     AutoMode::Jtty,
     #[cfg(feature = "vara")]
     AutoMode::Vara,
+    #[cfg(feature = "ax25")]
+    AutoMode::AprsHf,
+    #[cfg(feature = "ax25")]
+    AutoMode::AprsFm,
 ];

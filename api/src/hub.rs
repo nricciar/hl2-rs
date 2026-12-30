@@ -28,18 +28,19 @@ use rustfft::FftPlanner;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 
+use crate::kiss_tnc::KissTnc;
 use crate::skim::SkimTask;
 use crate::spectrum::display_mags_into;
 
 use hl2::protocol::{ADC_CLOCK_HZ, IQ_PAIRS_PER_BLOCK};
 use hl2::receiver::{
-    AUTO_MODES, AudioConfig, AutoLna, AutoMode, BufSink, BufSinkHandle, ChannelSpec,
-    FftChannelizer, Fst4Period, Fst4Tap, Ft4Tap, Ft8Tap, Js8SharedDecoder, Js8Tap,
-    JttySharedDecoder, JttyTap, Mode, Q65Period, Q65Tap, ReceiverConfig, Sideband,
-    VaraSharedDecoder, VaraTap, VirtualReceiver, WsprTap, decode_closed_slot,
-    fst4_decode_closed_slot, fst4_shared, ft4_decode_closed_slot, ft4_shared, js8_shared, js8_step,
-    jtty_shared, jtty_step, q65_decode_closed_slot, q65_shared, shared, vara_shared, vara_step,
-    wideband_peak_dbfs, wspr_decode_closed_slot, wspr_shared,
+    AUTO_MODES, AudioConfig, AutoLna, AutoMode, Ax25SharedDecoder, Ax25Tap, BufSink, BufSinkHandle,
+    ChannelSpec, DropSink, FftChannelizer, Fst4Period, Fst4Tap, Ft4Tap, Ft8Tap, Js8SharedDecoder,
+    Js8Tap, JttySharedDecoder, JttyTap, Mode, Q65Period, Q65Tap, ReceiverConfig, Sideband,
+    VaraSharedDecoder, VaraTap, VirtualReceiver, WsprTap, ax25_shared_fm, ax25_shared_hf,
+    ax25_step, decode_closed_slot, fst4_decode_closed_slot, fst4_shared, ft4_decode_closed_slot,
+    ft4_shared, js8_shared, js8_step, jtty_shared, jtty_step, q65_decode_closed_slot, q65_shared,
+    shared, vara_shared, vara_step, wideband_peak_dbfs, wspr_decode_closed_slot, wspr_shared,
 };
 use hl2::{DEFAULT_LNA_GAIN_DB, Hl2, Hl2Event, discover};
 use hl2_common::{
@@ -62,6 +63,8 @@ fn auto_to_vrx_mode(m: AutoMode) -> VrxMode {
         AutoMode::Q65 => VrxMode::Q65,
         AutoMode::Jtty => VrxMode::Jtty,
         AutoMode::Vara => VrxMode::Vara,
+        AutoMode::AprsHf => VrxMode::AprsHf,
+        AutoMode::AprsFm => VrxMode::AprsFm,
     }
 }
 
@@ -375,6 +378,8 @@ struct SlotAutoBank {
     entries: Vec<AutoEntry>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     channelizer: Option<std::thread::JoinHandle<()>>,
+    /// Dedicated NFM demod threads for FM auto-decode targets (e.g. 2 m APRS).
+    fm_demods: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for SlotAutoBank {
@@ -386,8 +391,8 @@ impl std::fmt::Debug for SlotAutoBank {
 }
 
 impl SlotAutoBank {
-    /// Raise every stop flag (channelizer + decoders) without joining, so
-    /// nothing consumes baseband past this point; `retire` joins later.
+    /// Raise every stop flag (channelizer + FM demods + decoders) without
+    /// joining, so nothing consumes baseband past this point; `retire` joins later.
     fn signal_stop(&self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         for e in &self.entries {
@@ -404,6 +409,9 @@ impl SlotAutoBank {
         }
         if let Some(ch) = self.channelizer.take() {
             let _ = ch.join();
+        }
+        for th in self.fm_demods.drain(..) {
+            let _ = th.join();
         }
     }
 }
@@ -749,6 +757,8 @@ pub struct Radio {
     /// `spawn_js8_decode`) and the
     /// send task drains + transmits; both live for the whole process.
     pskrep: crate::pskrep_hook::SharedPsk,
+    /// Shared KISS-over-TCP TNC broadcast bus (no-op when `HL2_KISS_ADDR` unset).
+    kiss_tnc: KissTnc,
     /// Per-receiver DDC rate in Hz (48k/96k/192k/384k) — the single source of
     /// truth for the radio's C1 SPEED, every demod's `source_rate_hz` (demod
     /// threads hold a clone and follow it, see `follow_speed`) and the EP6
@@ -772,6 +782,7 @@ impl Radio {
         last_devices: std::sync::Arc<Mutex<Vec<DiscoveryInfo>>>,
         state_rev: std::sync::Arc<std::sync::atomic::AtomicU64>,
         pskrep: crate::pskrep_hook::SharedPsk,
+        kiss_tnc: KissTnc,
     ) -> Self {
         let fanout = Fanout::new();
         Self {
@@ -785,6 +796,7 @@ impl Radio {
             spectrum_demand: std::sync::Arc::new(std::sync::Mutex::new([0; SPECTRUM_SOURCES])),
             viewers: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pskrep,
+            kiss_tnc,
             speed_hz: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
                 SharedState::DEFAULT_SPEED_HZ as u64,
             )),
@@ -1675,6 +1687,7 @@ impl Radio {
                         client.clone(),
                         c,
                         self.pskrep.clone(),
+                        self.kiss_tnc.clone(),
                         self.speed_hz.clone(),
                         self.slot_ncos.clone(),
                     )
@@ -1846,6 +1859,7 @@ impl Radio {
                 owner.clone(),
                 &cfg,
                 self.pskrep.clone(),
+                self.kiss_tnc.clone(),
                 self.speed_hz.clone(),
                 self.slot_ncos.clone(),
             )
@@ -1963,6 +1977,7 @@ impl Radio {
             nco_hz,
             &targets,
             self.pskrep.clone(),
+            self.kiss_tnc.clone(),
             self.speed_hz.clone(),
         ) {
             Ok(b) => Some(b),
@@ -2111,6 +2126,7 @@ impl Radio {
                 nco,
                 &targets,
                 self.pskrep.clone(),
+                self.kiss_tnc.clone(),
                 self.speed_hz.clone(),
             ) {
                 Ok(new_bank) => {
@@ -2258,6 +2274,8 @@ pub struct RadioHub {
     devices_tx: tokio::sync::broadcast::Sender<Vec<DiscoveryInfo>>,
     state_rev: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pskrep: crate::pskrep_hook::SharedPsk,
+    /// Shared KISS-over-TCP TNC broadcast bus (no-op when `HL2_KISS_ADDR` unset).
+    kiss_tnc: KissTnc,
 }
 
 impl RadioHub {
@@ -2265,6 +2283,7 @@ impl RadioHub {
         cfg: HubConfig,
         hint: Option<IpAddr>,
         pskrep: crate::pskrep_hook::SharedPsk,
+        kiss_tnc: KissTnc,
     ) -> Self {
         Self {
             cfg,
@@ -2274,6 +2293,7 @@ impl RadioHub {
             devices_tx: tokio::sync::broadcast::channel(16).0,
             state_rev: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             pskrep,
+            kiss_tnc,
         }
     }
 
@@ -2294,6 +2314,7 @@ impl RadioHub {
                     self.last_devices.clone(),
                     self.state_rev.clone(),
                     self.pskrep.clone(),
+                    self.kiss_tnc.clone(),
                 ))
             })
             .clone()
@@ -2445,6 +2466,7 @@ async fn spawn_vrx(
     owner: ClientId,
     cfg: &VrxCfg,
     pskrep: crate::pskrep_hook::SharedPsk,
+    kiss_tnc: KissTnc,
     speed_hz: std::sync::Arc<std::sync::atomic::AtomicU64>,
     slot_ncos: std::sync::Arc<SlotNcos>,
 ) -> Result<VrxTask, String> {
@@ -2464,6 +2486,8 @@ async fn spawn_vrx(
         VrxMode::Q65 => (Mode::Q65, VRX_FT8_RATE_HZ),
         VrxMode::Jtty => (Mode::Jtty, VRX_FT8_RATE_HZ),
         VrxMode::Vara => (Mode::Vara, VRX_FT8_RATE_HZ),
+        VrxMode::AprsHf => (Mode::AprsHf, VRX_FT8_RATE_HZ),
+        VrxMode::AprsFm => (Mode::AprsFm, VRX_FT8_RATE_HZ),
     };
     let state = VrxState {
         slot: cfg.slot,
@@ -2602,6 +2626,38 @@ async fn spawn_vrx(
                 Some(owner.clone()),
                 vrx_rf.clone(),
                 pskrep.clone(),
+            );
+            (Some(tap), Some(task))
+        }
+        VrxMode::AprsHf => {
+            let dec = ax25_shared_hf();
+            let tap = std::sync::Arc::new(Ax25Tap::from_shared(dec.clone()))
+                as std::sync::Arc<dyn hl2::receiver::RawSampleTap>;
+            let task = spawn_ax25_decode(
+                dec,
+                fanout.clone(),
+                cfg.slot,
+                state,
+                Some(owner.clone()),
+                vrx_rf.clone(),
+                pskrep.clone(),
+                kiss_tnc.clone(),
+            );
+            (Some(tap), Some(task))
+        }
+        VrxMode::AprsFm => {
+            let dec = ax25_shared_fm();
+            let tap = std::sync::Arc::new(Ax25Tap::from_shared(dec.clone()))
+                as std::sync::Arc<dyn hl2::receiver::RawSampleTap>;
+            let task = spawn_ax25_decode(
+                dec,
+                fanout.clone(),
+                cfg.slot,
+                state,
+                Some(owner.clone()),
+                vrx_rf.clone(),
+                pskrep.clone(),
+                kiss_tnc.clone(),
             );
             (Some(tap), Some(task))
         }
@@ -2758,23 +2814,95 @@ fn spawn_slot_auto_bank(
     nco_hz: u32,
     targets: &[(AutoMode, u32)],
     pskrep: crate::pskrep_hook::SharedPsk,
+    kiss_tnc: KissTnc,
     speed_hz: std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<SlotAutoBank, String> {
     let source_rate_hz = speed_hz.load(std::sync::atomic::Ordering::Relaxed) as u32;
     let mut chan = FftChannelizer::new(source_rate_hz, true);
     let group_delay = chan.group_delay_samples();
 
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut specs: Vec<ChannelSpec> = Vec::with_capacity(targets.len());
     let mut taps: Vec<std::sync::Arc<dyn hl2::receiver::RawSampleTap>> =
         Vec::with_capacity(targets.len());
     let mut entries: Vec<AutoEntry> = Vec::with_capacity(targets.len());
+    let mut fm_demods: Vec<std::thread::JoinHandle<()>> = Vec::new();
 
-    for (idx, &(auto_mode, freq_hz)) in targets.iter().enumerate() {
+    for &(auto_mode, freq_hz) in targets {
         let vrx_state = synthetic_vrx_state(slot, nco_hz, freq_hz, auto_mode);
         let rf = RfRef::Fixed {
             dial_hz: freq_hz,
             offset_hz: freq_hz as i32 - nco_hz as i32,
         };
+        if auto_mode.is_fm() {
+            let dec = ax25_shared_fm();
+            let tap = std::sync::Arc::new(Ax25Tap::from_shared(dec.clone()))
+                as std::sync::Arc<dyn hl2::receiver::RawSampleTap>;
+            let decode = spawn_ax25_decode(
+                dec,
+                fanout.clone(),
+                slot,
+                vrx_state,
+                None,
+                rf,
+                pskrep.clone(),
+                kiss_tnc.clone(),
+            );
+            let rx_cfg = ReceiverConfig {
+                mode: Mode::AprsFm,
+                source_rate_hz,
+                source_center_hz: -((freq_hz as i64 - nco_hz as i64) as f64),
+                bandwidth_hz: Some(5_000),
+                audio: AudioConfig {
+                    rate_hz: VRX_FT8_RATE_HZ,
+                    gain_db: 0.0,
+                },
+                tap: Some(tap),
+            };
+            let mut rx = VirtualReceiver::new(rx_cfg, Box::new(DropSink))
+                .map_err(|e| format!("auto fm build failed: {e}"))?;
+            let ring_fm = ring.clone();
+            let stop_fm = stop.clone();
+            let speed_fm = speed_hz.clone();
+            let th = std::thread::Builder::new()
+                .name(format!("auto-fm-rx{slot}"))
+                .spawn(move || {
+                    let mut iq_buf: Vec<num_complex::Complex<f32>> = Vec::with_capacity(4096);
+                    let mut cursor: u64 = 0;
+                    let mut bound_rate = source_rate_hz;
+                    let what = format!("auto fm rx{slot}");
+                    loop {
+                        if stop_fm.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        follow_speed(&mut rx, &speed_fm, &mut bound_rate, &what);
+                        let got = {
+                            let mut g = ring_fm.lock().unwrap();
+                            let base = g.base_seq();
+                            if cursor < base {
+                                cursor = base;
+                                0
+                            } else {
+                                g.peek(cursor, &mut iq_buf, 4096)
+                            }
+                        };
+                        if got == 0 {
+                            std::thread::sleep(std::time::Duration::from_micros(500));
+                            continue;
+                        }
+                        cursor += got as u64;
+                        let _ = rx.process(&iq_buf);
+                    }
+                })
+                .map_err(|e| format!("spawn auto fm thread: {e}"))?;
+            fm_demods.push(th);
+            entries.push(AutoEntry {
+                mode: auto_mode,
+                freq_hz,
+                decode,
+            });
+            continue;
+        }
         let (tap, decode): (std::sync::Arc<dyn hl2::receiver::RawSampleTap>, DecodeTask) =
             match auto_mode {
                 AutoMode::Ft8 => {
@@ -2898,9 +3026,26 @@ fn spawn_slot_auto_bank(
                     );
                     (tap, task)
                 }
+                AutoMode::AprsHf => {
+                    let dec = ax25_shared_hf();
+                    let tap = std::sync::Arc::new(Ax25Tap::from_shared(dec.clone()));
+                    let task = spawn_ax25_decode(
+                        dec,
+                        fanout.clone(),
+                        slot,
+                        vrx_state,
+                        None,
+                        rf.clone(),
+                        pskrep.clone(),
+                        kiss_tnc.clone(),
+                    );
+                    (tap, task)
+                }
+                AutoMode::AprsFm => unreachable!("handled above"),
             };
+        let chan_id = taps.len() as u64;
         specs.push(ChannelSpec {
-            id: idx as u64,
+            id: chan_id,
             rf_offset_hz: (freq_hz as i64 - nco_hz as i64) as f64,
         });
         taps.push(tap);
@@ -2911,12 +3056,12 @@ fn spawn_slot_auto_bank(
         });
     }
 
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if entries.is_empty() {
+    if specs.is_empty() {
         return Ok(SlotAutoBank {
             entries,
             stop,
             channelizer: None,
+            fm_demods,
         });
     }
 
@@ -2974,6 +3119,7 @@ fn spawn_slot_auto_bank(
         entries,
         stop,
         channelizer: Some(channelizer),
+        fm_demods,
     })
 }
 
@@ -3588,6 +3734,107 @@ fn spawn_vara_decode(
     }
 }
 
+fn append_aprs_log(rf_hz: u32, msgs: &[hl2::receiver::Ax25Message]) {
+    let Ok(path) = std::env::var("HL2_APRS_LOG") else {
+        return;
+    };
+    if path.is_empty() {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write;
+        for m in msgs {
+            let grid = m
+                .aprs
+                .as_ref()
+                .and_then(|p| p.position.as_ref())
+                .map(|p| p.grid.as_str())
+                .unwrap_or("");
+            let _ = writeln!(
+                f,
+                "{},{},{},{:.1},{},{},{},{},{}",
+                m.slot_ms,
+                rf_hz,
+                m.baud,
+                m.snr_db,
+                m.frame.src.display_no_star(),
+                m.frame.dest.display_no_star(),
+                m.frame.path_string(),
+                grid,
+                m.tnc2
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_ax25_decode(
+    shared: Ax25SharedDecoder,
+    fanout: std::sync::Arc<Fanout>,
+    vrx_slot: u8,
+    vrx: VrxState,
+    owner: Option<ClientId>,
+    rf: RfRef,
+    pskrep: crate::pskrep_hook::SharedPsk,
+    kiss_tnc: KissTnc,
+) -> DecodeTask {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let slot_name = vrx_slot;
+    let th = std::thread::Builder::new()
+        .name(format!("vrx-ax25-decode-rx{slot_name}"))
+        .stack_size(MODE_DECODE_THREAD_STACK)
+        .spawn(move || {
+            loop {
+                if stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let msgs = ax25_step(&shared, now_ms);
+                if msgs.is_empty() {
+                    continue;
+                }
+                let mut vrx = vrx;
+                vrx.offset_hz = rf.offset_hz();
+                let rf_hz = rf.rf_hz();
+                for m in &msgs {
+                    kiss_tnc.publish_ax25(0, &m.raw);
+                    if std::env::var("HL2_DEBUG").is_ok() {
+                        eprintln!(
+                            "[HUB] ax25 ({}b) {} Hz ({:+.1} dB): {}",
+                            m.baud, rf_hz, m.snr_db, m.text
+                        );
+                    }
+                }
+                append_aprs_log(rf_hz, &msgs);
+                let (log, spotted) = on_decodes(&msgs, vrx, rf_hz, &pskrep);
+                if spotted > 0 && std::env::var("HL2_DEBUG").is_ok() {
+                    eprintln!("[HUB] ax25: {spotted} spot(s) queued");
+                }
+                let _ = fanout.send(WsEvent::Log {
+                    owner: owner.clone(),
+                    log,
+                });
+            }
+        })
+        .expect("spawn ax25 decode thread");
+    DecodeTask {
+        stop,
+        thread: Some(th),
+    }
+}
+
 /// The spectrum pipeline. Reads `Hl2Event`s from the Hl2 pump and, for
 /// every spectrum source somebody is displaying (`demand[src_key] > 0`:
 /// EP4 wideband and/or any of the EP6 RX slots), accumulates one FFT
@@ -3781,6 +4028,7 @@ mod tests {
             std::sync::Arc::new(Mutex::new(vec![d])),
             Default::default(),
             std::sync::Arc::new(std::sync::Mutex::new(crate::pskrep_hook::Pskrep::from_env())),
+            KissTnc::disabled(),
         );
         let (st, _) = radio.snapshot().await;
         assert_eq!(st.rx_count, 12);
@@ -3804,6 +4052,7 @@ mod tests {
             std::sync::Arc::new(Mutex::new(vec![dev(8, false)])),
             Default::default(),
             std::sync::Arc::new(std::sync::Mutex::new(crate::pskrep_hook::Pskrep::from_env())),
+            KissTnc::disabled(),
         );
         let r = radio.set_transverter_offset_cmd(1, 116_000_000).await;
         assert!(r.ack);

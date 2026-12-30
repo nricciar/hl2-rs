@@ -4,6 +4,7 @@
 //! the `/api/ws` WebSocket route.
 
 mod hub;
+mod kiss_tnc;
 mod meter;
 mod pskrep_hook;
 mod skim;
@@ -46,7 +47,27 @@ fn rocket() -> _ {
             .expect("spawn pskrep sender thread");
     }
 
-    let hub = hub::RadioHub::new(hub::HubConfig::default(), hint, pskrep);
+    let kiss_tnc = match kiss_tnc::KissTnc::addr_from_env() {
+        Some(addr) => {
+            let tnc = kiss_tnc::KissTnc::new_bus();
+            let tnc_srv = tnc.clone();
+            std::thread::Builder::new()
+                .name("kiss-tnc".into())
+                .spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_time()
+                        .enable_io()
+                        .build()
+                        .unwrap();
+                    rt.block_on(kiss_tnc::run_listener(addr, tnc_srv));
+                })
+                .expect("spawn kiss-tnc thread");
+            tnc
+        }
+        None => kiss_tnc::KissTnc::disabled(),
+    };
+
+    let hub = hub::RadioHub::new(hub::HubConfig::default(), hint, pskrep, kiss_tnc);
 
     let rocket = rocket::build().manage(std::sync::Arc::new(hub));
 

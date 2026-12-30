@@ -43,7 +43,8 @@ pub mod core;
     feature = "fst4",
     feature = "q65",
     feature = "jtty",
-    feature = "vara"
+    feature = "vara",
+    feature = "ax25"
 ))]
 pub mod digital;
 pub mod dsp;
@@ -75,7 +76,8 @@ pub use core::{DemodCore, StandardDemod};
     feature = "fst4",
     feature = "q65",
     feature = "jtty",
-    feature = "vara"
+    feature = "vara",
+    feature = "ax25"
 ))]
 pub use digital::DigitalCore;
 pub use dsp::{F32Fir, F32FirState, KAISER_BETA, Nco, PolyphaseDecimator};
@@ -96,7 +98,8 @@ pub type AmDemodulator = StandardDemod<AmCore>;
     feature = "fst4",
     feature = "q65",
     feature = "jtty",
-    feature = "vara"
+    feature = "vara",
+    feature = "ax25"
 ))]
 pub type DigitalDemodulator = StandardDemod<DigitalCore>;
 pub type FmDemodulator = StandardDemod<FmCore>;
@@ -216,6 +219,20 @@ pub fn make_demod_tap(
         #[cfg(feature = "vara")]
         Mode::Vara => digital::DigitalCore::new(source_rate_hz, source_center_hz, audio, "vara")
             .demodulator(audio, tap),
+        #[cfg(feature = "ax25")]
+        Mode::AprsHf => {
+            digital::DigitalCore::new(source_rate_hz, source_center_hz, audio, "aprs_hf")
+                .demodulator(audio, tap)
+        }
+        #[cfg(feature = "ax25")]
+        Mode::AprsFm => fm::FmCore::new(
+            source_rate_hz,
+            source_center_hz,
+            bandwidth_hz,
+            audio,
+            "aprs_fm",
+        )
+        .demodulator(audio, tap),
         Mode::Am => am::AmCore::new(source_rate_hz, source_center_hz, bandwidth_hz, audio)
             .demodulator(audio, tap),
         // FM (standard) and NFM (narrow) share one demod core; they differ
