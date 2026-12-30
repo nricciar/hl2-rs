@@ -402,6 +402,8 @@ struct Shared {
     filter_bank: RefCell<FilterBank>,
     /// The band row currently driving the relays (`SharedState.active_band`).
     active_band: RefCell<Option<Band>>,
+    /// Additive transverter LO offset in Hz (`SharedState.transverter_offset_hz`).
+    transverter_offset_hz: RefCell<u32>,
     /// The Radio settings dialog is open.
     settings_open: RefCell<bool>,
     floor: RefCell<f64>,
@@ -524,6 +526,7 @@ impl Shared {
             oc_bits: RefCell::new(0),
             filter_bank: RefCell::new(FilterBank::default()),
             active_band: RefCell::new(None),
+            transverter_offset_hz: RefCell::new(0),
             settings_open: RefCell::new(false),
             floor: RefCell::new(-85.0),
             ceil: RefCell::new(-15.0),
@@ -668,10 +671,13 @@ impl Shared {
                 *sh.started_local.borrow_mut() = false;
                 let already_set = resp.state.tuning.get(&1u8).copied().unwrap_or(0) != 0;
                 if !already_set {
-                    // Default start frequency: RX1 at 14.074 MHz. Server-side
-                    // this registers the RX1 slot in the fanout
-                    sh.my_freq.borrow_mut().insert(1, 14_074_000);
-                    Shared::send_tune(sh, 1, 14_074_000);
+                    // Default start frequency: 14.074 MHz for direct HF, or
+                    // `offset + 28.074 MHz` when a transverter is configured
+                    // (e.g. 144.074 MHz for a 116 MHz 2 m transverter).
+                    let start_hz =
+                        hl2_common::default_start_freq_hz(resp.state.transverter_offset_hz);
+                    sh.my_freq.borrow_mut().insert(1, start_hz);
+                    Shared::send_tune(sh, 1, start_hz);
                 }
             }
 
@@ -689,6 +695,19 @@ impl Shared {
             *sh.oc_bits.borrow_mut() = resp.state.oc_bits;
             *sh.filter_bank.borrow_mut() = resp.state.filter_bank;
             *sh.active_band.borrow_mut() = resp.state.active_band;
+            let prev_xvtr = *sh.transverter_offset_hz.borrow();
+            let next_xvtr = resp.state.transverter_offset_hz;
+            *sh.transverter_offset_hz.borrow_mut() = next_xvtr;
+            if prev_xvtr != next_xvtr && !radio_changed {
+                // Shift any cached VFO frequencies for slots without a live
+                // server VRX so they follow the radio's new RF offset.
+                let mut mf = sh.my_freq.borrow_mut();
+                for f in mf.values_mut() {
+                    if *f != 0 {
+                        *f = f.saturating_sub(prev_xvtr).saturating_add(next_xvtr);
+                    }
+                }
+            }
             // Needs the previous NCOs, so before they are overwritten.
             sh.follow_parked(&resp.state);
             // Mirror the per-slot NCO map so the frequency heading can show
@@ -976,6 +995,7 @@ impl Shared {
         self.skim_spots.borrow_mut().clear();
         self.skim_heard.borrow_mut().clear();
         *self.clip_base.borrow_mut() = 0;
+        *self.transverter_offset_hz.borrow_mut() = 0;
         *self.started_prev.borrow_mut() = false;
         *self.started_local.borrow_mut() = false;
         *self.auto_recenter.borrow_mut() = true;
@@ -1135,6 +1155,16 @@ impl Shared {
         }
     }
 
+    /// Set the server's additive transverter LO offset in Hz.
+    fn send_transverter_offset(sh: &Rc<Self>, offset_hz: u32) {
+        let msg = format!(
+            r#"{{"id":17,"cmd":"settransverteroffset","data":{{"offset_hz":{offset_hz}}}}}"#
+        );
+        if let Some(c) = sh.client.borrow().as_ref() {
+            let _ = c.send_text(&msg);
+        }
+    }
+
     /// `localStorage` key for the selected radio's settings: per MAC, so
     /// each radio keeps its own filter board's table. `None` when the radio
     /// isn't in the discovery list (then only the "last used" key applies).
@@ -1185,6 +1215,7 @@ impl Shared {
                 speed_hz: *self.speed_hz.borrow(),
                 lna_gain_db: *self.lna.borrow(),
                 filter_bank: *self.filter_bank.borrow(),
+                transverter_offset_hz: *self.transverter_offset_hz.borrow(),
             }
         } else {
             self.stored_cfg()
@@ -1212,6 +1243,24 @@ impl Shared {
             if cfg.filter_bank != before.filter_bank {
                 *sh.filter_bank.borrow_mut() = cfg.filter_bank;
                 Shared::send_filter_bank(sh, &cfg.filter_bank);
+            }
+            if cfg.transverter_offset_hz != before.transverter_offset_hz {
+                let prev = before.transverter_offset_hz;
+                let next = cfg.transverter_offset_hz;
+                *sh.transverter_offset_hz.borrow_mut() = next;
+                // Optimistically shift displayed NCO/VFO frequencies while the
+                // server echoes the authoritative updated snapshot.
+                for freq in sh.tuning.borrow_mut().values_mut() {
+                    if *freq != 0 {
+                        *freq = freq.saturating_sub(prev).saturating_add(next);
+                    }
+                }
+                for freq in sh.my_freq.borrow_mut().values_mut() {
+                    if *freq != 0 {
+                        *freq = freq.saturating_sub(prev).saturating_add(next);
+                    }
+                }
+                Shared::send_transverter_offset(sh, next);
             }
         }
         sh.notify();
@@ -1613,6 +1662,18 @@ impl Shared {
 
     /// Move the slot's NCO to `freq_hz`; the live VFO keeps its offset.
     fn tune_nco(sh: &Rc<Self>, slot: u8, freq_hz: u32) {
+        let xvtr = *sh.transverter_offset_hz.borrow();
+        if hl2_common::rf_to_if(freq_hz, xvtr).is_none() {
+            *sh.tune_note.borrow_mut() = Some((
+                slot,
+                format!(
+                    "{} is below the {} MHz transverter offset",
+                    fmt_dots(freq_hz),
+                    fmt_mhz_compact(xvtr)
+                ),
+            ));
+            return;
+        }
         *sh.tune_note.borrow_mut() = None;
         let off = sh.my_offset(slot);
         sh.my_freq
@@ -1815,32 +1876,77 @@ fn fmt_dots(hz: u32) -> String {
     format!("{}.{}.{}", &s[..cut], &s[cut..cut + 3], &s[cut + 3..])
 }
 
-/// The display string for the frequency heading: fixed 8-digit decimal Hz,
-/// zero-padded (`14_074_000` → `"14074000"`). The digit stepper works on this
-/// string, one position per digit. Positions run MSB→LSB, so position `p`
-/// (0-indexed) is the `10^(7-p)` decimal place.
+/// The display string for the frequency heading: zero-padded to at least 8
+/// decimal digits (`14_074_000` → `"14074000"`), expanding dynamically to 9+
+/// digits whenever `hz >= 100_000_000` (`144_390_000` → `"144390000"`).
 fn fmt_freq(hz: u32) -> String {
     format!("{:08}", hz)
 }
 
-/// Step the digit at position `pos` (0 = most significant) up by 1 (`delta > 0`)
-/// or down by 1 (`delta < 0`). "Stepping a digit by one" is exactly adding or
-/// subtracting that digit's decimal place value — `10^(7-pos)` — so the normal
-/// carry / borrow (a `9` wrapping to `0` and carrying into the digit to its
-/// left, or a `0` wrapping to `9` and borrowing from it) falls out of the
-/// integer arithmetic with no special-casing. Only positions 0..8 are honoured;
-/// `hz` is clamped to `u32` so it can never underflow or overflow.
-fn step_freq(hz: u32, pos: usize, delta: i8) -> u32 {
-    if pos >= 8 || delta == 0 {
+/// Format an offset in Hz as a compact MHz string (`116_000_000` → `"116"`,
+/// `116_500_000` → `"116.5"`, `116_000_250` → `"116.00025"`).
+fn fmt_mhz_compact(hz: u32) -> String {
+    if hz == 0 {
+        return "0".to_string();
+    }
+    let mhz = hz / 1_000_000;
+    let rem = hz % 1_000_000;
+    if rem == 0 {
+        mhz.to_string()
+    } else {
+        let frac = format!("{rem:06}");
+        format!("{mhz}.{}", frac.trim_end_matches('0'))
+    }
+}
+
+/// Parse a user-entered MHz offset string into Hz (`""` → `Some(0)`,
+/// `"116"` → `Some(116_000_000)`). Rejects negative or non-finite values and
+/// values that exceed `u32::MAX` Hz (~4.29 GHz).
+fn parse_mhz_offset(raw: &str) -> Option<u32> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Some(0);
+    }
+    let mhz: f64 = s.parse().ok()?;
+    if !mhz.is_finite() || mhz < 0.0 {
+        return None;
+    }
+    let hz = (mhz * 1_000_000.0).round();
+    if hz > u32::MAX as f64 {
+        return None;
+    }
+    Some(hz as u32)
+}
+
+/// Step `hz` by `delta` at decimal place `10^exp` (`exp = 0` = 1 Hz, `exp = 6`
+/// = 1 MHz, `exp = 8` = 100 MHz). Saturates cleanly at `0` and `u32::MAX`.
+fn step_freq_exp(hz: u32, exp: u32, delta: i8) -> u32 {
+    if exp > 9 || delta == 0 {
         return hz;
     }
-    let place: u32 = 10u32.pow(7 - pos as u32);
-    let step = place * delta.abs() as u32;
+    let Some(place) = 10u32.checked_pow(exp) else {
+        return hz;
+    };
+    let step = place.saturating_mul(delta.unsigned_abs() as u32);
     if delta > 0 {
         hz.saturating_add(step)
     } else {
         hz.saturating_sub(step)
     }
+}
+
+/// Step the digit at position `pos` (0 = most significant digit of
+/// [`fmt_freq`]) up by 1 (`delta > 0`) or down by 1 (`delta < 0`). Supports
+/// 8-digit HF frequencies and dynamically wider 9+/10-digit VHF/UHF
+/// frequencies when a transverter offset is active.
+#[cfg(test)]
+fn step_freq(hz: u32, pos: usize, delta: i8) -> u32 {
+    let digits = fmt_freq(hz).len();
+    if pos >= digits || delta == 0 {
+        return hz;
+    }
+    let exp = (digits - 1 - pos) as u32;
+    step_freq_exp(hz, exp, delta)
 }
 
 /// The dotted-quad IP of a discovered radio (its identity for selection).
@@ -1866,6 +1972,7 @@ fn freq_stepper(sh: Rc<Shared>, freq: Option<u32>, started: bool, ep4: bool) -> 
         return html! { <div class="fstep off"><span class="fstep-dot">{"— . — — — . — — —"}</span></div> };
     };
     let str_freq = fmt_freq(hz);
+    let digits = str_freq.len();
     // The NCO is shared and the server arbitrates (a `tune` that would push
     // another user's receiver or an auto-decode target out of the window is
     // refused), so the stepper is never locked client-side.
@@ -1875,22 +1982,24 @@ fn freq_stepper(sh: Rc<Shared>, freq: Option<u32>, started: bool, ep4: bool) -> 
     for (pos, ch) in str_freq.chars().enumerate() {
         let shc_up = sh.clone();
         let shc_dn = sh.clone();
+        let exp = (digits - 1 - pos) as u32;
         let pos_s = pos.to_string();
         parts.push(html! {
             <span class="fstep-digit" title={if enabled { "hover top half for +1 (carries left) · bottom half for −1 (borrows left); click to step" } else if ep4 { "EP4 (raw wideband) has no NCO — pick an RX slot to tune" } else { "start the radio (On) to tune" }}>
                 <span class="fstep-half fstep-half-top" role="button"
                       aria-label={format!("increment digit at position {pos_s} by one")}
-                      onclick={Callback::from(move |_| step_and_send(&shc_up, move |prev| step_freq(prev, pos, 1)))}></span>
+                      onclick={Callback::from(move |_| step_and_send(&shc_up, move |prev| step_freq_exp(prev, exp, 1)))}></span>
                 <span class="fstep-half fstep-half-bottom" role="button"
                       aria-label={format!("decrement digit at position {pos_s} by one")}
-                      onclick={Callback::from(move |_| step_and_send(&shc_dn, move |prev| step_freq(prev, pos, -1)))}></span>
+                      onclick={Callback::from(move |_| step_and_send(&shc_dn, move |prev| step_freq_exp(prev, exp, -1)))}></span>
                 <span class="fstep-num" aria-hidden="true">{ch}</span>
                 <span class="fstep-in" aria-hidden="true"></span>
                 <span class="fstep-out" aria-hidden="true"></span>
             </span>
         });
-        // `14.074.000` grouping: separator after positions 1 and 4.
-        if pos == 1 || pos == 4 {
+        // Three-digit groups from the right (`14.074.000`, `144.390.000`,
+        // `1.296.100.000`): separator after 1 GHz, 1 MHz, and 1 kHz places.
+        if exp == 9 || exp == 6 || exp == 3 {
             parts.push(html! { <span class="fstep-dot" aria-hidden="true">{"."}</span> });
         }
     }
@@ -1988,6 +2097,7 @@ fn vfo_info(sh: &Rc<Shared>, slot: Option<u8>, started: bool) -> Html {
             sh.notify();
         })
     };
+    let xvtr = *sh.transverter_offset_hz.borrow();
     html! {
         <div class="vfo-info">
             <span>{other}</span>
@@ -1996,6 +2106,16 @@ fn vfo_info(sh: &Rc<Shared>, slot: Option<u8>, started: bool) -> Html {
                 html! {
                     <button type="button" class="vfo-zero" onclick={zero}
                         title="Zero the offset: put this VFO back on the NCO">{"zero"}</button>
+                }
+            } else {
+                Html::default()
+            }}
+            {if xvtr > 0 {
+                html! {
+                    <span class="xvtr-badge"
+                        title={format!("Transverter LO offset active: RF = IF + {} MHz", fmt_mhz_compact(xvtr))}>
+                        {format!("XVTR +{} MHz", fmt_mhz_compact(xvtr))}
+                    </span>
                 }
             } else {
                 Html::default()
@@ -2059,7 +2179,31 @@ fn radio_settings(sh: Rc<Shared>, speed_sel: NodeRef, dialog_ref: NodeRef) -> Ht
     };
     let sh_lna = sh.clone();
     let sh_speed = sh.clone();
+    let sh_xvtr = sh.clone();
     let sh_reset = sh.clone();
+    const XVTR_PRESETS: &[(&str, u32)] = &[
+        ("Off", 0),
+        ("6m (+22)", 22_000_000),
+        ("2m (+116)", 116_000_000),
+        ("70cm (+404)", 404_000_000),
+    ];
+    let xvtr_presets: Html = XVTR_PRESETS
+        .iter()
+        .map(|&(label, hz)| {
+            let sh = sh.clone();
+            let active = cfg.transverter_offset_hz == hz;
+            html! {
+                <button type="button"
+                    class={if active { "ochip on" } else { "ochip" }}
+                    aria-pressed={active.to_string()}
+                    onclick={Callback::from(move |_| {
+                        Shared::edit_cfg(&sh, |c| c.transverter_offset_hz = hz);
+                    })}>
+                    {label}
+                </button>
+            }
+        })
+        .collect();
     let rows = Band::ALL
         .iter()
         .map(|&band| {
@@ -2165,6 +2309,39 @@ fn radio_settings(sh: Rc<Shared>, speed_sel: NodeRef, dialog_ref: NodeRef) -> Ht
                                 }
                             })}
                         </select>
+                    </div>
+                    <div class="fpanel-block xvtr-block">
+                        <span class="fpanel-label">{"Transverter"}</span>
+                        <div class="xvtr-controls">
+                            <div class="xvtr-input-row">
+                                <input type="text"
+                                    key={cfg.transverter_offset_hz}
+                                    class="xvtr-input"
+                                    inputmode="decimal"
+                                    aria-label="Transverter LO offset (MHz)"
+                                    value={fmt_mhz_compact(cfg.transverter_offset_hz)}
+                                    onchange={Callback::from(move |e: web_sys::Event| {
+                                        if let Some(inp) = e.target_dyn_into::<HtmlInputElement>() {
+                                            if let Some(hz) = parse_mhz_offset(&inp.value()) {
+                                                Shared::edit_cfg(&sh_xvtr, |c| c.transverter_offset_hz = hz);
+                                            }
+                                        }
+                                    })}/>
+                                <span class="xvtr-unit">{"MHz LO"}</span>
+                                <div class="xvtr-presets">{xvtr_presets}</div>
+                            </div>
+                            <p class="settings-help">
+                                {if cfg.transverter_offset_hz > 0 {
+                                    format!(
+                                        "RF = IF + {} MHz (28 MHz IF → {} MHz RF). Filter relays follow the RF band.",
+                                        fmt_mhz_compact(cfg.transverter_offset_hz),
+                                        fmt_mhz_compact(cfg.transverter_offset_hz.saturating_add(28_000_000))
+                                    )
+                                } else {
+                                    "Additive LO offset (0 = direct HF). Saved per radio.".to_string()
+                                }}
+                            </p>
+                        </div>
                     </div>
                 </section>
 
@@ -2362,6 +2539,7 @@ fn draw_all(sh: &Shared) {
     };
     let center_hz = *sh.spectrum_center_hz.borrow();
     let span_hz = *sh.spectrum_span_hz.borrow();
+    let folded_base_hz = *sh.transverter_offset_hz.borrow();
     // EP4 (raw wideband) has no NCO and is drawn folded (0 MHz on the far left);
     // an EP6 slot is a complex baseband centred on its NCO. This flag drives
     // both the axis layout (canvas) and whether the per-receiver passbands are
@@ -2445,7 +2623,16 @@ fn draw_all(sh: &Shared) {
     if let Some((pan, w)) = canvas_2d("panadapter", 250) {
         let mags = sh.latest.borrow().clone();
         canvas::draw_panadapter(
-            &pan, &mags, floor, ceil, w as usize, 250, center_hz, span_hz, folded,
+            &pan,
+            &mags,
+            floor,
+            ceil,
+            w as usize,
+            250,
+            center_hz,
+            span_hz,
+            folded,
+            folded_base_hz,
         );
         if !skim_cover.is_empty() {
             canvas::draw_skim_coverage(&pan, &skim_cover, w as usize, 250, center_hz, span_hz);
@@ -2477,6 +2664,7 @@ fn draw_all(sh: &Shared) {
                 center_hz,
                 span_hz,
                 folded,
+                folded_base_hz,
             );
         }
     }
@@ -2484,7 +2672,16 @@ fn draw_all(sh: &Shared) {
     if let Some((wf, w)) = canvas_2d("waterfall", 256) {
         let history = sh.history.borrow().clone();
         canvas::paint_waterfall(
-            &wf, &history, floor, ceil, w as usize, 256, center_hz, span_hz, folded,
+            &wf,
+            &history,
+            floor,
+            ceil,
+            w as usize,
+            256,
+            center_hz,
+            span_hz,
+            folded,
+            folded_base_hz,
         );
         for (offset, sb, bw) in &other_bands {
             canvas::draw_other_passband(&wf, sb, *bw, w as usize, 256, center_hz, span_hz, *offset);
@@ -3672,6 +3869,42 @@ mod tests {
             let up = step_freq(base, pos, 1);
             assert_eq!(step_freq(up, pos, -1), base, "pos {pos} not inverse");
         }
+    }
+
+    #[test]
+    fn nine_digit_vhf_formatting_and_stepping() {
+        // Below 100 MHz stays 8 digits; >= 100 MHz dynamically gains the 100 MHz digit.
+        assert_eq!(fmt_freq(99_999_999), "99999999");
+        assert_eq!(fmt_freq(100_000_000), "100000000");
+        assert_eq!(fmt_freq(144_390_000), "144390000");
+        assert_eq!(fmt_dots(144_390_000), "144.390.000");
+
+        // Stepping 9-digit frequencies by position (0 = 100 MHz, 2 = 1 MHz, 8 = 1 Hz).
+        assert_eq!(step_freq(144_390_000, 0, 1), 244_390_000);
+        assert_eq!(step_freq(144_390_000, 2, 1), 145_390_000);
+        assert_eq!(step_freq(144_390_000, 5, 1), 144_391_000);
+        assert_eq!(step_freq(144_390_000, 8, 1), 144_390_001);
+        assert_eq!(step_freq(144_390_000, 9, 1), 144_390_000);
+
+        // Carrying across 99 → 100 MHz and borrowing back 100 → 99 MHz via exp.
+        assert_eq!(step_freq_exp(99_500_000, 6, 1), 100_500_000);
+        assert_eq!(step_freq_exp(100_500_000, 6, -1), 99_500_000);
+    }
+
+    #[test]
+    fn transverter_mhz_input_roundtrips() {
+        assert_eq!(parse_mhz_offset(""), Some(0));
+        assert_eq!(parse_mhz_offset("0"), Some(0));
+        assert_eq!(parse_mhz_offset("116"), Some(116_000_000));
+        assert_eq!(parse_mhz_offset("116.5"), Some(116_500_000));
+        assert_eq!(parse_mhz_offset("116.00025"), Some(116_000_250));
+        assert_eq!(parse_mhz_offset("-10"), None);
+        assert_eq!(parse_mhz_offset("abc"), None);
+
+        assert_eq!(fmt_mhz_compact(0), "0");
+        assert_eq!(fmt_mhz_compact(116_000_000), "116");
+        assert_eq!(fmt_mhz_compact(116_500_000), "116.5");
+        assert_eq!(fmt_mhz_compact(116_000_250), "116.00025");
     }
 
     fn db_to_mag(db: f64) -> u16 {

@@ -103,6 +103,13 @@ pub struct SharedState {
     /// radio stopped).
     #[serde(default)]
     pub active_band: Option<Band>,
+    /// Additive transverter LO offset in Hz (`RF = IF + transverter_offset_hz`).
+    /// `0` = direct HF (no transverter). When non-zero, every frequency in
+    /// `SharedState` (`tuning`, `auto_monitors`, `skimmers`, `spectrum_center_hz`,
+    /// `active_band`) is in RF Hz, and the server subtracts this offset right at
+    /// the HL2 hardware NCO boundary.
+    #[serde(default)]
+    pub transverter_offset_hz: u32,
     /// Which receive stream feeds the spectrum (panadapter/waterfall)
     #[serde(default)]
     pub spectrum_source: SpectrumSource,
@@ -216,6 +223,7 @@ impl SharedState {
             oc_bits: 0,
             filter_bank: FilterBank::default(),
             active_band: None,
+            transverter_offset_hz: 0,
             spectrum_source: SpectrumSource::default(),
             state_at: 0,
             spectrum_center_hz: None,
@@ -982,6 +990,10 @@ pub struct RadioConfig {
     pub lna_gain_db: i8,
     #[serde(default)]
     pub filter_bank: FilterBank,
+    /// Additive transverter LO offset in Hz (`RF = IF + transverter_offset_hz`).
+    /// `0` = direct HF (no transverter).
+    #[serde(default)]
+    pub transverter_offset_hz: u32,
 }
 
 impl RadioConfig {
@@ -997,7 +1009,36 @@ impl Default for RadioConfig {
             speed_hz: SharedState::DEFAULT_SPEED_HZ,
             lna_gain_db: Self::DEFAULT_LNA_GAIN_DB,
             filter_bank: FilterBank::default(),
+            transverter_offset_hz: 0,
         }
+    }
+}
+
+/// Convert an RF frequency (Hz) to the HL2 hardware IF NCO frequency (Hz)
+/// given an additive transverter LO `offset_hz` (`RF = IF + offset_hz`).
+///
+/// * `rf_hz == 0` always maps to `Some(0)` ("close slot").
+/// * `rf_hz > offset_hz` maps to `Some(rf_hz - offset_hz)`.
+/// * `1 ..= offset_hz` returns `None` (below the transverter's minimum RF).
+pub const fn rf_to_if(rf_hz: u32, offset_hz: u32) -> Option<u32> {
+    if rf_hz == 0 {
+        Some(0)
+    } else if rf_hz > offset_hz {
+        Some(rf_hz - offset_hz)
+    } else {
+        None
+    }
+}
+
+/// Default initial RX1 frequency (RF Hz) when starting a radio with no prior
+/// tuning: `14.074 MHz` for direct HF, or `offset_hz + 28.074 MHz` when a
+/// transverter is configured (putting standard 28 MHz-IF transverters right
+/// inside their band, e.g. `144.074 MHz` for a 116 MHz 2 m transverter).
+pub const fn default_start_freq_hz(offset_hz: u32) -> u32 {
+    if offset_hz == 0 {
+        14_074_000
+    } else {
+        offset_hz.saturating_add(28_074_000)
     }
 }
 
@@ -1042,6 +1083,12 @@ pub enum ClientCmd {
     /// the highest tuned frequency (takes effect on the next keep-alive,
     /// ≤40 ms). Accepted while stopped (kept for the next Start).
     SetFilterBank { bank: FilterBank },
+    /// Set the additive transverter LO offset in Hz (`RF = IF + offset_hz`,
+    /// `0` = direct HF). Accepted while stopped (kept for the next Start);
+    /// while running, shifts every active slot's RF frequency to match the
+    /// unchanged hardware IF NCO, re-derives `oc_bits`, and rebuilds any
+    /// active auto-decoders/skimmers for the new RF band.
+    SetTransverterOffset { offset_hz: u32 },
     /// Switch which stream feeds the panadapter/waterfall spectrum pipeline:
     /// `Ep4` (raw wideband) or `Ep6 { slot }` (per-slot baseband).
     SetSpectrumSource { source: SpectrumSource },
@@ -2014,5 +2061,35 @@ mod tests {
         assert_eq!(&b[8..10], &100i16.to_le_bytes());
         assert_eq!(&b[10..12], &(-200i16).to_le_bytes());
         assert_eq!(&b[12..14], &300i16.to_le_bytes());
+    }
+
+    #[test]
+    fn transverter_helpers_and_cmd_roundtrip() {
+        assert_eq!(rf_to_if(0, 116_000_000), Some(0));
+        assert_eq!(rf_to_if(144_390_000, 116_000_000), Some(28_390_000));
+        assert_eq!(rf_to_if(116_000_000, 116_000_000), None);
+        assert_eq!(rf_to_if(14_074_000, 116_000_000), None);
+        assert_eq!(rf_to_if(14_074_000, 0), Some(14_074_000));
+
+        assert_eq!(default_start_freq_hz(0), 14_074_000);
+        assert_eq!(default_start_freq_hz(116_000_000), 144_074_000);
+        assert_eq!(default_start_freq_hz(22_000_000), 50_074_000);
+
+        // Older RadioConfig JSON without `transverter_offset_hz` still deserialises to 0.
+        let legacy = r#"{"speed_hz":192000,"lna_gain_db":6}"#;
+        let cfg: RadioConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(cfg.transverter_offset_hz, 0);
+
+        // Wire round-trip for SetTransverterOffset.
+        let cmd = ClientCmd::SetTransverterOffset {
+            offset_hz: 116_000_000,
+        };
+        let s = serde_json::to_string(&cmd).unwrap();
+        assert_eq!(
+            s,
+            r#"{"cmd":"settransverteroffset","data":{"offset_hz":116000000}}"#
+        );
+        let back: ClientCmd = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, cmd);
     }
 }

@@ -541,6 +541,7 @@ impl Session {
             oc_bits: self.oc_bits,
             filter_bank: FilterBank::default(), // filled by `Radio::state_view`
             active_band: self.active_band,
+            transverter_offset_hz: 0, // filled by `Radio::state_view`
             spectrum_source: src.clone(),
             state_at,
             spectrum_center_hz: spectrum_center(&self.tuning, src),
@@ -759,6 +760,9 @@ pub struct Radio {
     /// open-collector mask from the highest tuned frequency. Survives Stop;
     /// seeded by `Start { config }`, replaced by `SetFilterBank`.
     filter_bank: std::sync::Arc<std::sync::Mutex<FilterBank>>,
+    /// Additive transverter LO offset in Hz (`RF = IF + offset`). Survives
+    /// Stop; seeded by `Start { config }`, replaced by `SetTransverterOffset`.
+    transverter_offset_hz: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Radio {
@@ -786,6 +790,7 @@ impl Radio {
             )),
             slot_ncos: std::sync::Arc::new(SlotNcos::default()),
             filter_bank: std::sync::Arc::new(std::sync::Mutex::new(FilterBank::default())),
+            transverter_offset_hz: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
         }
     }
 
@@ -927,6 +932,9 @@ impl Radio {
             }
         }
         st.filter_bank = *self.filter_bank.lock().unwrap();
+        st.transverter_offset_hz = self
+            .transverter_offset_hz
+            .load(std::sync::atomic::Ordering::Relaxed);
         st.radio = Some(self.addr.to_string());
         (st, ctrl)
     }
@@ -959,6 +967,9 @@ impl Radio {
             }
             ClientCmd::SetLnaGain { gain_db } => self.set_lna_gain_cmd(id, *gain_db).await,
             ClientCmd::SetFilterBank { bank } => self.set_filter_bank_cmd(id, bank).await,
+            ClientCmd::SetTransverterOffset { offset_hz } => {
+                self.set_transverter_offset_cmd(id, *offset_hz).await
+            }
             ClientCmd::SetSpeed { speed_hz } => self.set_speed_cmd(id, *speed_hz).await,
             ClientCmd::SetVrx { cfg } => self.set_vrx_cmd(id, cfg, client).await,
             ClientCmd::SetVrxMute { slot, muted } => {
@@ -988,6 +999,7 @@ impl Radio {
                 | ClientCmd::SetVrxOff { .. }
                 | ClientCmd::AutoDecode { .. }
                 | ClientCmd::SetFilterBank { .. }
+                | ClientCmd::SetTransverterOffset { .. }
         ) {
             self.apply_filters().await;
         }
@@ -1067,6 +1079,10 @@ impl Radio {
                 std::sync::atomic::Ordering::Relaxed,
             );
             *self.filter_bank.lock().unwrap() = cfg.filter_bank;
+            self.transverter_offset_hz.store(
+                cfg.transverter_offset_hz,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
 
         let (state0, _) = self.snapshot().await;
@@ -1123,9 +1139,18 @@ impl Radio {
                 };
 
                 self.slot_ncos.clear();
+                let offset = self
+                    .transverter_offset_hz
+                    .load(std::sync::atomic::Ordering::Relaxed);
                 if let Some(t) = initial_tuning {
                     for (&slot, &freq) in t {
-                        if let Err(e) = session.ctrl.tune(slot, freq).await {
+                        let Some(if_hz) = hl2_common::rf_to_if(freq, offset) else {
+                            eprintln!(
+                                "tune slot={slot} skipped: {freq} Hz below transverter offset {offset} Hz"
+                            );
+                            continue;
+                        };
+                        if let Err(e) = session.ctrl.tune(slot, if_hz).await {
                             eprintln!("tune slot={slot} failed: {e}");
                         } else {
                             session.tuning.insert(slot, freq);
@@ -1352,6 +1377,16 @@ impl Radio {
         if old == Some(nco_hz) {
             return Ok(());
         }
+        let offset = self
+            .transverter_offset_hz
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let if_hz = hl2_common::rf_to_if(nco_hz, offset).ok_or_else(|| {
+            format!(
+                "{:.6} MHz is below the {:.3} MHz transverter offset",
+                nco_hz as f64 / 1e6,
+                offset as f64 / 1e6
+            )
+        })?;
         // Stop the slot's auto-decoders and skimmers *before* the radio
         // moves: they were built for the old window, so baseband they took
         // after the tune would be decoded (and spotted) at the wrong dial.
@@ -1375,7 +1410,7 @@ impl Radio {
         };
         // Captured before `tune` registers the slot (see `Hl2::is_slot_active`).
         let activates = !ctrl.is_slot_active(slot);
-        if let Err(e) = ctrl.tune(slot, nco_hz).await {
+        if let Err(e) = ctrl.tune(slot, if_hz).await {
             if had_auto {
                 // The radio did not move: bring the decoders back on the old NCO.
                 let _ = self.auto_decode_cmd(0, slot, true).await;
@@ -1450,6 +1485,58 @@ impl Radio {
     /// next Start). `handle_cmd` re-applies the relays afterwards.
     async fn set_filter_bank_cmd(&self, id: u64, bank: &FilterBank) -> ServerResponse {
         *self.filter_bank.lock().unwrap() = *bank;
+        let (state, _) = self.snapshot().await;
+        ServerResponse::ok(id, &state)
+    }
+
+    /// Set the additive transverter LO offset in Hz (`RF = IF + offset_hz`).
+    /// Accepted while stopped (kept for the next Start). While running, the
+    /// hardware IF NCO stays put and every tuned slot's RF frequency shifts
+    /// accordingly; any running auto-decoders/skimmers are rebuilt for the
+    /// new RF band, and `handle_cmd` re-applies the filter-bank relays.
+    async fn set_transverter_offset_cmd(&self, id: u64, offset_hz: u32) -> ServerResponse {
+        let old_offset = self
+            .transverter_offset_hz
+            .swap(offset_hz, std::sync::atomic::Ordering::Relaxed);
+        if old_offset != offset_hz {
+            let mut auto_slots: Vec<u8> = Vec::new();
+            {
+                let mut guard = self.session.lock().await;
+                if let Some(s) = guard.as_mut().filter(|s| s.started) {
+                    for (&slot, rf) in s.tuning.iter_mut() {
+                        if *rf != 0 {
+                            let if_hz = rf.saturating_sub(old_offset);
+                            let new_rf = if_hz.saturating_add(offset_hz);
+                            *rf = new_rf;
+                            self.slot_ncos.set(slot, new_rf);
+                        }
+                    }
+                    let slots: Vec<u8> = s
+                        .auto
+                        .keys()
+                        .chain(s.skim.keys())
+                        .copied()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    for slot in slots {
+                        let bank = s.auto.remove(&slot);
+                        let skim = s.skim.remove(&slot);
+                        if let Some(b) = &bank {
+                            b.signal_stop();
+                        }
+                        if let Some(c) = &skim {
+                            c.signal_stop();
+                        }
+                        retire((bank, skim));
+                        auto_slots.push(slot);
+                    }
+                }
+            }
+            for slot in auto_slots {
+                let _ = self.auto_decode_cmd(0, slot, true).await;
+            }
+        }
         let (state, _) = self.snapshot().await;
         ServerResponse::ok(id, &state)
     }
@@ -3706,6 +3793,30 @@ mod tests {
         let r = radio.set_speed_cmd(2, 96_000).await;
         assert!(r.error.is_none());
         assert_eq!(r.state.speed_hz, 96_000);
+    }
+
+    #[tokio::test]
+    async fn stopped_radio_stores_transverter_offset_and_2m_filters_off() {
+        let ip = IpAddr::from([10, 0, 0, 8]);
+        let radio = Radio::new(
+            HubConfig::default(),
+            ip,
+            std::sync::Arc::new(Mutex::new(vec![dev(8, false)])),
+            Default::default(),
+            std::sync::Arc::new(std::sync::Mutex::new(crate::pskrep_hook::Pskrep::from_env())),
+        );
+        let r = radio.set_transverter_offset_cmd(1, 116_000_000).await;
+        assert!(r.ack);
+        assert_eq!(r.state.transverter_offset_hz, 116_000_000);
+
+        // Actual RF frequency in 2m (144.390 MHz) maps to Band::B2, whose
+        // default filter-bank RX mask is 0 (filters off, since the transverter
+        // provides its own filtering), unlike the 10m IF (28.390 MHz).
+        let rf_band = Band::for_freq(144_390_000);
+        assert_eq!(rf_band, Band::B2);
+        assert_eq!(FilterBank::default().rx_mask(rf_band), 0);
+        assert_eq!(Band::for_freq(28_390_000), Band::B10);
+        assert_ne!(FilterBank::default().rx_mask(Band::B10), 0);
     }
 
     #[test]
