@@ -23,6 +23,43 @@ pub struct DiscoveryInfo {
     pub ip: [u8; 4],
 }
 
+/// Every per-receiver DDC rate the protocol has a C1 SPEED code for (Hz).
+pub const ALL_SPEEDS_HZ: &[u32] = &[48_000, 96_000, 192_000, 384_000];
+
+/// The per-receiver DDC rates (Hz, ascending) a gateware build implements.
+///
+/// The radio does not report this, and it does not refuse a rate it lacks: it
+/// streams another one, and everything downstream is then mis-scaled. So the
+/// builds known to be limited are listed here (PROTOCOL.md §12.1) and any
+/// other build is taken to support every rate.
+pub fn supported_speeds_hz(major: u8, minor: u8, rx_count: u8) -> &'static [u32] {
+    match (major, minor, rx_count) {
+        // cicfir12_tx: 12 RX + TX. SPEED `11` streams 192k.
+        (75, 22..=24, 12) => &[48_000, 96_000, 192_000],
+        // cicrx / cicfir, 12 RX.
+        (75, 12 | 13, 12) => &[192_000],
+        // The stock 10-RX cicrx variant.
+        (..=74, _, 10) => &[192_000],
+        _ => ALL_SPEEDS_HZ,
+    }
+}
+
+/// The rate to run when `want_hz` is asked for: the fastest of `speeds` that
+/// is no faster, else the slowest there is.
+pub fn pick_speed_hz(speeds: &[u32], want_hz: u32) -> u32 {
+    let under = speeds.iter().copied().filter(|&s| s <= want_hz).max();
+    under
+        .or_else(|| speeds.iter().copied().min())
+        .unwrap_or(want_hz)
+}
+
+impl DiscoveryInfo {
+    /// See [`supported_speeds_hz`].
+    pub fn supported_speeds_hz(&self) -> &'static [u32] {
+        supported_speeds_hz(self.gateware_major, self.gateware_minor, self.rx_count)
+    }
+}
+
 /// Build the 63-byte discovery request packet.
 ///
 /// Format: `[METIS_MARKER][0x02][60 bytes of 0x00]`
@@ -107,6 +144,23 @@ mod tests {
         let info = parse_discovery_response(&buf).unwrap();
         assert!(info.is_sending);
         assert!(info.sample_16bit);
+    }
+
+    #[test]
+    fn limited_gateware_speeds() {
+        // 12 RX + TX: no 384k.
+        let s = supported_speeds_hz(75, 24, 12);
+        assert_eq!(s, &[48_000, 96_000, 192_000]);
+        assert_eq!(pick_speed_hz(s, 384_000), 192_000);
+        assert_eq!(pick_speed_hz(s, 96_000), 96_000);
+        // 192k only: slower requests go up to it.
+        let s = supported_speeds_hz(74, 2, 10);
+        assert_eq!(pick_speed_hz(s, 384_000), 192_000);
+        assert_eq!(pick_speed_hz(s, 48_000), 192_000);
+        // Stock 4 RX, and the RX-only 12 RX builds that do have 384k.
+        for (major, minor, rx) in [(74, 2, 4), (75, 43, 12), (75, 50, 12), (75, 60, 10)] {
+            assert_eq!(supported_speeds_hz(major, minor, rx), ALL_SPEEDS_HZ);
+        }
     }
 
     #[test]

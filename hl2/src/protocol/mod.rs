@@ -104,6 +104,16 @@ pub fn speed_bits_for_khz(khz: u32) -> u8 {
     }
 }
 
+/// Reverse of [`speed_bits_for_khz`]: C1 SPEED bits → Hz.
+pub fn hz_for_speed_bits(bits: u8) -> u32 {
+    match bits & C1_SPEED_MASK {
+        C1_SPEED_48K => 48_000,
+        C1_SPEED_96K => 96_000,
+        C1_SPEED_192K => 192_000,
+        _ => 384_000,
+    }
+}
+
 /// 3-byte sync prefix in every host-to-radio / radio-to-host C&C frame.
 pub const C_SYNC: u8 = 0x7F;
 
@@ -117,6 +127,29 @@ pub const LNA_ADDR: u8 = 0x0A;
 /// LNA "Set" (straight-to-AD9866) mode bit in the gain byte (C4 bit[6]).
 /// The reference sets `output_buffer[C4] = 0x40`.
 pub const LNA_MODE_SET: u8 = 0x40;
+
+/// Most receivers the protocol can address: the NCO memory map ends at RX12
+/// (PROTOCOL.md §7). How many a given radio has is in its discovery reply.
+pub const MAX_RX: u8 = 12;
+
+/// NCO register address for an RX slot (1-based; PROTOCOL.md §7).
+///
+/// The map is **not contiguous**: RX1–RX7 are `0x02`–`0x08`, RX8–RX12 are
+/// `0x12`–`0x16`. The addresses in between are other registers, and the first
+/// (`0x09`) holds TX drive and PA enable, so RX8 must never be derived by
+/// counting on from RX7. Slot `0` is the TX1 NCO (`0x01`).
+///
+/// # Panics
+/// If `slot > MAX_RX`: there is no such register, and any address we made up
+/// would be a write to something else.
+pub const fn nco_addr(slot: u8) -> u8 {
+    assert!(slot <= MAX_RX, "no NCO register for this RX slot");
+    if slot <= 7 {
+        0x01 + slot
+    } else {
+        0x12 + (slot - 8)
+    }
+}
 
 /// Default LNA gain, in dB. The register range is −12…+48 dB; this is a
 /// moderate default that suits a compromised-antenna setup (see §11.3). The

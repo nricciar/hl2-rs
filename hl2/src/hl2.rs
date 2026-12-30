@@ -23,20 +23,22 @@ use tokio::time;
 use crate::protocol::data::{
     BasebandChunk, BlockAssembler, IQBlock, Item, SampleFormat, parse_receive_packet_into,
 };
-use crate::protocol::discovery::{DiscoveryInfo, discovery_request, parse_discovery_response};
+use crate::protocol::discovery::{
+    ALL_SPEEDS_HZ, DiscoveryInfo, discovery_request, parse_discovery_response, pick_speed_hz,
+};
 use crate::protocol::session::Session;
 pub use crate::protocol::status::RadioStatus;
 use crate::protocol::{
     BOARD_ID_HL2, DATA_PACKET_SIZE, DEFAULT_LNA_GAIN_DB, DISCOVERY_RESPONSE_SIZE, HL2_PORT,
-    KEEPALIVE_INTERVAL_MS, speed_bits_for_khz,
+    KEEPALIVE_INTERVAL_MS, MAX_RX, hz_for_speed_bits, speed_bits_for_khz,
 };
 use crate::receiver::fanout::BasebandFanout;
 
-/// NCo slot address constants for `tune`. Slot N → `RXn_ADDR`. Slot values
-/// are 1-based (RX1 = 1, RX2 = 2, …, RX7 = 7). The HL2 hardware has at most
-/// 7 receiver DDCs, but the gateware interleaves EP6 baseband per *active*
-/// slot (those that have been NCO-tuned), so the client tracks the active
-/// set explicitly via [`Hl2::tune`] and the [`BasebandFanout`].
+/// Slot constants for `tune` (1-based: RX1 = 1, RX2 = 2, …). These are slot
+/// numbers, not register addresses: see [`crate::protocol::nco_addr`]. A radio
+/// has as many receivers as its discovery reply says (4 on stock gateware, up
+/// to [`MAX_RX`]); the client tracks the slots in use via [`Hl2::tune`] and
+/// the [`BasebandFanout`].
 pub const TX1_ADDR: u8 = 0x00;
 pub const RX1_ADDR: u8 = 0x01;
 pub const RX2_ADDR: u8 = 0x02;
@@ -46,8 +48,11 @@ pub const RX5_ADDR: u8 = 0x05;
 pub const RX6_ADDR: u8 = 0x06;
 pub const RX7_ADDR: u8 = 0x07;
 
-/// Highest RX slot the C4 receiver-count field can express (3 bits, N−1).
-const MAX_RX_SLOTS: u8 = 8;
+/// Receive buffer the pump asks for. 12 receivers at 192 kHz are 16 000
+/// datagrams/s, which fill Linux's default ~200 KB in about 6 ms: less than the
+/// pump can be kept waiting while every slot's decoders run at once. The kernel
+/// caps this at `net.core.rmem_max` (PROTOCOL.md §16.1).
+const RECV_BUFFER_BYTES: usize = 8 << 20;
 
 /// How long the radio may be silent while started before the pump treats the
 /// link as lost and re-sends START (also the retry interval).
@@ -62,6 +67,11 @@ pub struct StartInfo {
     pub rx_count: usize,
     /// The local UDP port the HL2 streams wideband data to.
     pub local_port: u16,
+    /// The per-receiver DDC rate the radio was started at: the requested one,
+    /// or the nearest its gateware has. Size downstream DSP from this.
+    pub speed_hz: u32,
+    /// Gateware `(major, minor)`, if the radio answered discovery.
+    pub gateware: Option<(u8, u8)>,
 }
 
 /// An event the pump emits for every interesting thing on the receive stream.
@@ -98,6 +108,9 @@ struct Shared {
     local_port: u16,
     started: Mutex<bool>,
     rx_count: Mutex<u8>,
+    /// DDC rates this radio's gateware has (see
+    /// [`crate::protocol::discovery::supported_speeds_hz`]).
+    speeds_hz: &'static [u32],
     /// Serializes control writes (start/stop/tune) across clients.
     write_lock: Mutex<()>,
     /// The shared HL2 [`Session`]: the monotonic send-sequence counter **plus**
@@ -182,6 +195,9 @@ impl Hl2 {
     /// matching `source_rate_hz` you pass to a downstream
     /// [`crate::receiver::VirtualReceiver`]; the radio delivers the option
     /// rate per receiver, so the downstream decimator must see it too.
+    ///
+    /// A rate the radio's gateware lacks is replaced by the nearest it has;
+    /// [`StartInfo::speed_hz`] is the one in use.
     pub async fn start_with_speed(
         hl2_addr: IpAddr,
         c1_speed_hz: u32,
@@ -189,11 +205,16 @@ impl Hl2 {
         (Self, mpsc::UnboundedReceiver<Hl2Event>, StartInfo),
         Box<dyn std::error::Error + Send + Sync>,
     > {
-        let c1_speed = speed_bits_for_khz(c1_speed_hz / 1000);
         let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
             .await
             .map_err(|e| e.to_string())?;
         let local_port = socket.local_addr().map_err(|e| e.to_string())?.port();
+        // Best effort: a smaller buffer still works, it just drops sooner.
+        let sock = socket2::SockRef::from(&socket);
+        let _ = sock.set_recv_buffer_size(RECV_BUFFER_BYTES);
+        if std::env::var("HL2_DEBUG").is_ok() {
+            eprintln!("[DBG] UDP receive buffer: {:?}", sock.recv_buffer_size());
+        }
         let socket = Arc::new(socket);
 
         // Fetch the device's real receiver count via a directed discovery
@@ -207,8 +228,21 @@ impl Hl2 {
         let discovered = discover_single(hl2_addr).await;
         let rx_count: u8 = discovered
             .as_ref()
-            .map(|(_, info)| info.rx_count)
+            .map(|(_, info)| info.rx_count.min(MAX_RX))
             .unwrap_or(4);
+        let speeds_hz = discovered
+            .as_ref()
+            .map_or(ALL_SPEEDS_HZ, |(_, info)| info.supported_speeds_hz());
+        let mut speed_hz = hz_for_speed_bits(speed_bits_for_khz(c1_speed_hz / 1000));
+        if !speeds_hz.contains(&speed_hz) {
+            let used = pick_speed_hz(speeds_hz, speed_hz);
+            eprintln!(
+                "[hl2] this gateware has no {} kHz mode; using {} kHz",
+                speed_hz / 1000,
+                used / 1000
+            );
+            speed_hz = used;
+        }
         if std::env::var("HL2_DEBUG").is_ok() {
             eprintln!(
                 "[DBG] rx_count={rx_count} (from discovery: {})",
@@ -221,13 +255,14 @@ impl Hl2 {
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|v| v.is_finite() && v.abs() <= 500.0)
             .unwrap_or(0.0);
-        let session = Session::new(c1_speed, 0u8);
+        let session = Session::new(speed_bits_for_khz(speed_hz / 1000), 0u8);
         let shared = Arc::new(Shared {
             socket: socket.clone(),
             hl2_peer: hl2_addr,
             local_port,
             started: Mutex::new(false),
             rx_count: Mutex::new(0),
+            speeds_hz,
             write_lock: Mutex::new(()),
             session: Mutex::new(session),
             lna_gain_db: Mutex::new(DEFAULT_LNA_GAIN_DB),
@@ -377,7 +412,7 @@ impl Hl2 {
         // (the fields the C&C burst does not let us recover). When we did not
         // get a discovery reply, keep the HL2 defaults (4 RX slots, 16-bit).
         let (info_rx_count, info_sample_16bit) = match discovered.as_ref() {
-            Some((_, info)) => (info.rx_count, info.sample_16bit),
+            Some((_, info)) => (rx_count, info.sample_16bit),
             None => (4, true),
         };
         let info = DiscoveryInfo {
@@ -422,6 +457,10 @@ impl Hl2 {
             },
             rx_count: info.rx_count as usize,
             local_port,
+            speed_hz,
+            gateware: discovered
+                .as_ref()
+                .map(|(_, d)| (d.gateware_major, d.gateware_minor)),
         };
 
         // Spawn the receive + keep-alive loop.
@@ -468,12 +507,12 @@ impl Hl2 {
         slot: u8,
         freq_hz: u32,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // The gateware streams RX1..RXN contiguously and C4 carries N-1 in
-        // three bits, so a slot beyond the board's DDC count (or beyond 8)
-        // can never be streamed.
+        // The gateware streams RX1..RXN contiguously, so a slot beyond the
+        // board's DDC count can never be streamed (nor has it an NCO
+        // register, past RX12).
         let max_slot = match *self.inner.rx_count.lock().await {
-            0 => MAX_RX_SLOTS,
-            n => n.min(MAX_RX_SLOTS),
+            0 => MAX_RX,
+            n => n.min(MAX_RX),
         };
         if slot == 0 || slot > max_slot {
             return Err(format!("RX slot {slot} out of range 1..={max_slot}").into());
@@ -561,7 +600,7 @@ impl Hl2 {
         self.inner.fanout.ring_for_slot(slot).is_some()
     }
 
-    /// The EP6 stream width N (the value in C4[5:3] + 1 and what the
+    /// The EP6 stream width N (the value in C4[6:3] + 1 and what the
     /// de-interleaver partitions the EP6 payload into): the highest active
     /// slot, since the gateware streams RX1..RXN contiguously. Always ≥ 1.
     pub fn rx_count_active(&self) -> usize {
@@ -623,14 +662,28 @@ impl Hl2 {
         self.inner.session.lock().await.oc_bits() & crate::protocol::OC_MASK_RX
     }
 
+    /// The per-receiver DDC rates (Hz, ascending) this radio can run at.
+    pub fn supported_speeds_hz(&self) -> &'static [u32] {
+        self.inner.speeds_hz
+    }
+
     /// Set the per-receiver DDC rate (C1 SPEED) at runtime; `c1_speed_hz` is
-    /// snapped to the nearest legal option. Every keepalive / C&C frame
+    /// snapped to the nearest legal option, and refused if the gateware lacks
+    /// it ([`Self::supported_speeds_hz`]). Every keepalive / C&C frame
     /// carries the C1 bits (`build_baseline_chunk`), so the radio switches on
     /// the next ~40 ms tick without a Stop/Start. Receivers bound to the old
     /// rate must follow (`VirtualReceiver::set_source_rate`).
-    pub async fn set_speed(&self, c1_speed_hz: u32) {
+    pub async fn set_speed(
+        &self,
+        c1_speed_hz: u32,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let bits = speed_bits_for_khz(c1_speed_hz / 1000);
+        let hz = hz_for_speed_bits(bits);
+        if !self.inner.speeds_hz.contains(&hz) {
+            return Err(format!("this radio's gateware has no {} kHz mode", hz / 1000).into());
+        }
         self.inner.session.lock().await.set_c1_speed(bits);
+        Ok(())
     }
 
     /// Latest radio status (ADC overload, temperature, …) from the classic
@@ -764,25 +817,24 @@ pub async fn discover() -> Vec<(SocketAddr, DiscoveryInfo)> {
     results
 }
 
-/// Discover a single HL2 by directed packet.
+/// Discover a single HL2 by directed packet, asking up to three times: the
+/// receiver count and supported rates come from the reply, so one lost
+/// datagram should not cost them.
 pub async fn discover_single(hl2_addr: IpAddr) -> Option<(SocketAddr, DiscoveryInfo)> {
     let socket = UdpSocket::bind("0.0.0.0:0").await.unwrap();
     let request = discovery_request();
-    let _ = socket
-        .send_to(&request, SocketAddr::new(hl2_addr, HL2_PORT))
-        .await
-        .ok();
-
     let mut buf = [0u8; DISCOVERY_RESPONSE_SIZE];
-    let (len, src) = time::timeout(time::Duration::from_secs(3), {
-        async { socket.recv_from(&mut buf).await.unwrap() }
-    })
-    .await
-    .ok()?;
-
-    if len >= DISCOVERY_RESPONSE_SIZE {
-        if let Some(info) = parse_discovery_response(&buf[..].try_into().unwrap()) {
-            return Some((src, info));
+    for _ in 0..3 {
+        let _ = socket
+            .send_to(&request, SocketAddr::new(hl2_addr, HL2_PORT))
+            .await;
+        let reply = time::timeout(time::Duration::from_secs(1), socket.recv_from(&mut buf)).await;
+        if let Ok(Ok((len, src))) = reply {
+            if len >= DISCOVERY_RESPONSE_SIZE {
+                if let Some(info) = parse_discovery_response(&buf) {
+                    return Some((src, info));
+                }
+            }
         }
     }
     None

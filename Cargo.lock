@@ -894,7 +894,7 @@ checksum = "fc0fef456e4baa96da950455cd02c081ca953b141298e41db3fc7e36b1da849c"
 
 [[package]]
 name = "hl2"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "cpal",
  "crossbeam-channel",
@@ -904,12 +904,13 @@ dependencies = [
  "num-complex",
  "num-traits",
  "rustfft",
+ "socket2 0.6.5",
  "tokio",
 ]
 
 [[package]]
 name = "hl2-api"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "hl2",
  "hl2-common",
@@ -928,7 +929,7 @@ dependencies = [
 
 [[package]]
 name = "hl2-common"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -936,7 +937,7 @@ dependencies = [
 
 [[package]]
 name = "hl2-deepcw"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "crossbeam-channel",
  "rten",
@@ -946,7 +947,7 @@ dependencies = [
 
 [[package]]
 name = "hl2-ui"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "hl2-common",
  "js-sys",
@@ -1365,14 +1366,16 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "mfsk-core"
-version = "0.9.1"
+version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eca1c3b09c8a17874f6f737a8b0391f2f0eaef226a17694ac003b1ab113072ae"
+checksum = "7857d96895e3db96fcd62b5e712a1a22f4c8001fcfb17ab32e27326c51192adb"
 dependencies = [
  "crc",
+ "libm",
  "num-complex",
  "num-traits",
  "rayon",
+ "realfft",
  "rustfft",
 ]
 
@@ -1794,7 +1797,7 @@ dependencies = [
 
 [[package]]
 name = "pskrep"
-version = "0.2.1"
+version = "0.3.0"
 
 [[package]]
 name = "quote"
@@ -1859,6 +1862,15 @@ checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
 dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
+]
+
+[[package]]
+name = "realfft"
+version = "3.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "538895ccf2006b473aafbe8d72770e21038961ab67aae34f3c577485fc703a7d"
+dependencies = [
+ "rustfft",
 ]
 
 [[package]]

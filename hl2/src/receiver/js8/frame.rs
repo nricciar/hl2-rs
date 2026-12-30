@@ -328,7 +328,7 @@ pub fn encode_tones(payload_words: [u8; 12], message_type: u8, mode: &Mode) -> V
     let mut tones = vec![0u8; 79];
 
     // Place Costas arrays (3 × 7 symbols). Mode A uses the original
-    // (FT8) set; B/C/E use the modified set. `mode` supplies it.
+    // (FT8) set; B/C/E/I use the modified set. `mode` supplies it.
     tones[0..7].copy_from_slice(&mode.costas[0].map(|x| x as u8));
     tones[36..43].copy_from_slice(&mode.costas[1].map(|x| x as u8));
     tones[72..79].copy_from_slice(&mode.costas[2].map(|x| x as u8));

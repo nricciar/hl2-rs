@@ -1,12 +1,23 @@
-// GENERATED from jsc_map.cpp of the js8call project (JSC::map) -- do not
-// edit by hand. The (s,c)-dense coding dictionary for JS8 data frames:
-// 262112 words (of the 262144 possible codes), each up to 26 Latin-1
-// (UTF-8) bytes. JSC_MAP_WORDS holds the words, JSC_MAP_SIZES the
-// per-word byte lengths, in the same order.
-/// The JSC dictionary words, concatenated in code-index order (262112
-/// entries; the 32 unmapped indices in 0..JSC_MAP_SIZE decode to nothing).
-/// `JSC_MAP_SIZES` holds the per-word byte lengths, used to re-split this
-/// flat table.
+// GENERATED from jsc_map.cpp of the js8call project (JSC::map). The
+// (s,c)-dense coding dictionary for JS8 data frames: 262144 codes.
+// JSC_MAP_WORDS holds the 262112 plain-ASCII words (up to 26 bytes each);
+// the 32 extended Latin-1 letters are in JSC_EXTENDED, below.
+// Hand-applied after generation: JSC_EXTENDED (the generator skipped those
+// entries) and two JSC_MAP_SIZES values, see there.
+
+/// First code of the 32 extended Latin-1 letters, which are not in
+/// [`JSC_MAP_WORDS`] (their [`JSC_CODE_TO_POS`] entries are unmapped).
+pub const JSC_EXTENDED_FIRST: u32 = 10_704;
+
+/// The extended letters, codes `JSC_EXTENDED_FIRST..+32` (js8call
+/// `JS8_ALLOW_EXTENDED`; `JSC_map.cpp` "\xa1" … "\xde").
+pub const JSC_EXTENDED: [char; 32] = [
+    '¡', '¿', 'À', 'Á', 'Â', 'Ã', 'Ä', 'Å', 'Æ', 'Ç', 'È', 'É', 'Ê', 'Ë', 'Ì', 'Í', 'Î', 'Ï', 'Ð',
+    'Ñ', 'Ò', 'Ó', 'Ô', 'Õ', 'Ö', 'Ø', 'Ù', 'Ú', 'Û', 'Ü', 'Ý', 'Þ',
+];
+
+/// The JSC dictionary words, concatenated in code order (262112 entries).
+/// Split with [`JSC_MAP_OFFSETS`] (start) and [`JSC_MAP_SIZES`] (length).
 pub const JSC_MAP_WORDS: &[u8] = &[
     69, 84, 65, 79, 73, 78, 83, 72, 82, 68, 76, 67, 85, 77, 87, 70, 71, 89, 80, 66, 44, 46, 86, 75,
     45, 43, 34, 63, 33, 39, 88, 41, 40, 48, 74, 49, 81, 61, 50, 58, 90, 51, 53, 52, 57, 56, 54, 55,
@@ -68832,11 +68843,16 @@ pub const JSC_MAP_WORDS: &[u8] = &[
     68, 83,
 ];
 
-/// Byte length of each word in `JSC_MAP_WORDS`, in the same order.
+/// Decoded length of each word in `JSC_MAP_WORDS`, in the same order.
+///
+/// This is the number of characters js8call's compressor *consumes* for the
+/// code, and so what a decoder must emit. Two entries are shorter than their
+/// stored text: `@ALLCALL` (7) and `ROSIDS` (1). Emitting the whole word
+/// there turns a sent `@ALLCALL` into `@ALLCALLL`.
 pub const JSC_MAP_SIZES: &[u8] = &[
     1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
     1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 3, 7, 1, 7, 6, 6, 3, 3, 3, 3, 3, 8, 6, 6, 4, 4, 4, 3, 3, 3, 4, 4, 3, 4, 3, 3,
+    1, 1, 1, 1, 1, 1, 3, 7, 1, 7, 6, 6, 3, 3, 3, 3, 3, 7, 6, 6, 4, 4, 4, 3, 3, 3, 4, 4, 3, 4, 3, 3,
     2, 2, 3, 4, 2, 2, 2, 4, 3, 3, 4, 8, 2, 3, 3, 2, 4, 3, 3, 5, 8, 7, 3, 3, 3, 2, 4, 5, 3, 2, 2, 7,
     6, 6, 3, 6, 2, 3, 3, 2, 4, 6, 2, 4, 2, 2, 3, 4, 8, 3, 4, 4, 2, 2, 4, 2, 2, 2, 2, 2, 2, 2, 3, 2,
     3, 2, 5, 4, 3, 3, 2, 4, 3, 3, 2, 2, 4, 3, 3, 6, 3, 3, 3, 3, 3, 3, 3, 3, 2, 3, 2, 2, 3, 3, 4, 2,
@@ -77483,7 +77499,7 @@ pub const JSC_MAP_SIZES: &[u8] = &[
     7, 6, 4, 8, 7, 7, 6, 6, 9, 8, 8, 7, 7, 8, 11, 8, 8, 7, 5, 7, 4, 12, 14, 7, 6, 4, 4, 8, 4, 11,
     11, 7, 8, 7, 8, 9, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 9, 5,
     8, 14, 5, 6, 6, 11, 3, 12, 9, 9, 8, 12, 6, 13, 8, 6, 8, 9, 7, 8, 5, 6, 4, 7, 11, 10, 10, 7, 8,
-    5, 7, 8, 5, 4, 8, 5, 10, 9, 7, 11, 5, 8, 4, 6,
+    5, 7, 8, 5, 4, 8, 5, 10, 9, 7, 11, 5, 8, 4, 1,
 ];
 
 /// Total size of the JSC dictionary (`JSC::size`).
@@ -77495,7 +77511,7 @@ pub const JSC_MAP_NWORDS: usize = 262112;
 // GENERATED from jsc_map.rs -- byte offset prefix for JSC_MAP_WORDS.
 // JSC_MAP_OFFSETS[i] = byte index of word i (word i = JSC_MAP_WORDS[OFFS[i]..OFFS[i+1]]).
 
-pub const JSC_MAP_OFFSETS: [u32; 262113] = [
+pub static JSC_MAP_OFFSETS: [u32; 262113] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
     26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
     50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 73, 80, 81,
@@ -100760,7 +100776,7 @@ pub const JSC_MAP_OFFSETS: [u32; 262113] = [
 // edit by hand. Maps a JSC code (0..262143) to its position in
 // JSC_MAP_WORDS / JSC_MAP_SIZES. 0xFFFF means the code is unmapped.
 
-pub const JSC_CODE_TO_POS: [u32; 262144] = [
+pub static JSC_CODE_TO_POS: [u32; 262144] = [
     0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8, 0x9, 0xa, 0xb, 0xc, 0xd, 0xe, 0xf, 0x10, 0x11,
     0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21,
     0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31,

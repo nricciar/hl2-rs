@@ -34,7 +34,9 @@
     feature = "js8",
     feature = "wspr",
     feature = "fst4",
-    feature = "q65"
+    feature = "q65",
+    feature = "jtty",
+    feature = "vara"
 ))]
 pub mod audio_scale;
 /// Auto-decode registry: which digital modes are present + their known freqs.
@@ -44,7 +46,9 @@ pub mod audio_scale;
     feature = "js8",
     feature = "wspr",
     feature = "fst4",
-    feature = "q65"
+    feature = "q65",
+    feature = "jtty",
+    feature = "vara"
 ))]
 pub mod auto;
 /// Opt-in automatic AD9866 LNA gain controller (`no_std`-compatible).
@@ -64,7 +68,9 @@ pub mod baseband_ring;
         feature = "js8",
         feature = "wspr",
         feature = "fst4",
-        feature = "q65"
+        feature = "q65",
+        feature = "jtty",
+        feature = "vara"
     )
 ))]
 pub mod channelizer;
@@ -89,15 +95,31 @@ pub mod ft8;
 /// JS8Call decoder (`rustfft`). `js8` feature.
 #[cfg(feature = "js8")]
 pub mod js8;
+/// Streaming JTTY decoder (`mfsk-core`). `jtty` feature.
+#[cfg(feature = "jtty")]
+pub mod jtty;
 /// Q65 slot decoder (`mfsk-core`). `q65` feature.
 #[cfg(feature = "q65")]
 pub mod q65;
 pub mod sink;
+/// Wideband RTTY / PSK skimmer, and the callsign and noise-floor code it
+/// shares with the CW one. `skim` feature (part of `digital`; GPL only).
+#[cfg(feature = "skim")]
+pub mod skim;
 pub mod source;
-/// WSJT-family spot (PSK Reporter) extraction — the shared FT8/FT4/FST4/Q65
+/// WSJT-family spot (PSK Reporter) extraction — the shared FT8/FT4/FST4/Q65/JTTY
 /// free-text grammar.
-#[cfg(any(feature = "ft8", feature = "ft4", feature = "fst4", feature = "q65"))]
+#[cfg(any(
+    feature = "ft8",
+    feature = "ft4",
+    feature = "fst4",
+    feature = "q65",
+    feature = "jtty"
+))]
 pub mod spot;
+/// VARA HF protocol core and passive RX monitor (`rustfft`). `vara` feature.
+#[cfg(feature = "vara")]
+pub mod vara;
 /// WSPR-2 slot decoder (`mfsk-core`). `wspr` feature.
 #[cfg(feature = "wspr")]
 pub mod wspr;
@@ -115,7 +137,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
     feature = "js8",
     feature = "wspr",
     feature = "fst4",
-    feature = "q65"
+    feature = "q65",
+    feature = "jtty",
+    feature = "vara"
 ))]
 pub use auto::{AUTO_MODES, AutoMode};
 pub use auto_lna::{AutoLna, wideband_peak_dbfs};
@@ -129,7 +153,9 @@ pub use baseband_ring::{BASEBAND_RING_CAP, BasebandRing};
         feature = "js8",
         feature = "wspr",
         feature = "fst4",
-        feature = "q65"
+        feature = "q65",
+        feature = "jtty",
+        feature = "vara"
     )
 ))]
 pub use channelizer::{CHAN_OUT_RATE_HZ, ChannelSpec, FftChannelizer};
@@ -147,7 +173,9 @@ pub use demod::{
     feature = "js8",
     feature = "wspr",
     feature = "fst4",
-    feature = "q65"
+    feature = "q65",
+    feature = "jtty",
+    feature = "vara"
 ))]
 pub use demod::{DigitalCore, DigitalDemodulator};
 #[cfg(feature = "dsp")]
@@ -174,11 +202,21 @@ pub use js8::decoder::{
     JS8_BUFFER_CAP, JS8_SAMPLE_RATE_HZ, JS8_SAMPLES_PER_SEC, Js8Decoder, Js8Message, Js8Tap,
     js8_step, shared as js8_shared,
 };
+#[cfg(feature = "jtty")]
+pub use jtty::{
+    JTTY_SAMPLE_RATE_HZ, JttyDecoder, JttyMessage, JttySharedDecoder, JttyTap, jtty_step,
+    shared as jtty_shared,
+};
 #[cfg(feature = "q65")]
 pub use q65::{
     Q65_DEFAULT_SLOT_MS, Q65_SAMPLE_RATE_HZ, Q65Decoded, Q65Decoder, Q65Period, Q65Tap,
     SharedDecoder as Q65SharedDecoder, closed_slot_for as q65_closed_slot_for,
     decode_closed_slot as q65_decode_closed_slot, shared as q65_shared,
+};
+#[cfg(feature = "vara")]
+pub use vara::{
+    VARA_SAMPLE_RATE_HZ, VaraConfig, VaraDecoder, VaraEvent, VaraMessage, VaraSharedDecoder,
+    VaraTap, shared as vara_shared, vara_step,
 };
 #[cfg(feature = "wspr")]
 pub use wspr::{
@@ -263,6 +301,12 @@ pub enum Mode {
     /// Q65: USB/12 kHz pipeline decoded on a 30 s slot. Requires `q65`.
     #[cfg(feature = "q65")]
     Q65,
+    /// JTTY: asynchronous USB/12 kHz 4-GFSK streaming decoder. Requires `jtty`.
+    #[cfg(feature = "jtty")]
+    Jtty,
+    /// VARA HF: passive USB/12 kHz monitor (FSK, PSK, OFDM, control frames). Requires `vara`.
+    #[cfg(feature = "vara")]
+    Vara,
 }
 
 impl Mode {
@@ -289,6 +333,10 @@ impl Mode {
             Mode::Fst4 => 3_000,
             #[cfg(feature = "q65")]
             Mode::Q65 => 3_000,
+            #[cfg(feature = "jtty")]
+            Mode::Jtty => 3_000,
+            #[cfg(feature = "vara")]
+            Mode::Vara => 3_000,
         }
     }
 
@@ -313,6 +361,10 @@ impl Mode {
             Mode::Fst4 => Some(Sideband::Usb),
             #[cfg(feature = "q65")]
             Mode::Q65 => Some(Sideband::Usb),
+            #[cfg(feature = "jtty")]
+            Mode::Jtty => Some(Sideband::Usb),
+            #[cfg(feature = "vara")]
+            Mode::Vara => Some(Sideband::Usb),
         }
     }
 }

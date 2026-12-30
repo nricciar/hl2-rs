@@ -101,7 +101,7 @@ fn skimmer(rate: u32, nco: u32) -> CwSkimmer {
 /// client watching the ~1 s snapshots would have shown. A station that stops
 /// is pruned a few seconds later, so the final snapshot alone would miss
 /// anyone who finished before the clip did.
-fn run(sk: &mut CwSkimmer, iq: &[C32], slot: u8) -> Vec<CwSpot> {
+fn run(sk: &mut CwSkimmer, iq: &[C32], slot: u8) -> Vec<SkimSpot> {
     run_detailed(sk, iq, slot)
         .into_iter()
         .map(|(s, _)| s)
@@ -109,8 +109,8 @@ fn run(sk: &mut CwSkimmer, iq: &[C32], slot: u8) -> Vec<CwSpot> {
 }
 
 /// [`run`], keeping each spot's [`SpotInfo`].
-fn run_detailed(sk: &mut CwSkimmer, iq: &[C32], slot: u8) -> Vec<(CwSpot, SpotInfo)> {
-    let mut seen: std::collections::BTreeMap<u64, (CwSpot, SpotInfo)> = Default::default();
+fn run_detailed(sk: &mut CwSkimmer, iq: &[C32], slot: u8) -> Vec<(SkimSpot, SpotInfo)> {
+    let mut seen: std::collections::BTreeMap<u64, (SkimSpot, SpotInfo)> = Default::default();
     let mut collect = |sk: &CwSkimmer| {
         for (s, i) in sk.spots_detailed(slot) {
             seen.insert(s.id, (s, i));
@@ -134,7 +134,7 @@ fn run_detailed(sk: &mut CwSkimmer, iq: &[C32], slot: u8) -> Vec<(CwSpot, SpotIn
     seen.into_values().collect()
 }
 
-fn spot_for<'a>(spots: &'a [CwSpot], call: &str) -> &'a CwSpot {
+fn spot_for<'a>(spots: &'a [SkimSpot], call: &str) -> &'a SkimSpot {
     spots
         .iter()
         .find(|s| s.callsign.as_deref() == Some(call))
@@ -222,7 +222,8 @@ fn only_cw_sub_band_signals_are_reported() {
     );
     assert_eq!(
         sk.coverage(),
-        vec![CwRange {
+        vec![SkimRange {
+            kind: SkimKind::Cw,
             lo_hz: 14_026_800,
             hi_hz: 14_070_000
         }]
@@ -470,4 +471,25 @@ fn rejects_signals_inside_known_digital_subbands() {
         spots.iter().all(|s| s.freq_hz < 3_570_000),
         "signal inside 80 m FT8 sub-band was not rejected: {spots:#?}"
     );
+}
+
+/// Where the RTTY/PSK skimmer has a station, there is no Morse to read; next
+/// door there still is.
+#[test]
+fn a_vetoed_stretch_is_left_alone() {
+    let rate = 48_000.0;
+    let nco = 7_040_000;
+    let iq = mix(
+        &[
+            synth("CQ CQ DE K1ABC K1ABC K", 3_000.0, 25.0, rate, 0.3),
+            synth("CQ CQ DE W9XYZ W9XYZ K", 5_000.0, 25.0, rate, 0.3),
+        ],
+        0.01,
+        3,
+    );
+    let mut sk = skimmer(rate as u32, nco);
+    sk.set_vetoes(&[(7_042_900.0, 7_043_100.0)]);
+    let spots = run(&mut sk, &iq, 0);
+    spot_for(&spots, "W9XYZ");
+    assert_eq!(spots.len(), 1, "{spots:#?}");
 }

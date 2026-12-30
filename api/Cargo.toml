@@ -11,7 +11,8 @@ path = "src/main.rs"
 # Embed the pre-built UI (ui/dist) into the binary and serve it over HTTP.
 # Requires `trunk build --release` to have been run first (ui/dist must exist).
 embed-ui = ["dep:rust-embed"]
-# Wideband CW skimmer, run as part of Auto Decode (`api/src/cw_skim.rs`).
+# Wideband CW skimmer, run as part of Auto Decode beside the always-built RTTY
+# and PSK one (`api/src/skim.rs`).
 # Opt-in: links the AGPL-3.0-only `hl2-deepcw` model crate, so a binary built
 # with it must offer its source to its network users (AGPL §13). Release
 # builds enable it; default builds stay GPL-only.

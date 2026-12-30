@@ -235,7 +235,7 @@ fn nuttal4(n: usize) -> Vec<f32> {
         (0.1365995, 4.0),
         (-0.0106411, 6.0),
     ];
-    let pi = 4.0f32.atan();
+    let pi = std::f32::consts::PI;
     let mut out = vec![0.0f32; n];
     for i in 0..n {
         let mut sum = A[0].0;
@@ -395,6 +395,36 @@ mod tests {
         assert!(w.iter().all(|&v| v > 0.0));
         let sum: f32 = w.iter().sum();
         assert!((sum - 32.0 / 300.0).abs() < 1e-3, "sum {sum}");
+    }
+
+    /// The window must taper to ~0 at both ends and peak in the middle.
+    #[test]
+    fn nuttal_tapers_at_both_ends() {
+        let n = 3_840;
+        let w = nuttal4(n);
+        let peak = w[n / 2];
+        assert!(w.iter().all(|&v| v <= peak * 1.000_1));
+        assert!(w[0] / peak < 1e-3, "start {}", w[0] / peak);
+        assert!(w[n - 1] / peak < 1e-3, "end {}", w[n - 1] / peak);
+    }
+
+    /// A strong carrier must stay out of the rest of the passband: a hard
+    /// window edge leaks it everywhere and buries weak signals.
+    #[test]
+    fn strong_carrier_does_not_leak_across_the_passband() {
+        let mode = crate::receiver::js8::params::MODE_A;
+        // Off-bin, the worst case for leakage.
+        let f = 1_000.0 + 0.5 * mode.df;
+        let x: Vec<f32> = (0..mode.nmax)
+            .map(|i| (std::f64::consts::TAU * f as f64 * i as f64 / 12_000.0).cos() as f32)
+            .collect();
+        let sp = Spectra::new(&mode, &x);
+        let bin = |hz: f32| (hz / mode.df).round() as usize;
+        let carrier = sp.savg[bin(f)];
+        for hz in [600.0, 1_500.0, 2_500.0] {
+            let db = 10.0 * (sp.savg[bin(hz)] / carrier).log10();
+            assert!(db < -80.0, "{hz} Hz: carrier leaks at {db:.0} dB");
+        }
     }
 
     #[test]

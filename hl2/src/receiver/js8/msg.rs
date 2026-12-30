@@ -16,7 +16,8 @@
 
 use crate::receiver::js8::frame::crc12;
 use crate::receiver::js8::jsc_map::{
-    JSC_CODE_TO_POS, JSC_MAP_NWORDS, JSC_MAP_OFFSETS, JSC_MAP_SIZES, JSC_MAP_WORDS,
+    JSC_CODE_TO_POS, JSC_EXTENDED, JSC_EXTENDED_FIRST, JSC_MAP_OFFSETS, JSC_MAP_SIZE,
+    JSC_MAP_SIZES, JSC_MAP_WORDS,
 };
 
 /// i3bit frame type selectors.
@@ -38,9 +39,12 @@ pub struct DecodedFrame {
     /// [`DecodedFrame::KIND_DATA_HUFF`], [`DecodedFrame::KIND_DATA_JSC_LEGACY`],
     /// [`DecodedFrame::KIND_DATA_JSC`].
     pub kind: u8,
-    /// Station (compound or directed `from`). Empty for data frames.
+    /// The i3bit type bits ([`JS8_FIRST`] | [`JS8_LAST`] | [`JS8_DATA`]).
+    pub flags: u8,
+    /// Sending station (compound or directed `from`). Empty for data and
+    /// compound-directed frames, which do not name it.
     pub callsign: String,
-    /// Directed frames: destination callsign.
+    /// Directed and compound-directed frames: destination callsign.
     pub to: Option<String>,
     /// Grid locator (compound/heartbeat with grid).
     pub grid: Option<String>,
@@ -815,84 +819,82 @@ pub fn huff_decode(bits: &[u8]) -> String {
     out
 }
 
-/// JSC (partial-word (s,c)-dense) decompression (jsc.cpp).
-///
-/// `bits` is an MSB-first bit string; 4 bits = 1 byte in the dense code.
-pub fn jsc_decompress(bits: &[u8]) -> Option<String> {
-    const S: u32 = 7;
-    const C: u32 = 9;
+/// JSC stopper / continuer counts: nibbles `0..JSC_S` end a codeword, the
+/// other `JSC_C` continue it (jsc.cpp `s`, `c`).
+const JSC_S: u32 = 7;
+const JSC_C: u32 = 9;
 
-    let mut bytes = Vec::with_capacity(bits.len() / 4);
-    let mut separators = Vec::new();
+/// First code reached with `k` continuer nibbles (jsc.cpp `base`):
+/// `base[k] = base[k-1] + S * C^(k-1)`.
+const JSC_BASE: [u32; 8] = {
+    let mut base = [0u32; 8];
+    let mut k = 1;
+    while k < base.len() {
+        base[k] = base[k - 1] + JSC_S * JSC_C.pow(k as u32 - 1);
+        k += 1;
+    }
+    base
+};
+
+/// Append the dictionary word for `code`; `false` if there is none.
+fn push_jsc_word(code: u32, out: &mut String) -> bool {
+    if let Some(&ch) = code
+        .checked_sub(JSC_EXTENDED_FIRST)
+        .and_then(|i| JSC_EXTENDED.get(i as usize))
+    {
+        out.push(ch);
+        return true;
+    }
+    match JSC_CODE_TO_POS.get(code as usize) {
+        Some(&pos) if pos != JSC_UNMAPPED => {
+            let begin = JSC_MAP_OFFSETS[pos as usize] as usize;
+            let len = JSC_MAP_SIZES[pos as usize] as usize;
+            out.push_str(&String::from_utf8_lossy(&JSC_MAP_WORDS[begin..begin + len]));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// JSC (partial-word (s,c)-dense) decompression (jsc.cpp `decompress`).
+///
+/// `bits` is an MSB-first bit string of codewords. A codeword is zero or more
+/// 4-bit continuers (`7..=15`), one 4-bit stopper (`0..=6`), then **one more
+/// bit**: 1 = the word is followed by a space. Decoding stops at the first
+/// incomplete or invalid codeword.
+pub fn jsc_decompress(bits: &[u8]) -> Option<String> {
+    let mut out = String::new();
+    let mut code: u32 = 0;
+    let mut k: usize = 0;
     let mut i = 0;
     while i + 4 <= bits.len() {
-        let mut byte: u8 = 0;
-        for k in 0..4 {
-            byte = (byte << 1) | bits[i + k];
-        }
-        bytes.push(byte as u32);
-        if u32::from(byte) < S && i + 4 < bits.len() && bits[i + 4] == 1 {
-            separators.push((bytes.len() - 1) as usize);
-        }
+        let nibble = bits[i..i + 4]
+            .iter()
+            .fold(0u32, |v, &b| (v << 1) | u32::from(b));
         i += 4;
-    }
 
-    // base offsets for the terminator index (jsc.cpp `base`).
-    let base: Vec<u32> = {
-        let mut v = vec![0u32; (bits.len() / 4 + 1).min(8)];
-        if v.len() >= 2 {
-            v[1] = S;
-        }
-        for k in 2..v.len() {
-            v[k] = v[k - 1] + S * C;
-        }
-        v
-    };
-
-    let mut out = String::new();
-    let nb = bytes.len();
-    let mut start = 0usize;
-    while start < nb {
-        let mut k: usize = 0;
-        let mut j: u32 = 0;
-        while start + k < nb && bytes[start + k] >= S {
-            j = j * C + (bytes[start + k] - S);
+        if nibble >= JSC_S {
+            code = code * JSC_C + (nibble - JSC_S);
             k += 1;
-        }
-        if j >= JSC_MAP_SIZE_CONST {
-            break;
-        }
-        if start + k >= nb {
-            break;
-        }
-        let base_k = base.get(k).copied().unwrap_or(0);
-        j = j * S + bytes[start + k] + base_k;
-        if (j as usize) >= JSC_MAP_NWORDS {
-            break;
-        }
-        let p = JSC_CODE_TO_POS[j as usize];
-        if p == JSC_UNMAPPED {
-            break;
-        }
-        let p = p as usize;
-        let begin = JSC_MAP_OFFSETS[p] as usize;
-        let len = JSC_MAP_SIZES[p] as usize;
-        let word = &JSC_MAP_WORDS[begin..begin + len];
-        out.push_str(&String::from_utf8_lossy(word));
-
-        if let Some(first) = separators.first().copied() {
-            if first == start + k {
-                out.push(' ');
-                separators.remove(0);
+            // Longer than any real codeword: garbage (and would overflow).
+            if k >= JSC_BASE.len() || code >= JSC_MAP_SIZE {
+                break;
             }
+            continue;
         }
 
-        start += k + 1;
+        if !push_jsc_word(code * JSC_S + nibble + JSC_BASE[k], &mut out) {
+            break;
+        }
+        if bits.get(i) == Some(&1) {
+            out.push(' ');
+        }
+        i += 1;
+        code = 0;
+        k = 0;
     }
     (!out.is_empty()).then_some(out)
 }
-
-const JSC_MAP_SIZE_CONST: u32 = 262_144;
 
 /// Legacy (payload bit 0 == 1) data message:
 /// `[1][huff|jsc][payload][0][111…1]`.
@@ -984,6 +986,7 @@ pub fn unpack_frame(msg: &[u8; 87]) -> Option<DecodedFrame> {
         let message = text.clone();
         return Some(DecodedFrame {
             kind: DecodedFrame::KIND_DATA_JSC,
+            flags: i3bit,
             callsign: String::new(),
             to: None,
             grid: None,
@@ -1004,6 +1007,7 @@ pub fn unpack_frame(msg: &[u8; 87]) -> Option<DecodedFrame> {
         let message = text.clone();
         return Some(DecodedFrame {
             kind,
+            flags: i3bit,
             callsign: String::new(),
             to: None,
             grid: None,
@@ -1033,6 +1037,7 @@ pub fn unpack_frame(msg: &[u8; 87]) -> Option<DecodedFrame> {
             }
             Some(DecodedFrame {
                 kind: FRAME_HEARTBEAT,
+                flags: i3bit,
                 callsign,
                 to: None,
                 grid,
@@ -1046,34 +1051,42 @@ pub fn unpack_frame(msg: &[u8; 87]) -> Option<DecodedFrame> {
         }
         FRAME_COMPOUND | FRAME_COMPOUND_DIRECTED => {
             let (flag, callsign, extra) = unpack_compound(&words)?;
-            let mut message = format!("{callsign}:");
-            if let Some(e) = &extra {
-                message.push(' ');
-                message.push_str(e);
+            let extra_str = extra.as_deref().unwrap_or_default();
+            let (cmd, num) = split_cmd_num(extra.as_deref());
+            if flag == FRAME_COMPOUND_DIRECTED {
+                // `<to> <command>`: the sender is in the compound frame
+                // before this one (decodedtext.cpp `tryUnpackCompound`).
+                return Some(DecodedFrame {
+                    kind: flag,
+                    flags: i3bit,
+                    callsign: String::new(),
+                    message: format!("{}{} ", callsign, command_suffix(extra_str)),
+                    to: Some(callsign),
+                    grid: None,
+                    cmd,
+                    num,
+                    bits3: 0,
+                    is_alt: false,
+                    text: String::new(),
+                });
             }
-            let grid = if flag == FRAME_COMPOUND {
-                extra.clone()
-            } else {
-                None
-            };
-            let extra_str = extra.clone();
-            let (cmd, num) = split_cmd_num(extra_str.as_deref());
             Some(DecodedFrame {
                 kind: flag,
+                flags: i3bit,
+                message: format!("{}:{} ", callsign, command_suffix(extra_str)),
                 callsign,
                 to: None,
-                grid,
+                grid: extra,
                 cmd,
                 num,
                 bits3: 0,
                 is_alt: false,
                 text: String::new(),
-                message: format!("{message} "),
             })
         }
         FRAME_DIRECTED => {
             let (from, to, cmd, num) = unpack_directed(&words)?;
-            let mut message = format!("{from} {to} {cmd}");
+            let mut message = format!("{from}: {to}{}", command_suffix(&cmd));
             if let Some(n) = &num {
                 let disp = if cmd == "SNR" || cmd == "HEARTBEAT SNR" {
                     format_snr(*n as i32).unwrap_or_default()
@@ -1085,6 +1098,7 @@ pub fn unpack_frame(msg: &[u8; 87]) -> Option<DecodedFrame> {
             }
             Some(DecodedFrame {
                 kind: FRAME_DIRECTED,
+                flags: i3bit,
                 callsign: from,
                 to: Some(to),
                 grid: None,
@@ -1098,6 +1112,46 @@ pub fn unpack_frame(msg: &[u8; 87]) -> Option<DecodedFrame> {
         }
         _ => None,
     }
+}
+
+/// A command as it follows the destination call: relay (`>`) directly, the
+/// others after a space, "send free text" (empty) as nothing.
+fn command_suffix(cmd: &str) -> String {
+    match cmd {
+        "" | ">" => cmd.to_string(),
+        _ => format!(" {cmd}"),
+    }
+}
+
+/// Commands whose free text ends in a [`checksum16`] (varicode.cpp
+/// `checksum_cmds`). `cmd` is the trimmed name, as in [`DecodedFrame::cmd`].
+pub fn is_checksummed_cmd(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        ">" | "MSG" | "MSG TO:" | "QUERY" | "QUERY MSGS" | "QUERY CALL" | "CMD"
+    )
+}
+
+/// The 3-character checksum js8call appends to a stored or relayed message
+/// (varicode.cpp `checksum16`): CRC-16/KERMIT in base 41.
+pub fn checksum16(text: &str) -> String {
+    const ALPHABET41: &[u8; 41] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ+-./?";
+    let mut crc = 0u16;
+    for byte in text.bytes() {
+        crc ^= u16::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0x8408
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    let v = usize::from(crc);
+    [v / (41 * 41), v / 41 % 41, v % 41]
+        .iter()
+        .map(|&i| ALPHABET41[i] as char)
+        .collect()
 }
 
 /// Split an extra string "SNR <n>" / "HEARTBEAT SNR <n>" / "GRID" etc.
@@ -1342,7 +1396,42 @@ mod tests {
         assert_eq!(frame.to, Some("VE3NE".to_string()));
         assert_eq!(frame.cmd.as_deref(), Some("SNR"));
         assert_eq!(frame.num, Some(20));
-        assert_eq!(frame.message, "N1MM VE3NE SNR +20 ");
+        assert_eq!(frame.message, "N1MM: VE3NE SNR +20 ");
+    }
+
+    /// A compound-directed frame names the addressee, not the sender.
+    #[test]
+    fn test_unpack_frame_compound_directed() {
+        let snr = NUSERGRID as u16 + pack_cmd(25, 31 - 5) as u16;
+        let words = pack_compound_frame("J1Y/P", FRAME_COMPOUND_DIRECTED, snr, 0).unwrap();
+        let frame = unpack_frame(&msg_from_words(&words, JS8_LAST)).unwrap();
+        assert_eq!(frame.kind, FRAME_COMPOUND_DIRECTED);
+        assert_eq!(frame.flags, JS8_LAST);
+        assert_eq!(frame.callsign, "");
+        assert_eq!(frame.to.as_deref(), Some("J1Y/P"));
+        assert_eq!(frame.cmd.as_deref(), Some("SNR"));
+        assert_eq!(frame.message, "J1Y/P SNR -5 ");
+    }
+
+    /// Free text and relay read as js8call shows them.
+    #[test]
+    fn test_directed_message_spacing() {
+        for (cmd, want) in [
+            (" ", "K1ABC: W1AW "),
+            (">", "K1ABC: W1AW> "),
+            ("MSG", "K1ABC: W1AW MSG "),
+        ] {
+            let words = pack_directed("K1ABC", "W1AW", cmd, None).unwrap();
+            let frame = unpack_frame(&msg_from_words(&words, 0)).unwrap();
+            assert_eq!(frame.message, want);
+        }
+    }
+
+    #[test]
+    fn test_checksum16() {
+        // CRC-16/KERMIT check value of "123456789" is 0x2189 = 8585.
+        assert_eq!(checksum16("123456789"), "54G");
+        assert_eq!(checksum16(""), "000");
     }
 
     #[test]
@@ -1352,6 +1441,111 @@ mod tests {
         let mut msg = msg_from_words(&words, 0);
         msg[0] ^= 1; // corrupt one payload bit
         assert!(!check_crc(&msg));
+    }
+
+    fn bits_of(s: &str) -> Vec<u8> {
+        s.bytes().map(|b| b - b'0').collect()
+    }
+
+    /// Codeword for one dictionary code (jsc.cpp `codeword`).
+    fn jsc_codeword(code: u32, separate: bool) -> Vec<u8> {
+        let push = |out: &mut Vec<u8>, v: u32, n: u32| {
+            out.extend((0..n).rev().map(|b| ((v >> b) & 1) as u8));
+        };
+        let mut continuers = Vec::new();
+        let mut x = code / JSC_S;
+        while x > 0 {
+            x -= 1;
+            continuers.push(x % JSC_C + JSC_S);
+            x /= JSC_C;
+        }
+        let mut out = Vec::new();
+        for &c in continuers.iter().rev() {
+            push(&mut out, c, 4);
+        }
+        push(&mut out, ((code % JSC_S) << 1) | u32::from(separate), 5);
+        out
+    }
+
+    /// Bit strings as js8call's own `JSC::compress` + dictionary produce them.
+    const JSC_VECTORS: &[(&str, &str)] = &[
+        ("E", "00000"),
+        ("THE", "0001001110000000000"),
+        ("HELLO", "011110001011100001010"),
+        ("HELLO WORLD", "01111000101110000101101111011100101000"),
+        ("GOOD MORNING", "110111010000110001001101100000"),
+        ("TNX FER QSO", "100111100100110001000001011010101101100"),
+        (
+            "WX SUNNY 72F",
+            "10101001000011100111011001011011011011101100000100000010",
+        ),
+        (
+            "73 DE K1ABC",
+            "10111011000110111111001101100100100101100000011110001110011101010",
+        ),
+        // Extended Latin-1 letter.
+        ("ÑANDU", "0111111111100111011001100101100000011101010"),
+    ];
+
+    #[test]
+    fn jsc_decodes_js8call_vectors() {
+        for (text, bits) in JSC_VECTORS {
+            assert_eq!(jsc_decompress(&bits_of(bits)).as_deref(), Some(*text));
+        }
+    }
+
+    /// Every code decodes to its own dictionary entry, alone and in front of
+    /// another word (which fails if the separator bit is not consumed).
+    #[test]
+    fn jsc_every_code_decodes() {
+        for code in 0..JSC_MAP_SIZE {
+            let mut word = String::new();
+            assert!(push_jsc_word(code, &mut word), "code {code} has no word");
+            assert_eq!(
+                jsc_decompress(&jsc_codeword(code, false)).as_deref(),
+                Some(word.as_str()),
+                "code {code}"
+            );
+            let mut two = jsc_codeword(code, true);
+            two.extend(jsc_codeword(0, false));
+            assert_eq!(
+                jsc_decompress(&two),
+                Some(format!("{word} E")),
+                "code {code}"
+            );
+        }
+    }
+
+    /// Two entries emit fewer characters than their stored text, because that
+    /// is what js8call's compressor consumed for them.
+    #[test]
+    fn jsc_short_entries_use_consumed_length() {
+        let decode = |code| jsc_decompress(&jsc_codeword(code, false));
+        assert_eq!(decode(81).as_deref(), Some("@ALLCAL"));
+        assert_eq!(decode(262_143).as_deref(), Some("R"));
+    }
+
+    /// Bits that are not a codeword (a false decode) must not panic.
+    #[test]
+    fn jsc_garbage_is_rejected() {
+        assert_eq!(jsc_decompress(&[1; 72]), None);
+        assert_eq!(jsc_decompress(&[]), None);
+        assert_eq!(jsc_decompress(&[0, 0, 0]), None);
+    }
+
+    /// A whole fast-data frame: i3bit Data flag, JSC bits, `0111…` padding.
+    #[test]
+    fn unpack_frame_fast_data_text() {
+        for (text, bits) in JSC_VECTORS {
+            let mut b = bits_of(bits);
+            b.push(0);
+            b.resize(72, 1);
+            let words: [u8; 12] =
+                core::array::from_fn(|i| b[i * 6..i * 6 + 6].iter().fold(0, |v, x| (v << 1) | x));
+            let frame = unpack_frame(&msg_from_words(&words, JS8_DATA)).expect("data frame");
+            assert_eq!(frame.kind, DecodedFrame::KIND_DATA_JSC);
+            assert_eq!(frame.text, *text);
+        }
     }
 
     #[test]

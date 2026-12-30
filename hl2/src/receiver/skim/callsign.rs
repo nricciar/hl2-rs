@@ -1,12 +1,13 @@
-//! Pick out the callsign of the station a CW channel is hearing, and decide
-//! whether we are sure enough of it to spot it.
+//! Pick out the callsign of the station a skimmed channel is hearing, and
+//! decide whether we are sure enough of it to spot it. Shared by the CW
+//! skimmer ([`crate::receiver::cw`]) and the RTTY/PSK one ([`super::digi`]).
 //!
 //! `looks_like_call` is ported from sdroxide's `sdroxide-skimmer/src/callsign.rs`
 //! (GPL-3.0-or-later). Hand-rolled (no regex dep): each whitespace/`/`-delimited
 //! token is checked against the general callsign shape (prefix + call-area
 //! digit + 1–4 letters).
 //!
-//! **Evidence, not votes (hl2-rs).** The model re-reads a rolling 12 s window
+//! **Evidence, not votes (hl2-rs).** The CW model re-reads a rolling 12 s window
 //! every ~4 s, so one transmission of a call turns up in about three decodes.
 //! Counting decodes would count the same audio three times. [`CallEvidence`]
 //! instead places every call-shaped token on the detector's clock (each
@@ -17,8 +18,7 @@
 //!
 //! Each occurrence also carries:
 //!
-//! * the model's confidence in its weakest character ([`hl2_deepcw::CharSpan`]
-//!   `conf`), so a call read through a coin-flip character does not count as a
+//! * the decoder's confidence in its weakest character ([`TimedChar::conf`]), so a call read through a coin-flip character does not count as a
 //!   clean sighting;
 //! * a **role** from its context: after `DE`, after `CQ`/`TEST`, or sent twice
 //!   in a row, it is the *sender*; followed by `DE` it is the station being
@@ -29,8 +29,23 @@
 //! one-character variant of the call (`NM5M` vs `NM5K`) may have comparable
 //! support. Weights decay with age so the channel follows a change of
 //! transmitting station (the other half of a QSO on the same frequency).
+//!
+//! **Two ways in.** CW hands over whole re-read windows
+//! ([`CallEvidence::add_window`]). RTTY and PSK decode each character exactly
+//! once, as a stream ([`CallEvidence::push_stream`]): there are no re-reads to
+//! merge and no window edges to distrust, but a call's role can depend on the
+//! word *after* it, so the last few words are looked at again as each new one
+//! completes.
 
-use hl2_deepcw::Decoded;
+/// One decoded character, placed on the caller's clock.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimedChar {
+    pub ch: char,
+    pub start_ms: f64,
+    pub end_ms: f64,
+    /// How sure the decoder is of it, 0–1.
+    pub conf: f32,
+}
 
 /// A character the model was less sure of than this is a busted read: the
 /// occurrence is kept (it still names the station in the UI) but is not a
@@ -84,39 +99,32 @@ struct Token {
     mean_conf: f32,
 }
 
-/// Split a decode into tokens on the caller's clock. `start_ms` is when the
-/// window's first frame was heard and `span_ms` how long the window is.
-fn tokens(d: &Decoded, start_ms: f64, span_ms: f64) -> Vec<Token> {
-    let ms_per_frame = if d.frames > 0 {
-        span_ms / d.frames as f64
-    } else {
-        hl2_deepcw::FRAME_S * 1000.0
-    };
-    let at = |f: usize| start_ms + f as f64 * ms_per_frame;
+/// Split a decode into tokens.
+fn tokens(chars: &[TimedChar]) -> Vec<Token> {
     let mut out = Vec::new();
-    let mut cur: Vec<&hl2_deepcw::CharSpan> = Vec::new();
-    let mut flush = |cur: &mut Vec<&hl2_deepcw::CharSpan>| {
-        if let (Some(first), Some(last)) = (cur.first(), cur.last()) {
-            let n = cur.len() as f32;
-            out.push(Token {
-                text: cur.iter().map(|c| c.ch).collect(),
-                start_ms: at(first.start_frame),
-                end_ms: at(last.end_frame + 1),
-                min_conf: cur.iter().map(|c| c.conf).fold(1.0, f32::min),
-                mean_conf: cur.iter().map(|c| c.conf).sum::<f32>() / n,
-            });
-        }
-        cur.clear();
-    };
-    for c in &d.chars {
+    let mut cur: Vec<TimedChar> = Vec::new();
+    for c in chars {
         if c.ch.is_whitespace() || c.ch == '/' {
-            flush(&mut cur);
+            out.extend(token_of(&cur));
+            cur.clear();
         } else {
-            cur.push(c);
+            cur.push(*c);
         }
     }
-    flush(&mut cur);
+    out.extend(token_of(&cur));
     out
+}
+
+/// The token a run of non-delimiter characters makes, if there are any.
+fn token_of(cur: &[TimedChar]) -> Option<Token> {
+    let (first, last) = (cur.first()?, cur.last()?);
+    Some(Token {
+        text: cur.iter().map(|c| c.ch).collect(),
+        start_ms: first.start_ms,
+        end_ms: last.end_ms,
+        min_conf: cur.iter().map(|c| c.conf).fold(1.0, f32::min),
+        mean_conf: cur.iter().map(|c| c.conf).sum::<f32>() / cur.len() as f32,
+    })
 }
 
 /// The role context gives the call at `toks[i]`.
@@ -211,15 +219,29 @@ pub struct CallEvidence {
     round: u64,
     /// Clock of the newest decode, for [`Self::best`].
     last_ms: f64,
+    /// Streaming input: the word still being received, and the last few
+    /// finished ones (context for [`role_of`]).
+    open: Vec<TimedChar>,
+    recent: Vec<Token>,
+    /// Whether the open word's first character may not be the word's real
+    /// start: true until the stream's first delimiter.
+    clipped: bool,
 }
 
+/// Finished words kept as context for a stream's roles.
+const STREAM_CONTEXT: usize = 8;
+/// How many of the newest words have their role looked at again when another
+/// one completes: a role depends on at most two words after it.
+const STREAM_REVISIT: usize = 3;
+
 impl CallEvidence {
-    /// Count the callsigns in one decode. `start_ms`/`span_ms` place the window
-    /// on the caller's clock; `now_ms` is that clock now.
-    pub fn add_decode(&mut self, d: &Decoded, start_ms: f64, span_ms: f64, now_ms: f64) {
+    /// Count the callsigns in one decode of a whole window, which began at
+    /// `start_ms` and lasted `span_ms` on the caller's clock; `now_ms` is that
+    /// clock now.
+    pub fn add_window(&mut self, chars: &[TimedChar], start_ms: f64, span_ms: f64, now_ms: f64) {
         self.round += 1;
         self.last_ms = now_ms;
-        let toks = tokens(d, start_ms, span_ms);
+        let toks = tokens(chars);
         for (i, tok) in toks.iter().enumerate() {
             if !looks_like_call(&tok.text) {
                 continue;
@@ -276,8 +298,103 @@ impl CallEvidence {
         self.occ.retain(|o| now_ms - o.end_ms < EXPIRE_MS);
     }
 
+    /// A new transmission is starting on this channel: its first word may be
+    /// missing its front.
+    pub fn begin_stream(&mut self) {
+        self.open.clear();
+        self.recent.clear();
+        self.clipped = true;
+    }
+
+    /// Take one freshly decoded character of a stream. Each is given once, in
+    /// order. A word counts when the space after it arrives.
+    pub fn push_stream(&mut self, c: TimedChar, now_ms: f64) {
+        self.last_ms = now_ms;
+        if c.ch.is_whitespace() || c.ch == '/' {
+            let clipped = std::mem::replace(&mut self.clipped, false);
+            self.close_word(clipped);
+        } else if self.open.len() < 32 {
+            self.open.push(TimedChar {
+                ch: c.ch.to_ascii_uppercase(),
+                ..c
+            });
+        }
+    }
+
+    /// The stream stopped. A word still open may have lost its end, so it can
+    /// name the station but is not a clean sighting.
+    pub fn end_stream(&mut self, now_ms: f64) {
+        self.last_ms = now_ms;
+        self.close_word(true);
+        self.recent.clear();
+        self.clipped = true;
+    }
+
+    /// Finish the open word and (re)judge the newest few. `cut` marks a word
+    /// that may be missing characters.
+    fn close_word(&mut self, cut: bool) {
+        // PSK31 is prose: "de K1ABC, name Bob". A trailing "?" is kept, since
+        // "K1ABC?" is a guess at someone else's call.
+        let edge = |c: &TimedChar| matches!(c.ch, ',' | '.' | ':' | ';' | '(' | ')' | '-' | '=');
+        while self.open.last().is_some_and(edge) {
+            self.open.pop();
+        }
+        let lead = self.open.iter().take_while(|c| edge(c)).count();
+        let word = token_of(&self.open[lead..]);
+        self.open.clear();
+        let Some(mut word) = word else { return };
+        if cut {
+            word.min_conf = 0.0;
+        }
+        self.recent.push(word);
+        if self.recent.len() > STREAM_CONTEXT {
+            self.recent.remove(0);
+        }
+        let n = self.recent.len();
+        for i in n.saturating_sub(STREAM_REVISIT)..n {
+            let tok = &self.recent[i];
+            if !looks_like_call(&tok.text) {
+                continue;
+            }
+            let mut role = role_of(&self.recent, i);
+            // Contest style: "TU K3LR CQ" is K3LR signing and calling again.
+            if role == Role::Neutral
+                && self
+                    .recent
+                    .get(i + 1)
+                    .is_some_and(|t| matches!(t.text.trim_end_matches('?'), "CQ" | "QRZ"))
+            {
+                role = Role::Sender;
+            }
+            let k = match self
+                .occ
+                .iter()
+                .position(|o| o.call == tok.text && (o.start_ms - tok.start_ms).abs() < 1.0)
+            {
+                Some(k) => k,
+                None => {
+                    self.occ.push(Occurrence {
+                        call: tok.text.clone(),
+                        start_ms: tok.start_ms,
+                        end_ms: tok.end_ms,
+                        min_conf: tok.min_conf,
+                        mean_conf: tok.mean_conf,
+                        reads: 1,
+                        sender_reads: 0,
+                        addressee_reads: 0,
+                        round: 0,
+                    });
+                    self.occ.len() - 1
+                }
+            };
+            // The newest look has the most context, so it replaces the others.
+            self.occ[k].sender_reads = u32::from(role == Role::Sender);
+            self.occ[k].addressee_reads = u32::from(role == Role::Addressee);
+        }
+    }
+
     /// Drop occurrences older than [`EXPIRE_MS`] (a channel nobody is
-    /// decoding gets no [`Self::add_decode`] to do it).
+    /// decoding gets no [`Self::add_window`] to do it).
     pub fn expire(&mut self, now_ms: f64) {
         self.occ.retain(|o| now_ms - o.end_ms < EXPIRE_MS);
     }
@@ -362,7 +479,7 @@ impl CallEvidence {
 }
 
 /// True if `a` and `b` differ by at most one substitution, insertion or
-/// deletion — the shape of a single busted Morse character.
+/// deletion — the shape of a single busted character.
 fn within_one_edit(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     let (s, l) = if a.len() <= b.len() { (a, b) } else { (b, a) };
@@ -417,7 +534,38 @@ fn looks_like_call(tok: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hl2_deepcw::CharSpan;
+
+    /// A window's decode, as the CW model gives it: characters by frame.
+    #[derive(Clone)]
+    struct CharSpan {
+        ch: char,
+        start_frame: usize,
+        end_frame: usize,
+        conf: f32,
+    }
+    #[derive(Clone)]
+    struct Decoded {
+        frames: usize,
+        chars: Vec<CharSpan>,
+    }
+
+    /// The characters of `d`, whose window began at `start_ms`, in time.
+    fn timed(d: &Decoded, start_ms: f64, span_ms: f64) -> Vec<TimedChar> {
+        let ms = span_ms / d.frames.max(1) as f64;
+        d.chars
+            .iter()
+            .map(|c| TimedChar {
+                ch: c.ch,
+                start_ms: start_ms + c.start_frame as f64 * ms,
+                end_ms: start_ms + (c.end_frame + 1) as f64 * ms,
+                conf: c.conf,
+            })
+            .collect()
+    }
+
+    fn add_decode(ev: &mut CallEvidence, d: &Decoded, start_ms: f64, span_ms: f64, now_ms: f64) {
+        ev.add_window(&timed(d, start_ms, span_ms), start_ms, span_ms, now_ms);
+    }
 
     /// Frames per character / space in [`read`] (~60 ms at 15 ms frames).
     const FPC: usize = 4;
@@ -438,9 +586,7 @@ mod tests {
             .collect();
         Decoded {
             frames: text.len() * FPC,
-            text: text.into(),
             chars,
-            word_gaps: Vec::new(),
         }
     }
 
@@ -460,7 +606,7 @@ mod tests {
             c.end_frame += shift;
         }
         d.frames += 2 * shift;
-        ev.add_decode(&d, at_ms - pad, span, at_ms - pad + span);
+        add_decode(ev, &d, at_ms - pad, span, at_ms - pad + span);
     }
 
     fn verdict(ev: &CallEvidence) -> CallVerdict {
@@ -532,7 +678,7 @@ mod tests {
     #[test]
     fn context_roles() {
         let roles = |text: &str| {
-            let toks = tokens(&read(text), 0.0, 1000.0);
+            let toks = tokens(&timed(&read(text), 0.0, 1000.0));
             (0..toks.len())
                 .filter(|&i| looks_like_call(&toks[i].text))
                 .map(|i| role_of(&toks, i))
@@ -630,11 +776,11 @@ mod tests {
         let mut ev = CallEvidence::default();
         // The window ends 90 ms after the clipped call: not evidence.
         let (d, span) = windowed(6);
-        ev.add_decode(&d, 0.0, span, span);
+        add_decode(&mut ev, &d, 0.0, span, span);
         assert!(ev.is_empty());
         // The same read with 400 ms of room after it counts.
         let (d, span) = windowed(27);
-        ev.add_decode(&d, 0.0, span, span);
+        add_decode(&mut ev, &d, 0.0, span, span);
         assert!(!ev.is_empty());
     }
 
@@ -672,5 +818,60 @@ mod tests {
         assert_eq!(find_callsign("QA1ABC"), None);
         assert_eq!(find_callsign("0A1B"), None);
         assert_eq!(find_callsign("1A1B"), None);
+    }
+
+    /// Stream `text` into `ev`, 100 ms a character, from `at_ms`.
+    fn stream(ev: &mut CallEvidence, text: &str, conf: f32, at_ms: f64) -> f64 {
+        let mut t = at_ms;
+        for ch in text.chars() {
+            let c = TimedChar {
+                ch,
+                start_ms: t,
+                end_ms: t + 100.0,
+                conf,
+            };
+            t += 100.0;
+            ev.push_stream(c, t);
+        }
+        t
+    }
+
+    fn streamed(text: &str) -> CallEvidence {
+        let mut ev = CallEvidence::default();
+        ev.begin_stream();
+        let t = stream(&mut ev, text, 0.95, 0.0);
+        ev.end_stream(t);
+        ev
+    }
+
+    #[test]
+    fn a_streamed_cq_is_spottable() {
+        let v = verdict(&streamed("\nCQ TEST K3LR K3LR CQ "));
+        assert_eq!((v.call.as_str(), v.sightings), ("K3LR", 2));
+        assert!(v.spottable, "{v:?}");
+        // PSK31 is sent in lower case, with punctuation.
+        let v = verdict(&streamed(" cq cq de k1abc k1abc, pse k "));
+        assert_eq!(v.call, "K1ABC");
+        assert!(v.spottable, "{v:?}");
+    }
+
+    #[test]
+    fn a_role_can_come_from_the_word_after() {
+        // The station called, and the runner signing with "CQ" after.
+        let v = verdict(&streamed(" W1AW W1AW DE "));
+        assert!(!v.spottable, "{v:?}");
+        let ev = streamed(" N1XX TU K3LR CQ ");
+        let k3lr = ev.occ.iter().find(|o| o.call == "K3LR").unwrap();
+        assert_eq!(k3lr.role(), Role::Sender);
+        let n1xx = ev.occ.iter().find(|o| o.call == "N1XX").unwrap();
+        assert_eq!(n1xx.role(), Role::Neutral);
+    }
+
+    #[test]
+    fn a_streamed_call_that_may_be_cut_is_not_clean() {
+        // Joined mid-word ("W" lost from WN3LR), and stopped mid-word.
+        let ev = streamed("N3LR TEST DE K1AB");
+        assert_eq!(ev.occ.len(), 2);
+        assert!(ev.occ.iter().all(|o| !o.clean()));
     }
 }

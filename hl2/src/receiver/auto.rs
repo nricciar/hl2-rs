@@ -50,6 +50,14 @@ pub enum AutoMode {
     /// ([`super::q65::Q65Decoded`] / [`super::q65::Q65Decoder`]).
     #[cfg(feature = "q65")]
     Q65,
+    /// JTTY, the non-slotted 4-GFSK keyboard/contest mode
+    /// ([`super::jtty::JttyMessage`] / [`super::jtty::JttyDecoder`]).
+    #[cfg(feature = "jtty")]
+    Jtty,
+    /// VARA HF passive monitor (control frames, CQ, FSK/PSK/OFDM)
+    /// ([`super::vara::VaraMessage`] / [`super::vara::VaraDecoder`]).
+    #[cfg(feature = "vara")]
+    Vara,
 }
 
 impl AutoMode {
@@ -69,6 +77,10 @@ impl AutoMode {
             Self::Fst4 => "fst4",
             #[cfg(feature = "q65")]
             Self::Q65 => "q65",
+            #[cfg(feature = "jtty")]
+            Self::Jtty => "jtty",
+            #[cfg(feature = "vara")]
+            Self::Vara => "vara",
         }
     }
 
@@ -90,6 +102,10 @@ impl AutoMode {
             Self::Fst4 => super::fst4::KNOWN_FREQS,
             #[cfg(feature = "q65")]
             Self::Q65 => super::q65::KNOWN_FREQS,
+            #[cfg(feature = "jtty")]
+            Self::Jtty => super::jtty::KNOWN_FREQS,
+            #[cfg(feature = "vara")]
+            Self::Vara => super::vara::KNOWN_FREQS,
         }
     }
 
@@ -122,4 +138,8 @@ pub const AUTO_MODES: &[AutoMode] = &[
     AutoMode::Fst4,
     #[cfg(feature = "q65")]
     AutoMode::Q65,
+    #[cfg(feature = "jtty")]
+    AutoMode::Jtty,
+    #[cfg(feature = "vara")]
+    AutoMode::Vara,
 ];

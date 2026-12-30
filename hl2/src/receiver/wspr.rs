@@ -7,9 +7,9 @@
 
 use std::sync::{Arc, Mutex};
 
+use mfsk_core::Wspr;
+use mfsk_core::decoder::{Decoder, SlotInput};
 use mfsk_core::msg::WsprMessage as CoreWsprMsg;
-use mfsk_core::wspr::decode::{WsprCallsignTable, decode_scan_with_table};
-use mfsk_core::wspr::search::SearchParams;
 
 use hl2_common::{DecodedMessage, SpotFields, SpotStation};
 
@@ -106,9 +106,10 @@ impl DecodedMessage for WsprDecoded {
 pub struct WsprDecoder {
     ring: SlotClockRing,
     last_decoded_slot: u64,
-    /// Session-persistent table of Fano-confirmed callsigns used to validate
-    /// pass-2 OSD recoveries (mirrors wsprd's `hashtab` structural gate).
-    confirmed: WsprCallsignTable,
+    /// Persistent `mfsk-core` WSPR decoder (holds the session-persistent
+    /// Fano-confirmed `WsprCallsignTable` for OSD validation), locked only on
+    /// the decode thread.
+    core: Arc<Mutex<Decoder<Wspr>>>,
 }
 
 impl WsprDecoder {
@@ -116,7 +117,7 @@ impl WsprDecoder {
         Self {
             ring: SlotClockRing::new(WSPR_BUFFER_CAP, WSPR_SAMPLE_RATE_HZ),
             last_decoded_slot: 0,
-            confirmed: WsprCallsignTable::new(),
+            core: Arc::new(Mutex::new(Decoder::<Wspr>::with_defaults())),
         }
     }
 
@@ -132,13 +133,13 @@ impl WsprDecoder {
         self.ring.push(samples);
     }
 
-    fn snapshot_for_slot(&mut self, slot_ms: u64) -> Option<(Vec<f32>, WsprCallsignTable)> {
+    fn snapshot_for_slot(&mut self, slot_ms: u64) -> Option<(Vec<f32>, Arc<Mutex<Decoder<Wspr>>>)> {
         if self.last_decoded_slot == slot_ms {
             return None;
         }
         let window = self.ring.snapshot_slot(slot_ms, WSPR_SLOT_WINDOW_SAMPLES)?;
         self.last_decoded_slot = slot_ms;
-        Some((window, self.confirmed.clone()))
+        Some((window, self.core.clone()))
     }
 }
 
@@ -194,41 +195,28 @@ pub fn decode_closed_slot(
     if !slot_ms.is_multiple_of(WSPR_SLOT_MS) {
         return Err(format!("slot_ms={slot_ms} is not a multiple of {WSPR_SLOT_MS}").into());
     }
-    let (window, mut confirmed) = {
+    let (window, core) = {
         let mut g = decoder.lock().expect("WsprDecoder poisoned");
         match g.snapshot_for_slot(slot_ms) {
             Some(wc) => wc,
             None => return Ok(Vec::new()),
         }
     };
-    let rows = decode_window(&window, slot_ms, &mut confirmed);
-    {
-        let mut g = decoder.lock().expect("WsprDecoder poisoned");
-        g.confirmed = confirmed;
-    }
-    Ok(rows)
+    let mut core = core.lock().expect("mfsk-core Wspr decoder poisoned");
+    Ok(decode_window(&mut core, &window, slot_ms))
 }
 
-fn decode_window(
-    window: &[f32],
-    slot_ms: u64,
-    confirmed: &mut WsprCallsignTable,
-) -> Vec<WsprDecoded> {
+fn decode_window(core: &mut Decoder<Wspr>, window: &[f32], slot_ms: u64) -> Vec<WsprDecoded> {
     let mut audio = window.to_vec();
     if robust_normalize(&mut audio) == 0.0 {
         return Vec::new();
     }
-    // Nominal WSPR TX start is +1.0 s = 12,000 samples into the 120 s slot.
-    let results = decode_scan_with_table(
-        &audio,
-        WSPR_SAMPLE_RATE_HZ,
-        WSPR_SAMPLE_RATE_HZ as usize,
-        &SearchParams::default(),
-        confirmed,
-    );
-    results
+    let slot = SlotInput::f32(&audio).period((slot_ms / WSPR_SLOT_MS) as i64);
+    let out = core.decode(&slot);
+    out.rows
         .into_iter()
-        .map(|r| {
+        .map(|row| {
+            let r = row.native;
             let text = r.message.to_string();
             let (callsign, grid, power_dbm) = match r.message {
                 CoreWsprMsg::Type1 {

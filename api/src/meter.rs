@@ -111,7 +111,9 @@ pub fn shape_for_mode(mode: &hl2_common::VrxMode) -> PassbandShape {
         | hl2_common::VrxMode::Js8
         | hl2_common::VrxMode::Wspr
         | hl2_common::VrxMode::Fst4
-        | hl2_common::VrxMode::Q65 => PassbandShape::Upper,
+        | hl2_common::VrxMode::Q65
+        | hl2_common::VrxMode::Jtty
+        | hl2_common::VrxMode::Vara => PassbandShape::Upper,
     }
 }
 

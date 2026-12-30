@@ -22,9 +22,15 @@ default-features = false
 workspace = true
 optional = true
 
+# Enlarging the pump's UDP receive buffer (tokio has no setter on an already
+# bound socket). Already in the tree through tokio.
+[dependencies.socket2]
+version = "0.6"
+optional = true
+
 # Digital-mode decoders — opt-out by dropping the mode feature.
 [dependencies.mfsk-core]
-version = "0.9.1"
+version = "0.18.1"
 optional = true
 
 # JS8's FFT backend.
@@ -76,7 +82,7 @@ dsp = ["num-traits/libm"]
 # the receive pump + the per-slot [`crate::receiver::BasebandFanout`].
 # Requires `std` (for `Arc<Mutex<BasebandRing>>`) and `dsp` (the pump builds
 # the `VirtualReceiver`s it hands to each slot's ring).
-client = ["std", "dsp", "dep:tokio"]
+client = ["std", "dsp", "dep:tokio", "dep:socket2"]
 
 # WSJT-family slot decoders. `dsp` for the shared 12 kHz USB core + `AudioEngine`
 # tap; `std` for the `Arc<Mutex<...>>` shared decoder handle + tap that the
@@ -86,18 +92,26 @@ ft4 = ["std", "dsp", "dep:mfsk-core", "dep:hl2-common", "dep:rustfft"]
 wspr = ["std", "dsp", "dep:mfsk-core", "mfsk-core/wspr", "dep:hl2-common", "dep:rustfft"]
 fst4 = ["std", "dsp", "dep:mfsk-core", "mfsk-core/fst4", "dep:hl2-common", "dep:rustfft"]
 q65 = ["std", "dsp", "dep:mfsk-core", "mfsk-core/q65", "dep:hl2-common", "dep:rustfft"]
+jtty = ["std", "dsp", "dep:mfsk-core", "mfsk-core/jtty", "dep:hl2-common", "dep:rustfft"]
 # JS8Call decoder (carries `rustfft`).
 js8 = ["std", "dsp", "dep:rustfft", "dep:hl2-common"]
+
+# VARA HF passive decoder / protocol core (carries `rustfft`).
+vara = ["std", "dsp", "dep:rustfft", "dep:hl2-common"]
+
+# Wideband RTTY / PSK skimmer (`receiver::skim`), plus the callsign and
+# noise-floor code the CW skimmer shares with it. GPL only: no model.
+skim = ["std", "dsp", "dep:rustfft", "dep:hl2-common"]
 
 # Wideband CW skimmer (`receiver::cw`): STFT detector + the DeepCW neural
 # decoder. **Opt-in and not part of `default` / `digital`**: it links the
 # AGPL-3.0-only `hl2-deepcw` crate (and its 15 MB model), which puts any
 # network-served binary under AGPL §13. See AGENTS.md.
-cw = ["std", "dsp", "dep:rustfft", "dep:hl2-common", "dep:hl2-deepcw", "dep:crossbeam-channel"]
+cw = ["skim", "dep:hl2-deepcw", "dep:crossbeam-channel"]
 
 # Sugar: every digital mode at once. Drop a single mode with
 # `default-features = false, features = ["std", "client", "ft8", "ft4"]`.
-digital = ["ft8", "ft4", "js8", "wspr", "fst4", "q65"]
+digital = ["ft8", "ft4", "js8", "wspr", "fst4", "q65", "jtty", "skim", "vara"]
 
 # ALSA sink via `cpal`.
 alsa = ["std", "dsp", "dep:cpal"]

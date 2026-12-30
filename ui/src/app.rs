@@ -45,6 +45,8 @@ enum VrxModeChoice {
     Wspr,
     Fst4,
     Q65,
+    Jtty,
+    Vara,
 }
 
 /// Each tick on the S-meter bar: `(label, position)` where `position` is
@@ -120,6 +122,8 @@ impl VrxModeChoice {
             VrxModeChoice::Wspr => "wspr",
             VrxModeChoice::Fst4 => "fst4",
             VrxModeChoice::Q65 => "q65",
+            VrxModeChoice::Jtty => "jtty",
+            VrxModeChoice::Vara => "vara",
         }
     }
     fn parse(s: &str) -> Self {
@@ -136,6 +140,8 @@ impl VrxModeChoice {
             "wspr" => VrxModeChoice::Wspr,
             "fst4" => VrxModeChoice::Fst4,
             "q65" => VrxModeChoice::Q65,
+            "jtty" => VrxModeChoice::Jtty,
+            "vara" => VrxModeChoice::Vara,
             _ => VrxModeChoice::Usb,
         }
     }
@@ -152,7 +158,9 @@ impl VrxModeChoice {
             | VrxModeChoice::Ft4
             | VrxModeChoice::Wspr
             | VrxModeChoice::Fst4
-            | VrxModeChoice::Q65 => 3_000,
+            | VrxModeChoice::Q65
+            | VrxModeChoice::Jtty
+            | VrxModeChoice::Vara => 3_000,
             VrxModeChoice::Usb | VrxModeChoice::Lsb => 2_600,
         }
     }
@@ -183,21 +191,88 @@ impl VrxSlotCfg {
     }
 }
 
-/// Maximum rows kept in the FT8 decode log (newest-first, oldest dropped).
-const FT8_LOG_CAP: usize = 200;
+/// The two VFOs of an RX slot: two offsets inside its window that the user
+/// flips between. They share one receiver (one is *live*, the other parked)
+/// and one mode / BW / gain; only the offset differs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Vfo {
+    #[default]
+    A,
+    B,
+}
 
-/// CW skimmer "heard" list: how long a station stays listed after it was
+impl Vfo {
+    fn other(self) -> Self {
+        match self {
+            Vfo::A => Vfo::B,
+            Vfo::B => Vfo::A,
+        }
+    }
+    fn letter(self) -> &'static str {
+        match self {
+            Vfo::A => "A",
+            Vfo::B => "B",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Vfo::A => "VFO A",
+            Vfo::B => "VFO B",
+        }
+    }
+}
+
+/// Decode-log rows kept **per mode**, so a busy FT8 band cannot push out the
+/// rows of a quieter mode somebody is filtering for. Also the most rows drawn.
+const DECODE_LOG_CAP: usize = 200;
+
+/// Modes that write to the decode log, in filter order.
+const LOG_MODES: [hl2_common::VrxMode; 8] = [
+    hl2_common::VrxMode::Ft8,
+    hl2_common::VrxMode::Ft4,
+    hl2_common::VrxMode::Js8,
+    hl2_common::VrxMode::Wspr,
+    hl2_common::VrxMode::Fst4,
+    hl2_common::VrxMode::Q65,
+    hl2_common::VrxMode::Jtty,
+    hl2_common::VrxMode::Vara,
+];
+
+/// Add decoded rows to the log, latest activity last. A row continuing a
+/// message already listed (same slot, mode, and `id`) replaces it and moves up
+/// with the new rows, keeping the time the message started.
+fn append_decodes(log: &mut Vec<hl2_common::DecodeRow>, rows: Vec<hl2_common::DecodeRow>) {
+    for mut row in rows {
+        let earlier = row.id.and_then(|id| {
+            log.iter().rposition(|r| {
+                r.id == Some(id) && r.vrx.slot == row.vrx.slot && r.vrx.mode == row.vrx.mode
+            })
+        });
+        if let Some(i) = earlier {
+            row.slot_ms = log.remove(i).slot_ms;
+        }
+        let mode = row.vrx.mode;
+        log.push(row);
+        if log.iter().filter(|r| r.vrx.mode == mode).count() > DECODE_LOG_CAP {
+            if let Some(oldest) = log.iter().position(|r| r.vrx.mode == mode) {
+                log.remove(oldest);
+            }
+        }
+    }
+}
+
+/// Skimmer "heard" list: how long a station stays listed after it was
 /// last in a spot snapshot, and how many rows are kept at most.
-const CW_HEARD_TTL_MS: f64 = 15.0 * 60.0 * 1000.0;
-const CW_HEARD_CAP: usize = 300;
+const SKIM_HEARD_TTL_MS: f64 = 15.0 * 60.0 * 1000.0;
+const SKIM_HEARD_CAP: usize = 300;
 
-/// One row of the CW skimmer table: the latest reading of a station, and
+/// One row of the skimmer table: the latest reading of a station, and
 /// when it was last in a snapshot. The server's snapshots only carry stations
 /// heard in the last few seconds; this keeps them listed (dimmed) for
-/// [`CW_HEARD_TTL_MS`] so a station that finished its CQ doesn't vanish.
+/// [`SKIM_HEARD_TTL_MS`] so a station that finished its CQ doesn't vanish.
 #[derive(Clone)]
-struct CwHeard {
-    spot: hl2_common::CwSpot,
+struct SkimHeard {
+    spot: hl2_common::SkimSpot,
     last_seen_ms: f64,
     /// In the slot's most recent snapshot.
     live: bool,
@@ -206,18 +281,30 @@ struct CwHeard {
     spotted: bool,
 }
 
-impl CwHeard {
+impl SkimHeard {
     /// The same skimmer track: its row updates in place even when the
     /// decoder's reading of the callsign changes (track ids are unique for
     /// the life of the server).
-    fn same_track(&self, s: &hl2_common::CwSpot) -> bool {
+    fn same_track(&self, s: &hl2_common::SkimSpot) -> bool {
         self.spot.slot == s.slot && self.spot.id == s.id
     }
 
     /// The same station re-acquired as a new track (it paused long enough to
-    /// be pruned): matched by callsign on the same slot.
-    fn same_call(&self, s: &hl2_common::CwSpot) -> bool {
-        self.spot.slot == s.slot && s.callsign.is_some() && self.spot.callsign == s.callsign
+    /// be pruned): matched by callsign on the same slot and in the same mode.
+    fn same_call(&self, s: &hl2_common::SkimSpot) -> bool {
+        self.spot.slot == s.slot
+            && self.spot.mode == s.mode
+            && s.callsign.is_some()
+            && self.spot.callsign == s.callsign
+    }
+}
+
+/// CSS class carrying a skimmed kind's colour (matches the panadapter's).
+fn skim_kind_class(k: hl2_common::SkimKind) -> &'static str {
+    match k {
+        hl2_common::SkimKind::Cw => "skim-cw",
+        hl2_common::SkimKind::Rtty => "skim-rtty",
+        hl2_common::SkimKind::Psk => "skim-psk",
     }
 }
 
@@ -296,6 +383,10 @@ struct Shared {
     lna: RefCell<i8>,
     /// Per-receiver DDC rate (Hz), mirrored from `SharedState.speed_hz`.
     speed_hz: RefCell<u32>,
+    /// Receivers the viewed radio has (`SharedState.rx_count`, `0` = unknown)
+    /// and the DDC rates its gateware can run at.
+    rx_count: RefCell<u8>,
+    speeds_hz: RefCell<Vec<u32>>,
     /// Board temperature (°C), mirrored from `SharedState`.
     temperature_c: RefCell<Option<f32>>,
     /// ADC overload events this radio session (`SharedState`), and the count
@@ -354,10 +445,19 @@ struct Shared {
     vrx: RefCell<std::collections::BTreeMap<u8, hl2_common::VrxState>>,
     /// Other users' receivers on this radio, by slot (they pin the NCO).
     other_vrx: RefCell<BTreeMap<u8, Vec<hl2_common::VrxState>>>,
-    /// The absolute frequency this user wants to listen to per slot. The
-    /// slot's NCO is shared; the server places our receiver at this
-    /// frequency (offset from the NCO) via `tunevrx`.
+    /// The absolute frequency (NCO + offset) of our **live** VFO per slot.
     my_freq: RefCell<BTreeMap<u8, u32>>,
+    /// What the frequency control drives per slot: `true` = the NCO, `false`
+    /// = the live VFO. A missing slot = no choice made yet (NCO).
+    tune_nco: RefCell<BTreeMap<u8, bool>>,
+    /// Which VFO our receiver on the slot is on (missing = A).
+    live_vfo: RefCell<BTreeMap<u8, Vfo>>,
+    /// The other VFO's offset (Hz) per slot; missing until VFO B is first
+    /// used. Local to this tab: the server only knows the live one.
+    parked: RefCell<BTreeMap<u8, i32>>,
+    /// Why the last tuning step was refused, and on which slot: shown under
+    /// that slot's digits until the next one.
+    tune_note: RefCell<Option<(u8, String)>>,
     /// Auto-decode monitors (headless), keyed by RX slot, mirrored from
     /// `SharedState.auto_monitors`. Presence of a slot = auto decode is on
     /// for that slot; the `Vec` carries the (mode, target-frequency) readout.
@@ -379,18 +479,22 @@ struct Shared {
     /// ambient level is tracked independently.
     vrx_floor_db: RefCell<BTreeMap<u8, f64>>,
     /// Decoded digital-mode rows (FT8 / FT4 / JS8), newest-first, capped
-    /// (see [`FT8_LOG_CAP`]). All modes share one buffer + one wire
+    /// (see [`DECODE_LOG_CAP`]). All modes share one buffer + one wire
     /// envelope; the mode of each row is read from its `vrx` snapshot.
     decode_log: RefCell<Vec<hl2_common::DecodeRow>>,
-    /// CW skimmers running, by slot, and the CW sub-band stretches each
-    /// covers (`SharedState.cw_skimmers`).
-    cw_skimmers: RefCell<BTreeMap<u8, Vec<hl2_common::CwRange>>>,
-    /// The latest CW spot snapshot per slot (`cwspots`), for the panadapter.
-    cw_spots: RefCell<BTreeMap<u8, Vec<hl2_common::CwSpot>>>,
-    /// The CW skimmer table: live and recently heard stations.
-    cw_heard: RefCell<Vec<CwHeard>>,
-    /// CW table slot filter (`None` = every slot).
-    cw_filter: RefCell<Option<u8>>,
+    /// Decode-log filters (`None` = every slot / every mode).
+    log_filter: RefCell<Option<u8>>,
+    log_mode: RefCell<Option<hl2_common::VrxMode>>,
+    /// Skimmers running, by slot, and the stretches of band each covers and
+    /// for what (`SharedState.skimmers`).
+    skimmers: RefCell<BTreeMap<u8, Vec<hl2_common::SkimRange>>>,
+    /// The latest spot snapshot per slot (`skimspots`), for the panadapter.
+    skim_spots: RefCell<BTreeMap<u8, Vec<hl2_common::SkimSpot>>>,
+    /// The skimmer table: live and recently heard stations.
+    skim_heard: RefCell<Vec<SkimHeard>>,
+    /// Skimmer table filters (`None` = every slot / every kind).
+    skim_filter: RefCell<Option<u8>>,
+    skim_kind: RefCell<Option<hl2_common::SkimKind>>,
     /// Global Web Audio master-vol slider (0..1). Not per-slot: only one
     /// slot's audio plays at a time (the unmuted one), so a single master
     /// gain covers all of them. See `Audio::set_gain`.
@@ -412,6 +516,8 @@ impl Shared {
             tuning: RefCell::new(std::collections::BTreeMap::new()),
             lna: RefCell::new(6),
             speed_hz: RefCell::new(hl2_common::SharedState::DEFAULT_SPEED_HZ),
+            rx_count: RefCell::new(0),
+            speeds_hz: RefCell::new(hl2_common::SharedState::new(0).speeds_hz),
             temperature_c: RefCell::new(None),
             adc_overload_events: RefCell::new(0),
             clip_base: RefCell::new(0),
@@ -441,15 +547,22 @@ impl Shared {
             vrx: RefCell::new(std::collections::BTreeMap::new()),
             other_vrx: RefCell::new(BTreeMap::new()),
             my_freq: RefCell::new(BTreeMap::new()),
+            tune_nco: RefCell::new(BTreeMap::new()),
+            live_vfo: RefCell::new(BTreeMap::new()),
+            parked: RefCell::new(BTreeMap::new()),
+            tune_note: RefCell::new(None),
             auto_monitors: RefCell::new(std::collections::BTreeMap::new()),
             vrx_cfg: RefCell::new(std::collections::BTreeMap::new()),
             vrx_levels: RefCell::new(std::collections::BTreeMap::new()),
             vrx_floor_db: RefCell::new(std::collections::BTreeMap::new()),
             decode_log: RefCell::new(Vec::new()),
-            cw_skimmers: RefCell::new(BTreeMap::new()),
-            cw_spots: RefCell::new(BTreeMap::new()),
-            cw_heard: RefCell::new(Vec::new()),
-            cw_filter: RefCell::new(None),
+            log_filter: RefCell::new(None),
+            log_mode: RefCell::new(None),
+            skimmers: RefCell::new(BTreeMap::new()),
+            skim_spots: RefCell::new(BTreeMap::new()),
+            skim_heard: RefCell::new(Vec::new()),
+            skim_filter: RefCell::new(None),
+            skim_kind: RefCell::new(None),
             vrx_play_gain: RefCell::new(0.8),
         })
     }
@@ -461,14 +574,14 @@ impl Shared {
     }
 
     fn on_text(sh: &Rc<Self>, json: &str) {
-        // One slot's CW skimmer snapshot: `{"cmd":"cwspots","data":{…}}`.
-        if json.contains("\"cmd\":\"cwspots\"") {
+        // One slot's skimmer snapshot: `{"cmd":"skimspots","data":{…}}`.
+        if json.contains("\"cmd\":\"skimspots\"") {
             #[derive(serde::Deserialize)]
             struct Envelope {
-                data: hl2_common::CwSpotBatch,
+                data: hl2_common::SkimSpotBatch,
             }
             if let Ok(env) = serde_json::from_str::<Envelope>(json) {
-                sh.on_cw_spots(env.data);
+                sh.on_skim_spots(env.data);
             }
             sh.notify();
             return;
@@ -486,12 +599,7 @@ impl Shared {
                 data: Vec<hl2_common::DecodeRow>,
             }
             if let Ok(env) = serde_json::from_str::<Envelope>(json) {
-                let mut log = sh.decode_log.borrow_mut();
-                log.extend(env.data);
-                if log.len() > FT8_LOG_CAP {
-                    let excess = log.len() - FT8_LOG_CAP;
-                    log.drain(..excess);
-                }
+                append_decodes(&mut sh.decode_log.borrow_mut(), env.data);
             }
             sh.notify();
             return;
@@ -563,12 +671,14 @@ impl Shared {
                     // Default start frequency: RX1 at 14.074 MHz. Server-side
                     // this registers the RX1 slot in the fanout
                     sh.my_freq.borrow_mut().insert(1, 14_074_000);
-                    Shared::send_tune_vrx(sh, 1, 14_074_000);
+                    Shared::send_tune(sh, 1, 14_074_000);
                 }
             }
 
             *sh.lna.borrow_mut() = resp.state.lna_gain_db;
             *sh.speed_hz.borrow_mut() = resp.state.speed_hz;
+            *sh.rx_count.borrow_mut() = resp.state.rx_count;
+            *sh.speeds_hz.borrow_mut() = resp.state.speeds_hz.clone();
             *sh.temperature_c.borrow_mut() = resp.state.temperature_c;
             let events = resp.state.adc_overload_events;
             if events < *sh.clip_base.borrow() {
@@ -579,6 +689,8 @@ impl Shared {
             *sh.oc_bits.borrow_mut() = resp.state.oc_bits;
             *sh.filter_bank.borrow_mut() = resp.state.filter_bank;
             *sh.active_band.borrow_mut() = resp.state.active_band;
+            // Needs the previous NCOs, so before they are overwritten.
+            sh.follow_parked(&resp.state);
             // Mirror the per-slot NCO map so the frequency heading can show
             // the currently selected source's tune (see `freq_for`).
             *sh.tuning.borrow_mut() = resp.state.tuning.clone();
@@ -607,6 +719,16 @@ impl Shared {
                 if let Some(slot) = next_source {
                     *sh.vrx_slot.borrow_mut() = slot;
                 }
+            }
+            // This connection may still be on a tab the radio doesn't have
+            // (it was on RX9 of a 12-receiver radio, say): go to RX1.
+            let tabs = sh.rx_tabs();
+            if *sh.vrx_slot.borrow() > tabs {
+                *sh.vrx_slot.borrow_mut() = 1;
+            }
+            if next_source.is_some_and(|slot| slot > tabs) {
+                *sh.spectrum_source.borrow_mut() = Some(1);
+                Shared::send_spectrum_source(sh, Some(1));
             }
             *sh.spectrum_center_hz.borrow_mut() = resp.state.spectrum_center_hz;
             *sh.spectrum_span_hz.borrow_mut() = resp.state.spectrum_span_hz;
@@ -653,7 +775,16 @@ impl Shared {
             // Mirror the per-slot auto-decode monitors (headless digital-mode
             // decoders the server is running against known band frequencies).
             *sh.auto_monitors.borrow_mut() = resp.state.auto_monitors.clone();
-            sh.set_cw_skimmers(resp.state.cw_skimmers.clone());
+            sh.set_skimmers(resp.state.skimmers.clone());
+            // Auto decode on → the control defaults to the VFO, unless the
+            // user already chose. Only ever set here, never unset: an NCO
+            // move briefly drops the slot's decoders from the state while
+            // the server rebuilds them.
+            for slot in 1..=sh.rx_tabs() {
+                if sh.auto_on(slot) {
+                    sh.tune_nco.borrow_mut().entry(slot).or_insert(false);
+                }
+            }
             // Reconcile the server's per-slot receiver set with what the
             // operator wants per the auto-lifecycle model (active tab spawned
             // + their mute; non-active unmuted kept alive; non-active muted
@@ -683,6 +814,10 @@ impl Shared {
         }
 
         if let Some(err) = &resp.error {
+            if resp.id == TUNE_VRX_ID || resp.id == TUNE_ID {
+                *sh.tune_note.borrow_mut() =
+                    sh.spectrum_source.borrow().map(|slot| (slot, err.clone()));
+            }
             let new = format!("error: {}", err);
             let changed = *sh.status.borrow() != new;
             *sh.status.borrow_mut() = new;
@@ -827,28 +962,32 @@ impl Shared {
         self.vrx.borrow_mut().clear();
         self.other_vrx.borrow_mut().clear();
         self.my_freq.borrow_mut().clear();
+        self.tune_nco.borrow_mut().clear();
+        self.live_vfo.borrow_mut().clear();
+        self.parked.borrow_mut().clear();
+        *self.tune_note.borrow_mut() = None;
         self.vrx_levels.borrow_mut().clear();
         self.vrx_floor_db.borrow_mut().clear();
         self.auto_monitors.borrow_mut().clear();
         self.history.borrow_mut().clear();
         self.latest.borrow_mut().clear();
         self.decode_log.borrow_mut().clear();
-        self.cw_skimmers.borrow_mut().clear();
-        self.cw_spots.borrow_mut().clear();
-        self.cw_heard.borrow_mut().clear();
+        self.skimmers.borrow_mut().clear();
+        self.skim_spots.borrow_mut().clear();
+        self.skim_heard.borrow_mut().clear();
         *self.clip_base.borrow_mut() = 0;
         *self.started_prev.borrow_mut() = false;
         *self.started_local.borrow_mut() = false;
         *self.auto_recenter.borrow_mut() = true;
     }
 
-    /// Apply one slot's CW spot snapshot: it replaces the slot's live set,
+    /// Apply one slot's spot snapshot: it replaces the slot's live set,
     /// and merges into the heard list (stations missing from it go un-live).
-    fn on_cw_spots(&self, batch: hl2_common::CwSpotBatch) {
+    fn on_skim_spots(&self, batch: hl2_common::SkimSpotBatch) {
         let now = now_ms();
         let slot = batch.slot;
         {
-            let mut heard = self.cw_heard.borrow_mut();
+            let mut heard = self.skim_heard.borrow_mut();
             for h in heard.iter_mut().filter(|h| h.spot.slot == slot) {
                 h.live = false;
             }
@@ -868,7 +1007,7 @@ impl Shared {
                         h.live = true;
                         h.spotted |= s.spottable;
                     }
-                    None => heard.push(CwHeard {
+                    None => heard.push(SkimHeard {
                         spot: s.clone(),
                         last_seen_ms: now,
                         live: true,
@@ -876,7 +1015,7 @@ impl Shared {
                     }),
                 }
             }
-            // One row per station: rows of this slot that now read the same
+            // One row per station and mode: rows of this slot that now read the same
             // call (a track's call changed to one another row already had)
             // collapse into the freshest — live first, then most recent.
             heard.sort_by(|a, b| {
@@ -884,10 +1023,10 @@ impl Shared {
                     .cmp(&a.live)
                     .then(b.last_seen_ms.total_cmp(&a.last_seen_ms))
             });
-            let mut calls: Vec<(u8, String)> = Vec::new();
+            let mut calls: Vec<(u8, hl2_common::SkimMode, String)> = Vec::new();
             heard.retain(|h| match &h.spot.callsign {
                 Some(c) => {
-                    let key = (h.spot.slot, c.clone());
+                    let key = (h.spot.slot, h.spot.mode, c.clone());
                     if calls.contains(&key) {
                         false
                     } else {
@@ -899,28 +1038,28 @@ impl Shared {
                 // while it is on the air.
                 None => h.live || h.spot.slot != slot,
             });
-            heard.retain(|h| now - h.last_seen_ms < CW_HEARD_TTL_MS);
-            if heard.len() > CW_HEARD_CAP {
+            heard.retain(|h| now - h.last_seen_ms < SKIM_HEARD_TTL_MS);
+            if heard.len() > SKIM_HEARD_CAP {
                 // Drop the stalest.
                 heard.sort_by(|a, b| b.last_seen_ms.total_cmp(&a.last_seen_ms));
-                heard.truncate(CW_HEARD_CAP);
+                heard.truncate(SKIM_HEARD_CAP);
             }
         }
-        self.cw_spots.borrow_mut().insert(slot, batch.spots);
+        self.skim_spots.borrow_mut().insert(slot, batch.spots);
     }
 
-    /// Mirror `SharedState.cw_skimmers`; a slot whose skimmer stopped loses
+    /// Mirror `SharedState.skimmers`; a slot whose skimmer stopped loses
     /// its live spots (its heard rows stay, dimmed, until they age out).
-    fn set_cw_skimmers(&self, sk: BTreeMap<u8, Vec<hl2_common::CwRange>>) {
-        self.cw_spots
+    fn set_skimmers(&self, sk: BTreeMap<u8, Vec<hl2_common::SkimRange>>) {
+        self.skim_spots
             .borrow_mut()
             .retain(|slot, _| sk.contains_key(slot));
-        for h in self.cw_heard.borrow_mut().iter_mut() {
+        for h in self.skim_heard.borrow_mut().iter_mut() {
             if !sk.contains_key(&h.spot.slot) {
                 h.live = false;
             }
         }
-        *self.cw_skimmers.borrow_mut() = sk;
+        *self.skimmers.borrow_mut() = sk;
     }
 
     /// Seed the per-slot receiver intent from what the server is running,
@@ -941,6 +1080,8 @@ impl Shared {
                 hl2_common::VrxMode::Wspr => VrxModeChoice::Wspr,
                 hl2_common::VrxMode::Fst4 => VrxModeChoice::Fst4,
                 hl2_common::VrxMode::Q65 => VrxModeChoice::Q65,
+                hl2_common::VrxMode::Jtty => VrxModeChoice::Jtty,
+                hl2_common::VrxMode::Vara => VrxModeChoice::Vara,
             };
             cfg.insert(
                 slot,
@@ -1108,9 +1249,8 @@ impl Shared {
     /// Send a `setvrx` command **for the currently-targeted slot**
     /// ([`Shared::vrx_slot`]), enabling / rebuilding that slot's virtual
     /// receiver with the panel's current editor values (`vrx_sideband` /
-    /// `vrx_bw_hz` / `vrx_gain_db`). Offset is fixed at 0 (one receiver per
-    /// slot, centred on the tune). NCO offset is part of the wire `VrxCfg`
-    /// but not exposed in the panel yet.
+    /// `vrx_bw_hz` / `vrx_gain_db`), at the live VFO's offset. The settings
+    /// are per slot: both VFOs use them.
     ///
     /// Server-side, a same-mode `setvrx` (change to BW / gain / offset) is
     /// applied **in-place** on the running receiver (no decode-thread
@@ -1141,9 +1281,9 @@ impl Shared {
 
     /// Enable / disable the auto-decoder on one RX slot (`autodecode { slot,
     /// enabled }`). While enabled, the server runs a headless FT8/JS8 decoder
-    /// for every known band frequency inside the slot's EP6 window and the
-    /// slot's NCO stepper is locked in the UI (the decoders are built against
-    /// that NCO; a stray `Tune` tears them down on the server).
+    /// for every known band frequency inside the slot's EP6 window. They pin
+    /// the slot's NCO (the server refuses a `tune` that would push one out),
+    /// so the frequency control defaults to the VFO while it is on.
     fn send_auto_decode(sh: &Rc<Self>, slot: u8, enabled: bool) {
         let msg = format!(
             r#"{{"id":11,"cmd":"autodecode","data":{{"slot":{slot},"enabled":{enabled}}}}}"#
@@ -1167,8 +1307,25 @@ impl Shared {
         }
     }
 
-    /// Number of RX slots the UI can drive (1..=4). Matched to the tab row.
-    const RX_SLOTS: usize = 4;
+    /// Receiver tabs to show: as many as the viewed radio has, or the stock
+    /// gateware's 4 while that is unknown.
+    fn rx_tabs(&self) -> u8 {
+        match *self.rx_count.borrow() {
+            0 => 4,
+            n => n,
+        }
+    }
+
+    /// The DDC rate the settings dialog shows: the configured one, or what
+    /// Start will use instead if this radio's gateware lacks it.
+    fn shown_speed_hz(&self) -> u32 {
+        let want = self.view_cfg().speed_hz;
+        let speeds = self.speeds_hz.borrow();
+        let under = speeds.iter().copied().filter(|&s| s <= want).max();
+        under
+            .or_else(|| speeds.iter().copied().min())
+            .unwrap_or(want)
+    }
 
     /// The user's desired config for `slot`, seeding it on first access.
     ///
@@ -1208,6 +1365,8 @@ impl Shared {
                 VrxModeChoice::Wspr => hl2_common::VrxMode::Wspr,
                 VrxModeChoice::Fst4 => hl2_common::VrxMode::Fst4,
                 VrxModeChoice::Q65 => hl2_common::VrxMode::Q65,
+                VrxModeChoice::Jtty => hl2_common::VrxMode::Jtty,
+                VrxModeChoice::Vara => hl2_common::VrxMode::Vara,
                 VrxModeChoice::Usb => hl2_common::VrxMode::Usb,
             },
             bw_hz: c.bw_hz,
@@ -1302,7 +1461,7 @@ impl Shared {
     /// stop, tab switch, tune, mode / BW / gain edit, mute toggle, or a fresh
     /// `SharedState` from the server.
     fn reconcile_vrx(&self) {
-        for slot in 1..=Self::RX_SLOTS as u8 {
+        for slot in 1..=self.rx_tabs() {
             let desired = self.desired_vrx(slot);
             // Read the actual server state for this slot *before* deciding,
             // so we don't hold a `Ref` across the command-sending below.
@@ -1330,38 +1489,63 @@ impl Shared {
         }
     }
 
-    /// The NCO (Hz) the frequency heading shows:
+    /// The frequency (Hz) the frequency control shows and steps:
     ///
-    /// * **EP6 slot**: the slot's NCO from the tuning map, or `0` when it
-    ///   hasn't been tuned yet. A `0` readout is meaningful and *active* —
-    ///   the stepper is greyed off (`.off`) only for EP4 or when the radio
-    ///   is stopped; for an untuned EP6 slot it renders `0.000.000` and
-    ///   the first digit-click sends `tune(slot, new_hz)` to activate it.
+    /// * **EP6 slot**: the slot's NCO, or the live VFO (NCO + offset),
+    ///   whichever the toggle selects (see [`Shared::nco_mode`]). An untuned
+    ///   slot shows its last frequency or `0`; the first digit-click tunes
+    ///   (and so activates) it.
     /// * **EP4** (raw wideband): no NCO exists, so `0` — the stepper
     ///   additionally gets the `ep4` flag from the caller, forcing the `.off`
     ///   class and a descriptive tooltip.
-    ///
-    /// With a shared NCO this is *our* listening frequency on the slot
-    /// (`my_freq`), falling back to the NCO when we haven't picked one.
     fn freq_for(&self) -> Option<u32> {
-        match *self.spectrum_source.borrow() {
-            Some(slot) => Some(
-                self.my_freq
-                    .borrow()
-                    .get(&slot)
-                    .copied()
-                    .unwrap_or_else(|| self.tuning.borrow().get(&slot).copied().unwrap_or(0)),
-            ),
-            None => Some(0),
-        }
+        let Some(slot) = *self.spectrum_source.borrow() else {
+            return Some(0);
+        };
+        Some(match self.nco(slot) {
+            Some(nco) if self.nco_mode(slot) => nco,
+            Some(nco) => add_offset(nco, self.my_offset(slot)),
+            None => self.my_freq.borrow().get(&slot).copied().unwrap_or(0),
+        })
     }
 
-    /// Our receiver's offset from the slot's (shared) NCO: where `my_freq`
+    /// The slot's NCO (Hz), `None` while untuned.
+    fn nco(&self, slot: u8) -> Option<u32> {
+        self.tuning.borrow().get(&slot).copied().filter(|n| *n != 0)
+    }
+
+    /// Whether the frequency control drives the NCO (else the live VFO). An
+    /// untuned slot has no window to move a VFO in, so there it always does.
+    fn nco_mode(&self, slot: u8) -> bool {
+        self.nco(slot).is_none() || self.tune_nco.borrow().get(&slot).copied().unwrap_or(true)
+    }
+
+    fn live_vfo(&self, slot: u8) -> Vfo {
+        self.live_vfo
+            .borrow()
+            .get(&slot)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Auto decode is running on `slot` (digital decoders or skimmers).
+    fn auto_on(&self, slot: u8) -> bool {
+        self.auto_monitors
+            .borrow()
+            .get(&slot)
+            .is_some_and(|v| !v.is_empty())
+            || self
+                .skimmers
+                .borrow()
+                .get(&slot)
+                .is_some_and(|v| !v.is_empty())
+    }
+
+    /// Our live VFO's offset from the slot's (shared) NCO: where `my_freq`
     /// sits in the window, else wherever the server has it, else centred.
     fn my_offset(&self, slot: u8) -> i32 {
-        let nco = self.tuning.borrow().get(&slot).copied().filter(|n| *n != 0);
         let half = (*self.speed_hz.borrow() / 2) as i64;
-        if let (Some(nco), Some(f)) = (nco, self.my_freq.borrow().get(&slot).copied()) {
+        if let (Some(nco), Some(f)) = (self.nco(slot), self.my_freq.borrow().get(&slot).copied()) {
             let off = f as i64 - nco as i64;
             if off.abs() < half {
                 return off as i32;
@@ -1374,11 +1558,103 @@ impl Shared {
             .unwrap_or(0)
     }
 
-    /// Put our receiver on `slot` at `freq_hz`; the server moves the shared
-    /// NCO only if every other receiver still fits (else it refuses).
+    /// The largest offset that keeps our receiver inside the slot's window
+    /// (the server applies the same rule).
+    fn max_offset(&self, slot: u8) -> i32 {
+        (*self.speed_hz.borrow() / 2) as i32 - self.cfg_for(slot).bw_hz as i32
+    }
+
+    /// Point the frequency control at the NCO (`None`) or at a VFO. Picking
+    /// the parked VFO also makes it live: our receiver moves to its offset
+    /// (in place, no rebuild).
+    fn select_tuning(sh: &Rc<Self>, slot: u8, vfo: Option<Vfo>) {
+        *sh.tune_note.borrow_mut() = None;
+        sh.tune_nco.borrow_mut().insert(slot, vfo.is_none());
+        if let (Some(vfo), Some(nco)) = (vfo, sh.nco(slot)) {
+            if vfo != sh.live_vfo(slot) {
+                let cur = sh.my_offset(slot);
+                let max = sh.max_offset(slot).max(0);
+                let next = sh
+                    .parked
+                    .borrow()
+                    .get(&slot)
+                    .map_or(cur, |o| (*o).clamp(-max, max));
+                sh.parked.borrow_mut().insert(slot, cur);
+                sh.live_vfo.borrow_mut().insert(slot, vfo);
+                if next != cur {
+                    Shared::tune_vfo(sh, slot, add_offset(nco, next));
+                }
+            }
+        }
+        sh.notify();
+    }
+
+    /// Move the live VFO to `freq_hz`; refused outside the slot's window.
+    fn tune_vfo(sh: &Rc<Self>, slot: u8, freq_hz: u32) {
+        if let Some(nco) = sh.nco(slot) {
+            let max = sh.max_offset(slot).max(0) as i64;
+            if (freq_hz as i64 - nco as i64).abs() > max {
+                *sh.tune_note.borrow_mut() = Some((
+                    slot,
+                    format!(
+                        "{} is outside the window; use NCO to move it",
+                        fmt_dots(freq_hz)
+                    ),
+                ));
+                return;
+            }
+        }
+        *sh.tune_note.borrow_mut() = None;
+        sh.my_freq.borrow_mut().insert(slot, freq_hz);
+        if *sh.started.borrow() {
+            Shared::send_tune_vrx(sh, slot, freq_hz);
+        }
+    }
+
+    /// Move the slot's NCO to `freq_hz`; the live VFO keeps its offset.
+    fn tune_nco(sh: &Rc<Self>, slot: u8, freq_hz: u32) {
+        *sh.tune_note.borrow_mut() = None;
+        let off = sh.my_offset(slot);
+        sh.my_freq
+            .borrow_mut()
+            .insert(slot, add_offset(freq_hz, off));
+        if *sh.started.borrow() {
+            // Shown at once; the server's reply is the truth (it may refuse).
+            sh.tuning.borrow_mut().insert(slot, freq_hz);
+            Shared::send_tune(sh, slot, freq_hz);
+        }
+    }
+
+    /// The server only knows the live VFO, so carry the parked ones along
+    /// when a new state moves an NCO (see [`parked_shift`]).
+    fn follow_parked(&self, st: &hl2_common::SharedState) {
+        for (slot, off) in self.parked.borrow_mut().iter_mut() {
+            let new_nco = st.tuning.get(slot).copied().filter(|n| *n != 0);
+            if let (Some(old), Some(new)) = (self.nco(*slot), new_nco) {
+                let new_off = st.vrx.get(slot).map(|v| v.offset_hz);
+                *off += parked_shift(old, new, self.my_offset(*slot), new_off);
+            }
+        }
+    }
+
+    /// Move the slot's NCO, i.e. its spectrum window. Our receiver keeps its
+    /// offset; the server refuses if it would strand another user's receiver
+    /// or an auto-decoder.
+    fn send_tune(sh: &Rc<Self>, slot: u8, freq_hz: u32) {
+        let msg = format!(
+            r#"{{"id":{TUNE_ID},"cmd":"tune","data":{{"slot":{slot},"freq_hz":{freq_hz}}}}}"#
+        );
+        if let Some(c) = sh.client.borrow().as_ref() {
+            let _ = c.send_text(&msg);
+        }
+    }
+
+    /// Put our receiver on `slot` at `freq_hz` by moving its offset; the NCO
+    /// stays put.
     fn send_tune_vrx(sh: &Rc<Self>, slot: u8, freq_hz: u32) {
-        let msg =
-            format!(r#"{{"id":4,"cmd":"tunevrx","data":{{"slot":{slot},"freq_hz":{freq_hz}}}}}"#);
+        let msg = format!(
+            r#"{{"id":{TUNE_VRX_ID},"cmd":"tunevrx","data":{{"slot":{slot},"freq_hz":{freq_hz}}}}}"#
+        );
         if let Some(c) = sh.client.borrow().as_ref() {
             let _ = c.send_text(&msg);
         }
@@ -1486,6 +1762,8 @@ fn vrx_cmd_msg(slot: u8, offset_hz: i32, mode: &str, bw_hz: u32, gain_db: f32) -
         "wspr" => hl2_common::VrxMode::Wspr,
         "fst4" => hl2_common::VrxMode::Fst4,
         "q65" => hl2_common::VrxMode::Q65,
+        "jtty" => hl2_common::VrxMode::Jtty,
+        "vara" => hl2_common::VrxMode::Vara,
         _ => hl2_common::VrxMode::Usb,
     };
     let cfg = hl2_common::VrxCfg {
@@ -1500,6 +1778,41 @@ fn vrx_cmd_msg(slot: u8, offset_hz: i32, mode: &str, bw_hz: u32, gain_db: f32) -
 
 fn is_current(sh: &Shared, my_id: u64) -> bool {
     sh.client.borrow().as_ref().map(|c| c.id()) == Some(my_id)
+}
+
+/// Request ids of the tuning commands, so a refusal can be shown next to the
+/// frequency control.
+const TUNE_VRX_ID: u64 = 4;
+const TUNE_ID: u64 = 17;
+
+fn add_offset(nco: u32, off: i32) -> u32 {
+    nco.saturating_add_signed(off)
+}
+
+/// How far a parked VFO's offset moves when the slot's NCO goes from
+/// `old_nco` to `new_nco`, judged by what the server did to our live
+/// receiver's offset (`old_off` → `new_off`, `None` = no receiver there):
+///
+/// * the offset absorbed the move → someone else moved the NCO and our
+///   receiver kept its frequency, so the parked VFO keeps its too;
+/// * the offset stayed → our own NCO tune (or a refused one being rolled
+///   back): both VFOs ride along with the NCO.
+fn parked_shift(old_nco: u32, new_nco: u32, old_off: i32, new_off: Option<i32>) -> i32 {
+    let d = new_nco as i64 - old_nco as i64;
+    let absorbed = new_off.is_none_or(|o| o as i64 - old_off as i64 == -d);
+    // Past the i32 range the parked VFO is far outside any window anyway.
+    if absorbed {
+        i32::try_from(-d).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+/// `14_074_000` → `"14.074.000"`, grouped like the digit stepper.
+fn fmt_dots(hz: u32) -> String {
+    let s = fmt_freq(hz);
+    let cut = s.len() - 6;
+    format!("{}.{}.{}", &s[..cut], &s[cut..cut + 3], &s[cut + 3..])
 }
 
 /// The display string for the frequency heading: fixed 8-digit decimal Hz,
@@ -1553,7 +1866,7 @@ fn freq_stepper(sh: Rc<Shared>, freq: Option<u32>, started: bool, ep4: bool) -> 
         return html! { <div class="fstep off"><span class="fstep-dot">{"— . — — — . — — —"}</span></div> };
     };
     let str_freq = fmt_freq(hz);
-    // The NCO is shared and the server arbitrates (a tune that would push
+    // The NCO is shared and the server arbitrates (a `tune` that would push
     // another user's receiver or an auto-decode target out of the window is
     // refused), so the stepper is never locked client-side.
     let enabled = started && !ep4;
@@ -1589,17 +1902,110 @@ fn freq_stepper(sh: Rc<Shared>, freq: Option<u32>, started: bool, ep4: bool) -> 
 }
 
 fn step_and_send(sh: &Rc<Shared>, f: impl Fn(u32) -> u32) {
-    let cur = sh.freq_for().unwrap_or(14_000_000);
-    let next = f(cur);
-    let slot = match *sh.spectrum_source.borrow() {
-        Some(s) => s,
-        None => *sh.tuning.borrow().keys().next().unwrap_or(&1),
+    let Some(slot) = *sh.spectrum_source.borrow() else {
+        return; // EP4: nothing to tune (the stepper is disabled there)
     };
-    sh.my_freq.borrow_mut().insert(slot, next);
-    if *sh.started.borrow() {
-        Shared::send_tune_vrx(sh, slot, next);
+    let next = f(sh.freq_for().unwrap_or(0));
+    if sh.nco_mode(slot) {
+        Shared::tune_nco(sh, slot, next);
+    } else {
+        Shared::tune_vfo(sh, slot, next);
     }
     sh.notify();
+}
+
+/// `[ NCO | VFO A | VFO B ]`: what the frequency control drives. The dot marks
+/// the VFO we hear, which matters while NCO is selected.
+fn vfo_toggle(sh: &Rc<Shared>, slot: Option<u8>, started: bool) -> Html {
+    let tuned = slot.is_some_and(|s| sh.nco(s).is_some());
+    let nco_mode = slot.is_none_or(|s| sh.nco_mode(s));
+    let live = slot.map_or(Vfo::A, |s| sh.live_vfo(s));
+    let button = |vfo: Option<Vfo>| {
+        let on = match vfo {
+            None => nco_mode,
+            Some(v) => !nco_mode && v == live,
+        };
+        let is_live = vfo == Some(live);
+        // A VFO lives inside the NCO's window: the slot must be tuned.
+        let disabled = !started || slot.is_none() || (vfo.is_some() && !tuned);
+        let title = match vfo {
+            None => "Digits tune the NCO: moves the spectrum window, and your receiver with it"
+                .to_string(),
+            Some(v) if v == live => format!(
+                "Digits tune {} inside the window; the spectrum stays put (you hear this VFO)",
+                v.label()
+            ),
+            Some(v) => format!(
+                "Listen on {} and tune it inside the window; the spectrum stays put",
+                v.label()
+            ),
+        };
+        let sh = sh.clone();
+        let onclick = Callback::from(move |_: MouseEvent| {
+            if let Some(slot) = slot {
+                Shared::select_tuning(&sh, slot, vfo);
+            }
+        });
+        html! {
+            <button type="button" class={classes!("vfo-btn", on.then_some("on"), is_live.then_some("live"))}
+                {title} {disabled} aria-pressed={on.to_string()} {onclick}>
+                {vfo.map_or("NCO", Vfo::label)}
+            </button>
+        }
+    };
+    html! {
+        <div class="vfo-toggle" role="group" aria-label="Frequency control tunes">
+            {button(None)}
+            {button(Some(Vfo::A))}
+            {button(Some(Vfo::B))}
+        </div>
+    }
+}
+
+/// The line under the digits: the half of (NCO, VFO) they are *not* showing,
+/// our offset, and why the last step was refused, if it was.
+fn vfo_info(sh: &Rc<Shared>, slot: Option<u8>, started: bool) -> Html {
+    let tuned = slot.and_then(|s| sh.nco(s).map(|n| (s, n)));
+    let Some((slot, nco)) = tuned.filter(|_| started) else {
+        return html! { <div class="vfo-info">{"\u{a0}"}</div> };
+    };
+    let off = sh.my_offset(slot);
+    let other = if sh.nco_mode(slot) {
+        format!(
+            "{} {}",
+            sh.live_vfo(slot).label(),
+            fmt_dots(add_offset(nco, off))
+        )
+    } else {
+        format!("NCO {}", fmt_dots(nco))
+    };
+    let zero = {
+        let sh = sh.clone();
+        Callback::from(move |_: MouseEvent| {
+            if let Some(nco) = sh.nco(slot) {
+                Shared::tune_vfo(&sh, slot, nco);
+            }
+            sh.notify();
+        })
+    };
+    html! {
+        <div class="vfo-info">
+            <span>{other}</span>
+            <span>{format!("offset {:+.3} kHz", off as f64 / 1000.0)}</span>
+            {if off != 0 {
+                html! {
+                    <button type="button" class="vfo-zero" onclick={zero}
+                        title="Zero the offset: put this VFO back on the NCO">{"zero"}</button>
+                }
+            } else {
+                Html::default()
+            }}
+            {match sh.tune_note.borrow().as_ref() {
+                Some((s, n)) if *s == slot => html! { <span class="vfo-note" role="status">{n.clone()}</span> },
+                _ => Html::default(),
+            }}
+        </div>
+    }
 }
 
 /// One J16 pin of the filter table as a compact toggle chip (same look as
@@ -1745,10 +2151,19 @@ fn radio_settings(sh: Rc<Shared>, speed_sel: NodeRef, dialog_ref: NodeRef) -> Ht
                                     Shared::edit_cfg(&sh_speed, |c| c.speed_hz = v);
                                 }
                             })}>
-                            <option value="48000">{"48 kHz"}</option>
-                            <option value="96000">{"96 kHz"}</option>
-                            <option value="192000">{"192 kHz"}</option>
-                            <option value="384000">{"384 kHz"}</option>
+                            {for [48_000u32, 96_000, 192_000, 384_000].iter().map(|hz| {
+                                let has = sh.speeds_hz.borrow().contains(hz);
+                                let khz = hz / 1000;
+                                html! {
+                                    <option value={hz.to_string()} disabled={!has}>
+                                        {if has {
+                                            format!("{khz} kHz")
+                                        } else {
+                                            format!("{khz} kHz (not in this gateware)")
+                                        }}
+                                    </option>
+                                }
+                            })}
                         </select>
                     </div>
                 </section>
@@ -1959,15 +2374,17 @@ fn draw_all(sh: &Shared) {
     // AM amber — a symmetric band about the tune.) On EP4 there is no DDC'd
     // baseband to place them against, so no overlays.
     let shown = *sh.spectrum_source.borrow();
-    let vrx_bands: Vec<(i32, String, u32)> = match (folded, shown) {
-        (false, Some(slot)) => sh
-            .vrx
-            .borrow()
-            .get(&slot)
-            .map(|v| vec![(v.offset_hz, vrx_mode_str_sideband(v), v.bw_hz)])
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    };
+    let vrx_band: Option<(i32, String, u32, &str)> = shown.and_then(|slot| {
+        let vrx = sh.vrx.borrow();
+        let v = vrx.get(&slot)?;
+        let label = sh.live_vfo(slot).letter();
+        Some((v.offset_hz, vrx_mode_str_sideband(v), v.bw_hz, label))
+    });
+    // The parked VFO, with the same mode / BW as the live one.
+    let parked_band: Option<(i32, &str)> = shown.and_then(|slot| {
+        let off = sh.parked.borrow().get(&slot).copied()?;
+        Some((off, sh.live_vfo(slot).other().letter()))
+    });
     // Other users' receivers on the displayed slot, drawn dimmed.
     let other_bands: Vec<(i32, String, u32)> = match (folded, shown) {
         (false, Some(slot)) => sh
@@ -2002,18 +2419,18 @@ fn draw_all(sh: &Shared) {
         .unwrap_or_default()
     };
 
-    // CW skimmer: coverage of the displayed slot, and a label per spot. On
+    // Skimmers: coverage of the displayed slot, and a label per spot. On
     // the folded EP4 view (absolute 0…span) every slot's spots are shown.
-    let cw_cover: Vec<hl2_common::CwRange> = shown
-        .and_then(|slot| sh.cw_skimmers.borrow().get(&slot).cloned())
+    let skim_cover: Vec<hl2_common::SkimRange> = shown
+        .and_then(|slot| sh.skimmers.borrow().get(&slot).cloned())
         .unwrap_or_default();
-    let cw_labels: Vec<canvas::CwLabel> = sh
-        .cw_spots
+    let skim_labels: Vec<canvas::SkimLabel> = sh
+        .skim_spots
         .borrow()
         .iter()
         .filter(|(slot, _)| folded || Some(**slot) == shown)
         .flat_map(|(_, v)| v.iter())
-        .map(|s| canvas::CwLabel {
+        .map(|s| canvas::SkimLabel {
             freq_hz: s.freq_hz,
             text: s.callsign.clone().unwrap_or_else(|| {
                 // No call yet: the last few characters it read.
@@ -2021,6 +2438,7 @@ fn draw_all(sh: &Shared) {
                 t[t.len().saturating_sub(8)..].iter().collect()
             }),
             active: s.active,
+            kind: s.mode.kind(),
         })
         .collect();
 
@@ -2029,23 +2447,36 @@ fn draw_all(sh: &Shared) {
         canvas::draw_panadapter(
             &pan, &mags, floor, ceil, w as usize, 250, center_hz, span_hz, folded,
         );
-        if !cw_cover.is_empty() {
-            canvas::draw_cw_coverage(&pan, &cw_cover, w as usize, 250, center_hz, span_hz);
+        if !skim_cover.is_empty() {
+            canvas::draw_skim_coverage(&pan, &skim_cover, w as usize, 250, center_hz, span_hz);
         }
         for (offset, sb, bw) in &other_bands {
             canvas::draw_other_passband(
                 &pan, sb, *bw, w as usize, 250, center_hz, span_hz, *offset,
             );
         }
-        for (offset, sb, bw) in &vrx_bands {
-            canvas::draw_vrx_passband(&pan, sb, *bw, w as usize, 250, center_hz, span_hz, *offset);
+        if let Some((offset, sb, bw, label)) = &vrx_band {
+            if let Some((off, label)) = parked_band.filter(|(o, _)| o != offset) {
+                canvas::draw_parked_passband(
+                    &pan, sb, *bw, w as usize, 250, center_hz, span_hz, off, label,
+                );
+            }
+            canvas::draw_vrx_passband(
+                &pan, sb, *bw, w as usize, 250, center_hz, span_hz, *offset, label,
+            );
         }
         if !auto_bands.is_empty() {
             canvas::draw_auto_passbands(&pan, &auto_bands, w as usize, 250, center_hz, span_hz);
         }
-        if !cw_labels.is_empty() {
-            canvas::draw_cw_spots(
-                &pan, &cw_labels, w as usize, 250, center_hz, span_hz, folded,
+        if !skim_labels.is_empty() {
+            canvas::draw_skim_spots(
+                &pan,
+                &skim_labels,
+                w as usize,
+                250,
+                center_hz,
+                span_hz,
+                folded,
             );
         }
     }
@@ -2058,8 +2489,15 @@ fn draw_all(sh: &Shared) {
         for (offset, sb, bw) in &other_bands {
             canvas::draw_other_passband(&wf, sb, *bw, w as usize, 256, center_hz, span_hz, *offset);
         }
-        for (offset, sb, bw) in &vrx_bands {
-            canvas::draw_vrx_passband(&wf, sb, *bw, w as usize, 256, center_hz, span_hz, *offset);
+        if let Some((offset, sb, bw, label)) = &vrx_band {
+            if let Some((off, label)) = parked_band.filter(|(o, _)| o != offset) {
+                canvas::draw_parked_passband(
+                    &wf, sb, *bw, w as usize, 256, center_hz, span_hz, off, label,
+                );
+            }
+            canvas::draw_vrx_passband(
+                &wf, sb, *bw, w as usize, 256, center_hz, span_hz, *offset, label,
+            );
         }
         if !auto_bands.is_empty() {
             canvas::draw_auto_passbands(&wf, &auto_bands, w as usize, 256, center_hz, span_hz);
@@ -2088,11 +2526,43 @@ fn vrx_mode_label(m: &hl2_common::VrxMode) -> String {
         hl2_common::VrxMode::Wspr => "WSPR".to_string(),
         hl2_common::VrxMode::Fst4 => "FST4".to_string(),
         hl2_common::VrxMode::Q65 => "Q65".to_string(),
+        hl2_common::VrxMode::Jtty => "JTTY".to_string(),
+        hl2_common::VrxMode::Vara => "VARA".to_string(),
         hl2_common::VrxMode::Am => "AM".to_string(),
         hl2_common::VrxMode::Fm => "FM".to_string(),
         hl2_common::VrxMode::FmNarrow => "NFM".to_string(),
         hl2_common::VrxMode::Usb => "USB".to_string(),
         hl2_common::VrxMode::Lsb => "LSB".to_string(),
+    }
+}
+
+/// `(slot, "RXn")` filter options.
+fn rx_options(slots: &[u8]) -> Vec<(u8, String)> {
+    slots.iter().map(|n| (*n, format!("RX{n}"))).collect()
+}
+
+/// A filter dropdown for the decode log and skimmer headers: `all` (= `None`)
+/// followed by `options`.
+fn log_filter_select<T: Copy + PartialEq + 'static>(
+    all: &'static str,
+    options: Vec<(T, String)>,
+    current: Option<T>,
+    on_pick: Callback<Option<T>>,
+) -> Html {
+    let values: Vec<T> = options.iter().map(|(v, _)| *v).collect();
+    let onchange = Callback::from(move |e: web_sys::Event| {
+        if let Some(sel) = e.target_dyn_into::<web_sys::HtmlSelectElement>() {
+            let i = sel.value().parse::<usize>().ok();
+            on_pick.emit(i.and_then(|i| values.get(i).copied()));
+        }
+    });
+    html! {
+        <select class="log-filter" title={all} {onchange}>
+            <option value="" selected={current.is_none()}>{all}</option>
+            {for options.iter().enumerate().map(|(i, (v, label))| html! {
+                <option key={label.clone()} value={i.to_string()} selected={current == Some(*v)}>{label}</option>
+            })}
+        </select>
     }
 }
 
@@ -2125,7 +2595,7 @@ pub fn app() -> Html {
         let mode_sel = mode_sel.clone();
         let sh = sh.clone();
         use_effect(move || {
-            sync_select(&speed_sel, &sh.view_cfg().speed_hz.to_string());
+            sync_select(&speed_sel, &sh.shown_speed_hz().to_string());
             let slot = *sh.vrx_slot.borrow();
             sync_select(&mode_sel, sh.cfg_for(slot).mode.as_str());
         });
@@ -2200,24 +2670,14 @@ pub fn app() -> Html {
         *sh.ceil.borrow()
     };
 
-    // Auto decode (headless digital + CW decoders on the *displayed* slot):
+    // Auto decode (headless digital decoders + skimmers on the *displayed* slot):
     // on/off state + compact mode-only readout with per-mode frequency tooltips.
     let auto_slot: Option<u8> = *sh.spectrum_source.borrow();
-    let auto_on: bool = auto_slot.is_some_and(|s| {
-        sh.auto_monitors
-            .borrow()
-            .get(&s)
-            .is_some_and(|v| !v.is_empty())
-            || sh
-                .cw_skimmers
-                .borrow()
-                .get(&s)
-                .is_some_and(|v| !v.is_empty())
-    });
+    let auto_on: bool = auto_slot.is_some_and(|s| sh.auto_on(s));
     let empty = yew::virtual_dom::VNode::VList(std::rc::Rc::new(yew::virtual_dom::VList::new()));
     let auto_row: Html = if let Some(slot) = auto_slot {
         // Group active monitors by mode so the bar shows compact mode names
-        // (e.g. `FT8 · JS8 · FT4 · WSPR · CW`) with hover tooltips listing the
+        // (e.g. `FT8 · JS8 · FT4 · WSPR · CW · RTTY`) with hover tooltips listing the
         // exact frequency/range(s) for each mode.
         let mut mode_chips: Vec<(&'static str, Vec<String>)> = Vec::new();
         if let Some(v) = sh.auto_monitors.borrow().get(&slot) {
@@ -2229,6 +2689,8 @@ pub fn app() -> Html {
                     hl2_common::VrxMode::Wspr => "WSPR",
                     hl2_common::VrxMode::Fst4 => "FST4",
                     hl2_common::VrxMode::Q65 => "Q65",
+                    hl2_common::VrxMode::Jtty => "JTTY",
+                    hl2_common::VrxMode::Vara => "VARA",
                     _ => "MODE",
                 };
                 let freq = format!("{} MHz", fmt_freq(m.freq_hz));
@@ -2239,10 +2701,11 @@ pub fn app() -> Html {
                 }
             }
         }
-        if let Some(ranges) = sh.cw_skimmers.borrow().get(&slot) {
-            if !ranges.is_empty() {
+        if let Some(ranges) = sh.skimmers.borrow().get(&slot) {
+            for kind in hl2_common::SkimKind::ALL {
                 let freqs: Vec<String> = ranges
                     .iter()
+                    .filter(|r| r.kind == kind)
                     .map(|r| {
                         format!(
                             "{:.3}–{:.3} MHz",
@@ -2251,7 +2714,9 @@ pub fn app() -> Html {
                         )
                     })
                     .collect();
-                mode_chips.push(("CW", freqs));
+                if !freqs.is_empty() {
+                    mode_chips.push((kind.label(), freqs));
+                }
             }
         }
         let chip_count = mode_chips.len();
@@ -2261,12 +2726,22 @@ pub fn app() -> Html {
                 <input
                     type="checkbox"
                     checked={auto_on}
-                    title={"Run headless digital & CW decoders on every known band frequency in this slot's window; locks the NCO while on. Hover a mode name for its frequency."}
+                    title={"Run headless digital decoders on every known band frequency in this slot's window, and skim it for CW, RTTY and PSK. They pin the NCO, so the frequency control switches to the VFO while on. Hover a mode name for its frequency."}
                     onchange={Callback::from(move |e: web_sys::Event| {
                         if let Some(dom) = e.target() {
                             if let Ok(cx) = dom.dyn_into::<HtmlInputElement>() {
                                 let on = cx.checked();
                                 if *sh_ad.started.borrow() {
+                                    // Off → back to the NCO. On → forget an
+                                    // earlier NCO choice, so the control
+                                    // switches to the VFO once the server
+                                    // reports decoders running.
+                                    *sh_ad.tune_note.borrow_mut() = None;
+                                    if !on {
+                                        sh_ad.tune_nco.borrow_mut().insert(slot, true);
+                                    } else if sh_ad.nco_mode(slot) {
+                                        sh_ad.tune_nco.borrow_mut().remove(&slot);
+                                    }
                                     Shared::send_auto_decode(&sh_ad, slot, on);
                                 }
                             }
@@ -2330,6 +2805,8 @@ pub fn app() -> Html {
                 | hl2_common::VrxMode::Wspr
                 | hl2_common::VrxMode::Fst4
                 | hl2_common::VrxMode::Q65
+                | hl2_common::VrxMode::Jtty
+                | hl2_common::VrxMode::Vara
         )
     };
     let digital_on: bool = sh13.vrx.borrow().values().any(|v| is_digital(v.mode))
@@ -2342,7 +2819,20 @@ pub fn app() -> Html {
     let vrx_bw_cur: u32 = sh15.cfg_for(vrx_slot).bw_hz;
     let vrx_gain_cur: f32 = sh16.cfg_for(vrx_slot).gain_db;
     let vrx_play_gain_cur: f32 = *sh17.vrx_play_gain.borrow();
-    let decode_log: Vec<hl2_common::DecodeRow> = sh17.decode_log.borrow().clone();
+    let log_filter = *sh17.log_filter.borrow();
+    let log_mode = *sh17.log_mode.borrow();
+    let log_empty = sh17.decode_log.borrow().is_empty();
+    // The rows that pass the filters, latest activity first.
+    let decode_log: Vec<hl2_common::DecodeRow> = {
+        let log = sh17.decode_log.borrow();
+        log.iter()
+            .rev()
+            .filter(|r| log_filter.is_none_or(|f| r.vrx.slot == f))
+            .filter(|r| log_mode.is_none_or(|m| r.vrx.mode == m))
+            .take(DECODE_LOG_CAP)
+            .cloned()
+            .collect()
+    };
 
     // S-meter / SWR gauge value for the targeted slot. The live level is
     // from `vrx_levels[slot]` (dB FS, pre-AGC); the noise floor is the
@@ -2385,12 +2875,52 @@ pub fn app() -> Html {
                 }
             })
             .collect();
+        // Every slot decoding now or with rows left, plus the one filtered on.
+        let mut log_slots: Vec<u8> = sh17
+            .decode_log
+            .borrow()
+            .iter()
+            .map(|r| r.vrx.slot)
+            .chain(
+                sh17.vrx
+                    .borrow()
+                    .iter()
+                    .filter(|(_, v)| is_digital(v.mode))
+                    .map(|(slot, _)| *slot),
+            )
+            .chain(sh17.auto_monitors.borrow().keys().copied())
+            .chain(log_filter)
+            .collect();
+        log_slots.sort_unstable();
+        log_slots.dedup();
+        let sh_f = sh.clone();
+        let on_filter = Callback::from(move |f| {
+            *sh_f.log_filter.borrow_mut() = f;
+            sh_f.notify();
+        });
+        let sh_m = sh.clone();
+        let on_mode = Callback::from(move |m| {
+            *sh_m.log_mode.borrow_mut() = m;
+            sh_m.notify();
+        });
         html! {
             <div class="ft8-log">
-                <h4>{"Decode Log"}</h4>
+                <h4>
+                    {"Decode Log"}
+                    {log_filter_select("All RX", rx_options(&log_slots), log_filter, on_filter)}
+                    {log_filter_select(
+                        "All modes",
+                        LOG_MODES.iter().map(|m| (*m, vrx_mode_label(m))).collect(),
+                        log_mode,
+                        on_mode,
+                    )}
+                </h4>
+                <div class="log-scroll">
                 {if decode_log.is_empty() {
                     html! {
-                        <p class="muted">{"Waiting for a decoded message…"}</p>
+                        <p class="muted">
+                            {if log_empty { "Waiting for a decoded message…" } else { "No decodes match the filter." }}
+                        </p>
                     }
                 } else {
                     html! {
@@ -2412,33 +2942,36 @@ pub fn app() -> Html {
                         </table>
                     }
                 }}
+                </div>
             </div>
         }
     } else {
         Html::default()
     };
 
-    // CW skimmer table: shown while any slot is skimming, or while recently
+    // Skimmer table: shown while any slot is skimming, or while recently
     // heard stations are still listed. Live rows first, each group sorted by
     // slot then frequency.
-    let cw_filter = *sh17.cw_filter.borrow();
-    let cw_slots: Vec<u8> = sh17.cw_skimmers.borrow().keys().copied().collect();
-    let cw_rows: Vec<CwHeard> = {
-        let mut v: Vec<CwHeard> = sh17
-            .cw_heard
+    let skim_filter = *sh17.skim_filter.borrow();
+    let skim_kind = *sh17.skim_kind.borrow();
+    let skim_slots: Vec<u8> = sh17.skimmers.borrow().keys().copied().collect();
+    let skim_rows: Vec<SkimHeard> = {
+        let mut v: Vec<SkimHeard> = sh17
+            .skim_heard
             .borrow()
             .iter()
-            .filter(|h| cw_filter.is_none_or(|f| h.spot.slot == f))
+            .filter(|h| skim_filter.is_none_or(|f| h.spot.slot == f))
+            .filter(|h| skim_kind.is_none_or(|k| h.spot.mode.kind() == k))
             .cloned()
             .collect();
         // Stations on the air now first, then the finished ones.
         v.sort_by_key(|h| (!h.live, h.spot.slot, h.spot.freq_hz));
         v
     };
-    let cw_any = !cw_slots.is_empty() || !sh17.cw_heard.borrow().is_empty();
-    let cw_html: Html = if cw_any {
+    let skim_any = !skim_slots.is_empty() || !sh17.skim_heard.borrow().is_empty();
+    let skim_html: Html = if skim_any {
         let now = now_ms();
-        let rows: Html = cw_rows
+        let rows: Html = skim_rows
             .iter()
             .map(|h| {
                 let s = &h.spot;
@@ -2449,61 +2982,66 @@ pub fn app() -> Html {
                     if secs < 60 { format!("{secs}s") } else { format!("{}m", secs / 60) }
                 };
                 let class = match (h.live, s.active) {
-                    (true, true) => "cw-row cw-keying",
-                    (true, false) => "cw-row",
-                    _ => "cw-row cw-gone",
+                    (true, true) => "skim-row skim-keying",
+                    (true, false) => "skim-row",
+                    _ => "skim-row skim-gone",
                 };
                 html! {
                     <tr class={class}>
                         <td class="ft8-rx">{format!("RX{}", s.slot)}</td>
                         <td>{format!("{:.2}", s.freq_hz as f64 / 1000.0)}</td>
-                        <td class="cw-call">{s.callsign.clone().unwrap_or_default()}</td>
-                        <td class={if h.spotted { "cw-conf cw-spotted" } else { "cw-conf" }}
+                        <td class={skim_kind_class(s.mode.kind())}>{s.mode.label()}</td>
+                        <td class="skim-call">{s.callsign.clone().unwrap_or_default()}</td>
+                        <td class={if h.spotted { "skim-conf skim-spotted" } else { "skim-conf" }}
                             title={if h.spotted { "Confident enough to spot" } else { "Not yet confident enough to spot" }}>
                             {if s.callsign.is_some() { s.confidence.to_string() } else { String::new() }}
                         </td>
-                        <td>{s.wpm.to_string()}</td>
+                        <td>{if s.wpm > 0 { s.wpm.to_string() } else { String::new() }}</td>
                         <td>{s.snr_db.to_string()}</td>
                         <td>{age}</td>
-                        <td class="ft8-text cw-text" title={s.text.clone()}><span>{s.text.as_str()}</span></td>
+                        <td class="ft8-text skim-text" title={s.text.clone()}><span>{s.text.as_str()}</span></td>
                     </tr>
                 }
             })
             .collect();
         let sh_f = sh.clone();
-        let on_filter = Callback::from(move |e: web_sys::Event| {
-            if let Some(sel) = e.target_dyn_into::<web_sys::HtmlSelectElement>() {
-                *sh_f.cw_filter.borrow_mut() = sel.value().parse::<u8>().ok();
-                sh_f.notify();
-            }
+        let on_filter = Callback::from(move |f| {
+            *sh_f.skim_filter.borrow_mut() = f;
+            sh_f.notify();
         });
-        let mut filter_slots: Vec<u8> = cw_slots.clone();
-        for h in sh17.cw_heard.borrow().iter() {
-            if !filter_slots.contains(&h.spot.slot) {
-                filter_slots.push(h.spot.slot);
-            }
-        }
+        let sh_k = sh.clone();
+        let on_kind = Callback::from(move |k| {
+            *sh_k.skim_kind.borrow_mut() = k;
+            sh_k.notify();
+        });
+        let mut filter_slots: Vec<u8> = skim_slots.clone();
+        filter_slots.extend(sh17.skim_heard.borrow().iter().map(|h| h.spot.slot));
+        filter_slots.extend(skim_filter);
         filter_slots.sort_unstable();
+        filter_slots.dedup();
         html! {
-            <div class="ft8-log cw-log">
+            <div class="ft8-log skim-log">
                 <h4>
-                    {"CW Skimmer"}
-                    <select class="cw-filter" onchange={on_filter}>
-                        <option value="" selected={cw_filter.is_none()}>{"All RX"}</option>
-                        {for filter_slots.iter().map(|&n| html! {
-                            <option value={n.to_string()} selected={cw_filter == Some(n)}>{format!("RX{n}")}</option>
-                        })}
-                    </select>
+                    {"Skimmer"}
+                    {log_filter_select("All RX", rx_options(&filter_slots), skim_filter, on_filter)}
+                    {log_filter_select(
+                        "All modes",
+                        hl2_common::SkimKind::ALL.iter().map(|k| (*k, k.label().to_string())).collect(),
+                        skim_kind,
+                        on_kind,
+                    )}
                 </h4>
-                {if cw_rows.is_empty() {
-                    html! { <p class="muted">{"Listening for CW…"}</p> }
+                <div class="log-scroll">
+                {if skim_rows.is_empty() {
+                    html! { <p class="muted">{"Listening…"}</p> }
                 } else {
                     html! {
-                        <table class="ft8-table cw-table">
+                        <table class="ft8-table skim-table">
                             <thead>
                                 <tr>
                                     <th>{"Rx"}</th>
                                     <th>{"Freq (kHz)"}</th>
+                                    <th>{"Mode"}</th>
                                     <th>{"Call"}</th>
                                     <th title="Callsign confidence, 0–100; ✓ = confident enough to spot">{"Conf"}</th>
                                     <th>{"WPM"}</th>
@@ -2516,6 +3054,7 @@ pub fn app() -> Html {
                         </table>
                     }
                 }}
+                </div>
             </div>
         }
     } else {
@@ -2609,7 +3148,7 @@ pub fn app() -> Html {
                 </div>
 
                 <ul class="nav nav-tabs">
-                      {(1..=4u8).map(|n| {
+                      {(1..=sh.rx_tabs()).map(|n| {
                           let active = *sh21.spectrum_source.borrow() == Some(n);
                           let shc = sh.clone();
                           html! {
@@ -2684,13 +3223,17 @@ pub fn app() -> Html {
 
                   <div class="controls-grid">
                       <div class="col-left">
-                           {freq_stepper(sh.clone(), freq, started, sh.spectrum_source.borrow().is_none())}
+                           <div class="tune-row">
+                               {freq_stepper(sh.clone(), freq, started, auto_slot.is_none())}
+                               {vfo_toggle(&sh, auto_slot, started)}
+                           </div>
+                           {vfo_info(&sh, auto_slot, started)}
                       </div>
 
                            // EP4 has no virtual receiver / audio, so the
                            // mode / BW / gain / volume controls don't apply and
                            // are disabled for this tab (they still work on the
-                           // RX1–4 tabs).
+                           // RX tabs).
                            <div class={if ep4_active { "cfg-row cfg-disabled" } else { "cfg-row" }}>
                       <div class="cfg-block">
                           <select
@@ -2740,6 +3283,8 @@ pub fn app() -> Html {
                               <option value="wspr">{"WSPR"}</option>
                               <option value="fst4">{"FST4"}</option>
                               <option value="q65">{"Q65"}</option>
+                              <option value="jtty">{"JTTY"}</option>
+                              <option value="vara">{"VARA"}</option>
                           </select>
                      </div>
                      <div class="cfg-block">
@@ -2940,7 +3485,7 @@ pub fn app() -> Html {
                      </div>
 
                  <div class="panel decode-panel">
-                     {cw_html}
+                     {skim_html}
                      {decode_log_html}
                  </div>
 
@@ -2961,6 +3506,99 @@ pub fn app() -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn row(
+        slot: u8,
+        mode: &str,
+        id: Option<u64>,
+        slot_ms: u64,
+        text: &str,
+    ) -> hl2_common::DecodeRow {
+        hl2_common::DecodeRow {
+            text: text.into(),
+            freq_hz: 1500.0,
+            dt_sec: 0.5,
+            snr_db: 0.0,
+            slot_ms,
+            vrx: serde_json::from_value(serde_json::json!({
+                "slot": slot, "offset_hz": 0, "mode": mode, "bw_hz": 3000,
+                "gain_db": 0.0, "rate_hz": 12000, "muted": false,
+            }))
+            .unwrap(),
+            id,
+        }
+    }
+
+    #[test]
+    fn a_growing_message_is_replaced_and_moves_up() {
+        let mut log = Vec::new();
+        append_decodes(
+            &mut log,
+            vec![
+                row(1, "js8", Some(7), 1_000, "K1ABC: HELLO …"),
+                row(1, "ft8", None, 2_000, "CQ W1AW FN31"),
+                // Same id on another receiver, and rows without an id.
+                row(2, "js8", Some(7), 1_000, "other"),
+                row(1, "ft8", None, 3_000, "CQ W1AW FN31"),
+            ],
+        );
+        append_decodes(
+            &mut log,
+            vec![row(1, "js8", Some(7), 16_000, "K1ABC: HELLO WORLD")],
+        );
+        let texts: Vec<&str> = log.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "CQ W1AW FN31",
+                "other",
+                "CQ W1AW FN31",
+                "K1ABC: HELLO WORLD"
+            ]
+        );
+        assert_eq!(log[3].slot_ms, 1_000, "keeps the message's start time");
+    }
+
+    #[test]
+    fn a_busy_mode_does_not_push_out_a_quiet_one() {
+        let mut log = Vec::new();
+        append_decodes(&mut log, vec![row(1, "js8", Some(1), 0, "js8")]);
+        let busy = (0..DECODE_LOG_CAP as u64 + 50).map(|i| row(1, "ft8", None, i, "ft8"));
+        append_decodes(&mut log, busy.collect());
+        assert_eq!(log.len(), DECODE_LOG_CAP + 1);
+        assert_eq!(log[0].text, "js8");
+        assert_eq!(log[1].slot_ms, 50, "oldest FT8 rows dropped");
+    }
+
+    #[test]
+    fn fmt_dots_groups_digits() {
+        assert_eq!(fmt_dots(14_074_000), "14.074.000");
+        assert_eq!(fmt_dots(7_074_123), "07.074.123");
+        assert_eq!(fmt_dots(0), "00.000.000");
+        assert_eq!(fmt_dots(144_200_000), "144.200.000");
+    }
+
+    #[test]
+    fn parked_vfo_rides_along_with_my_own_nco_tune() {
+        // Our offset stayed: we moved the NCO.
+        assert_eq!(parked_shift(14_074_000, 14_100_000, 2_000, Some(2_000)), 0);
+        // Refused and rolled back by the server's echo.
+        assert_eq!(parked_shift(14_100_000, 14_074_000, 2_000, Some(2_000)), 0);
+    }
+
+    #[test]
+    fn parked_vfo_keeps_its_frequency_when_someone_else_tunes() {
+        // NCO up 26 kHz, our receiver stayed on frequency.
+        assert_eq!(
+            parked_shift(14_074_000, 14_100_000, 2_000, Some(-24_000)),
+            -26_000
+        );
+        // No receiver of ours on the slot (muted background tab).
+        assert_eq!(parked_shift(14_074_000, 14_100_000, 0, None), -26_000);
+        // NCO unchanged: only the live VFO moved.
+        assert_eq!(parked_shift(14_074_000, 14_074_000, 0, Some(1_000)), 0);
+        assert_eq!(parked_shift(14_074_000, 14_074_000, 0, None), 0);
+    }
 
     #[test]
     fn fmt_freq_zero_pads_to_eight_digits() {
