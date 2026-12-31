@@ -65,7 +65,8 @@ fn lane(cmd: &ClientCmd) -> Lane {
         | ClientCmd::Discover
         | ClientCmd::Start { .. }
         | ClientCmd::Stop
-        | ClientCmd::SetSpeed { .. } => Lane::Radio,
+        | ClientCmd::SetSpeed { .. }
+        | ClientCmd::SetTransverterOffset { .. } => Lane::Radio,
         ClientCmd::SetLnaGain { .. } => Lane::Lna,
         ClientCmd::SetFilterBank { .. } => Lane::FilterBank,
         // `Select` / `SetSpectrumSource` are applied inline, never queued.

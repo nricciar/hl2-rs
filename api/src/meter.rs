@@ -102,9 +102,10 @@ pub enum PassbandShape {
 pub fn shape_for_mode(mode: &hl2_common::VrxMode) -> PassbandShape {
     match mode {
         hl2_common::VrxMode::Lsb => PassbandShape::Lower,
-        hl2_common::VrxMode::Am | hl2_common::VrxMode::Fm | hl2_common::VrxMode::FmNarrow => {
-            PassbandShape::Centered
-        }
+        hl2_common::VrxMode::Am
+        | hl2_common::VrxMode::Fm
+        | hl2_common::VrxMode::FmNarrow
+        | hl2_common::VrxMode::AprsFm => PassbandShape::Centered,
         hl2_common::VrxMode::Usb
         | hl2_common::VrxMode::Ft8
         | hl2_common::VrxMode::Ft4
@@ -113,7 +114,8 @@ pub fn shape_for_mode(mode: &hl2_common::VrxMode) -> PassbandShape {
         | hl2_common::VrxMode::Fst4
         | hl2_common::VrxMode::Q65
         | hl2_common::VrxMode::Jtty
-        | hl2_common::VrxMode::Vara => PassbandShape::Upper,
+        | hl2_common::VrxMode::Vara
+        | hl2_common::VrxMode::AprsHf => PassbandShape::Upper,
     }
 }
 

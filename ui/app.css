@@ -1303,6 +1303,52 @@ button.ochip {
 .fb-row.active .fb-band {
     color: var(--ok);
 }
+.xvtr-block {
+    align-items: flex-start;
+}
+.xvtr-controls {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    flex: 1 1 auto;
+}
+.xvtr-input-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+}
+.xvtr-input {
+    width: 6.5rem;
+    padding: 0.22rem 0.45rem;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--fg);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.85rem;
+    font-variant-numeric: tabular-nums;
+}
+.xvtr-unit {
+    color: var(--muted);
+    font-size: 0.78rem;
+    margin-right: 0.35rem;
+}
+.xvtr-presets {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+}
+.xvtr-badge {
+    display: inline-block;
+    padding: 0.05rem 0.4rem;
+    border-radius: 4px;
+    font-size: 0.7rem;
+    font-weight: 600;
+    color: var(--ok);
+    background: rgba(76, 175, 125, 0.14);
+    border: 1px solid rgba(76, 175, 125, 0.35);
+}
 @media (max-width: 560px) {
     .fb-tx { display: none; }
 }

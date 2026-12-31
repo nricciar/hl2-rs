@@ -48,11 +48,15 @@ pub mod audio_scale;
     feature = "fst4",
     feature = "q65",
     feature = "jtty",
-    feature = "vara"
+    feature = "vara",
+    feature = "ax25"
 ))]
 pub mod auto;
 /// Opt-in automatic AD9866 LNA gain controller (`no_std`-compatible).
 pub mod auto_lna;
+/// AX.25 packet radio / APRS decoder (300-baud HF USB + 1200-baud NFM) and KISS framing.
+#[cfg(feature = "ax25")]
+pub mod ax25;
 /// Bounded, drop-oldest complex I/Q ring the EP6 pump writes into (pump
 /// plumbing). `no_std`-capable (only `alloc` + `num-complex`); the
 /// multi-reader `Arc<Mutex<..>>` view is an additive `std`-only layer the
@@ -70,7 +74,8 @@ pub mod baseband_ring;
         feature = "fst4",
         feature = "q65",
         feature = "jtty",
-        feature = "vara"
+        feature = "vara",
+        feature = "ax25"
     )
 ))]
 pub mod channelizer;
@@ -139,10 +144,17 @@ use core::sync::atomic::{AtomicUsize, Ordering};
     feature = "fst4",
     feature = "q65",
     feature = "jtty",
-    feature = "vara"
+    feature = "vara",
+    feature = "ax25"
 ))]
 pub use auto::{AUTO_MODES, AutoMode};
 pub use auto_lna::{AutoLna, wideband_peak_dbfs};
+#[cfg(feature = "ax25")]
+pub use ax25::{
+    AX25_SAMPLE_RATE_HZ, AfskDemod, AfskProfile, AprsKind, AprsPacket, AprsPosition, Ax25Call,
+    Ax25Decoder, Ax25Frame, Ax25Message, Ax25SharedDecoder, Ax25Tap, KissCmd, KissDecoder,
+    KissFrame, ax25_step, kiss_encode, shared_fm as ax25_shared_fm, shared_hf as ax25_shared_hf,
+};
 #[cfg(feature = "dsp")]
 pub use baseband_ring::{BASEBAND_RING_CAP, BasebandRing};
 #[cfg(all(
@@ -155,7 +167,8 @@ pub use baseband_ring::{BASEBAND_RING_CAP, BasebandRing};
         feature = "fst4",
         feature = "q65",
         feature = "jtty",
-        feature = "vara"
+        feature = "vara",
+        feature = "ax25"
     )
 ))]
 pub use channelizer::{CHAN_OUT_RATE_HZ, ChannelSpec, FftChannelizer};
@@ -175,7 +188,8 @@ pub use demod::{
     feature = "fst4",
     feature = "q65",
     feature = "jtty",
-    feature = "vara"
+    feature = "vara",
+    feature = "ax25"
 ))]
 pub use demod::{DigitalCore, DigitalDemodulator};
 #[cfg(feature = "dsp")]
@@ -307,6 +321,12 @@ pub enum Mode {
     /// VARA HF: passive USB/12 kHz monitor (FSK, PSK, OFDM, control frames). Requires `vara`.
     #[cfg(feature = "vara")]
     Vara,
+    /// HF AX.25 / APRS: 300-baud Bell 103 AFSK over 12 kHz USB. Requires `ax25`.
+    #[cfg(feature = "ax25")]
+    AprsHf,
+    /// FM AX.25 / APRS: 1200-baud Bell 202 AFSK over 12 kHz NFM. Requires `ax25`.
+    #[cfg(feature = "ax25")]
+    AprsFm,
 }
 
 impl Mode {
@@ -337,6 +357,10 @@ impl Mode {
             Mode::Jtty => 3_000,
             #[cfg(feature = "vara")]
             Mode::Vara => 3_000,
+            #[cfg(feature = "ax25")]
+            Mode::AprsHf => 3_000,
+            #[cfg(feature = "ax25")]
+            Mode::AprsFm => 5_000,
         }
     }
 
@@ -365,6 +389,10 @@ impl Mode {
             Mode::Jtty => Some(Sideband::Usb),
             #[cfg(feature = "vara")]
             Mode::Vara => Some(Sideband::Usb),
+            #[cfg(feature = "ax25")]
+            Mode::AprsHf => Some(Sideband::Usb),
+            #[cfg(feature = "ax25")]
+            Mode::AprsFm => None,
         }
     }
 }

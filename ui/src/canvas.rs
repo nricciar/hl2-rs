@@ -89,6 +89,7 @@ pub fn draw_center_cursor_and_ruler(
     h: usize,
     top: bool,
     folded: bool,
+    folded_base_hz: u32,
 ) {
     if w == 0 || h == 0 {
         return;
@@ -123,11 +124,11 @@ pub fn draw_center_cursor_and_ruler(
 
     if folded {
         // EP4 (real / I-only) wideband: drawn once (no mirror). The left edge
-        // is DC (0 MHz) and the right edge is Nyquist — half the full real
-        // band (`span / 2`) — since only the positive-frequency side is shown.
+        // is DC (`0 MHz` + transverter LO offset) and the right edge is Nyquist
+        // (`offset + span / 2`) — since only the positive-frequency side is shown.
         // There is no NCO / centre to label, so just the two band edges.
-        let left = 0.0;
-        let right = span / 2.0;
+        let left = folded_base_hz as f64;
+        let right = left + span / 2.0;
         ctx.set_text_align("left");
         let _ = ctx.fill_text(&fmt_hz(left), 2.0, text_y);
         ctx.set_text_align("right");
@@ -185,6 +186,7 @@ pub fn draw_panadapter(
     center_hz: Option<u32>,
     span_hz: u32,
     folded: bool,
+    folded_base_hz: u32,
 ) {
     if mags.is_empty() || w == 0 || h == 0 || (ceil - floor) <= 0.0 {
         return;
@@ -273,7 +275,7 @@ pub fn draw_panadapter(
     let _ = ctx.stroke();
 
     // 6. Centre cursor (the tune) + frequency ruler, on top of the trace.
-    draw_center_cursor_and_ruler(ctx, center_hz, span_hz, w, h, true, folded);
+    draw_center_cursor_and_ruler(ctx, center_hz, span_hz, w, h, true, folded, folded_base_hz);
 }
 
 /// Paint the full waterfall from a rolling history of spectrum frames.
@@ -281,7 +283,8 @@ pub fn draw_panadapter(
 /// `folded` selects the same axis layout as [`draw_panadapter`]: `false` (EP6,
 /// complex) maps the full frame across the width (centred on the NCO); `true`
 /// (EP4, real / I-only) maps only the conjugate-symmetric spectrum's
-/// positive-frequency half, left edge = 0 MHz, no mirror.
+/// positive-frequency half, left edge = `folded_base_hz` (0 MHz + transverter
+/// offset), no mirror.
 pub fn paint_waterfall(
     ctx: &CanvasRenderingContext2d,
     history: &[Vec<u16>],
@@ -292,6 +295,7 @@ pub fn paint_waterfall(
     center_hz: Option<u32>,
     span_hz: u32,
     folded: bool,
+    folded_base_hz: u32,
 ) {
     if history.is_empty() || w == 0 || h == 0 {
         return;
@@ -330,7 +334,7 @@ pub fn paint_waterfall(
     paint(ctx, &data, w, h);
     // Centre cursor + frequency ruler, drawn after the image so they aren't
     // overwritten by `put_image_data`.
-    draw_center_cursor_and_ruler(ctx, center_hz, span_hz, w, h, false, folded);
+    draw_center_cursor_and_ruler(ctx, center_hz, span_hz, w, h, false, folded, folded_base_hz);
 }
 
 /// Whose band [`passband`] draws, and so how.
@@ -583,18 +587,26 @@ fn skim_rgba(kind: hl2_common::SkimKind, alpha: f64) -> String {
 }
 
 /// Pixel column of absolute `hz` on a `w`-wide canvas: `centre ± span/2` for
-/// an EP6 slot, `0 … span` for the folded EP4 view. `None` off-screen.
-fn skim_x(hz: f64, w: usize, center_hz: Option<u32>, span_hz: u32, folded: bool) -> Option<f64> {
+/// an EP6 slot, `folded_base_hz … folded_base_hz + span/2` for the folded EP4
+/// view. `None` off-screen.
+fn skim_x(
+    hz: f64,
+    w: usize,
+    center_hz: Option<u32>,
+    span_hz: u32,
+    folded: bool,
+    folded_base_hz: u32,
+) -> Option<f64> {
     let span = span_hz as f64;
     if span <= 0.0 || w == 0 {
         return None;
     }
-    let left = if folded {
-        0.0
+    let (left, width_hz) = if folded {
+        (folded_base_hz as f64, span / 2.0)
     } else {
-        center_hz? as f64 - span / 2.0
+        (center_hz? as f64 - span / 2.0, span)
     };
-    let t = (hz - left) / span;
+    let t = (hz - left) / width_hz;
     (0.0..=1.0)
         .contains(&t)
         .then(|| (t * w as f64).floor().min(w as f64 - 1.0))
@@ -647,6 +659,7 @@ pub fn draw_skim_spots(
     center_hz: Option<u32>,
     span_hz: u32,
     folded: bool,
+    folded_base_hz: u32,
 ) {
     const ROWS: usize = 4;
     const ROW_H: f64 = 13.0;
@@ -657,7 +670,19 @@ pub fn draw_skim_spots(
     }
     let mut placed: Vec<(f64, &SkimLabel)> = spots
         .iter()
-        .filter_map(|s| Some((skim_x(s.freq_hz as f64, w, center_hz, span_hz, folded)?, s)))
+        .filter_map(|s| {
+            Some((
+                skim_x(
+                    s.freq_hz as f64,
+                    w,
+                    center_hz,
+                    span_hz,
+                    folded,
+                    folded_base_hz,
+                )?,
+                s,
+            ))
+        })
         .collect();
     placed.sort_by(|a, b| a.0.total_cmp(&b.0));
     // Right edge of the last label on each row.
