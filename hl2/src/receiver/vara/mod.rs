@@ -21,8 +21,13 @@ pub mod payload;
 pub mod psk;
 pub mod rnd;
 pub mod tables;
+pub mod tnc;
 
 pub use decoder::{
     KNOWN_FREQS, VARA_SAMPLE_RATE_HZ, VaraConfig, VaraDecoder, VaraEvent, VaraMessage,
     VaraSharedDecoder, VaraTap, shared, vara_step,
+};
+pub use tnc::{
+    TncCommandOutcome, VARA_TNC_VERSION, VaraCompression, VaraListenMode, VaraSessionMode,
+    VaraTncCommand, VaraTncState, fmt_tnc_line, parse_tnc_command,
 };

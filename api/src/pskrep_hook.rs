@@ -261,7 +261,11 @@ pub async fn run_sender(state: SharedPsk) {
 mod tests {
     use super::*;
     use hl2::receiver::js8::msg::{DecodedFrame, FRAME_DIRECTED, FRAME_HEARTBEAT};
-    use hl2::receiver::{Ft4Message, Ft8Message, Js8Message, JttyMessage};
+    use hl2::receiver::vara::call::CqPayload;
+    use hl2::receiver::vara::frame::{ControlByte, ParsedDataFrame};
+    use hl2::receiver::vara::params::Bandwidth;
+    use hl2::receiver::vara::payload::{PayloadKind, VaracBeacon};
+    use hl2::receiver::{Ft4Message, Ft8Message, Js8Message, JttyMessage, VaraEvent, VaraMessage};
     use hl2_common::SpotSink;
 
     fn st() -> Station {
@@ -463,5 +467,68 @@ mod tests {
         assert_eq!(s.mode, "JTTY");
         assert!(spot(&mk("CQ R7IW CQ LN35", false), 14_090_000).is_none());
         assert!(spot(&mk("CQ K9ABC CQ", true), 14_090_000).is_none());
+    }
+
+    #[test]
+    fn varac_beacon_and_cq_spot_via_pskrep() {
+        let beacon = VaraMessage {
+            event: VaraEvent::Data {
+                bw: Bandwidth::Bw500,
+                level: 1,
+                iterations: 1,
+                frame: ParsedDataFrame {
+                    control: ControlByte::from_byte(0),
+                    next_level: None,
+                    payload: Vec::new(),
+                    marker: None,
+                },
+                kind: PayloadKind::VaracBeacon(VaracBeacon {
+                    callsign: "KD6HWZ".into(),
+                    grid: "CN86QV".into(),
+                    tag: "20G".into(),
+                }),
+            },
+            text: "BEACON KD6HWZ · CN86QV".into(),
+            msg_id: None,
+            freq_hz: 1_512.4,
+            cfo_hz: 12.4,
+            snr_db: -6.0,
+            slot_ms: 1_700_000_015_000,
+            sample_3k: 0,
+        };
+        let s = spot(&beacon, 14_105_000).expect("VarAC beacon spots");
+        assert_eq!(s.caller, "KD6HWZ");
+        assert_eq!(s.locator, "CN86QV");
+        assert_eq!(s.freq_hz, 14_106_512);
+        assert_eq!(s.snr, -6);
+        assert_eq!(s.mode, "VARAC");
+
+        let cq = VaraMessage {
+            event: VaraEvent::Cq(CqPayload {
+                callsign: "VE3XYZ-2".into(),
+                bandwidth: Some(Bandwidth::Bw500),
+            }),
+            text: "CQ VE3XYZ-2 (500 Hz)".into(),
+            msg_id: None,
+            freq_hz: 1_500.0,
+            cfo_hz: 0.0,
+            snr_db: 2.0,
+            slot_ms: 1_700_000_015_000,
+            sample_3k: 0,
+        };
+        let s = spot(&cq, 7_105_000).expect("VarAC CQ spots");
+        assert_eq!(s.caller, "VE3XYZ");
+        assert_eq!(s.locator, "");
+        assert_eq!(s.freq_hz, 7_106_500);
+        assert_eq!(s.mode, "VARAC");
+
+        let self_cq = VaraMessage {
+            event: VaraEvent::Cq(CqPayload {
+                callsign: "K9ABC-1".into(),
+                bandwidth: Some(Bandwidth::Bw500),
+            }),
+            ..cq
+        };
+        assert!(spot(&self_cq, 7_105_000).is_none());
     }
 }

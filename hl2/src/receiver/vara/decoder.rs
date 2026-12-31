@@ -13,6 +13,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+use hl2_common::spot::{base_callsign, callsign_is_valid, grid_is_square};
 use hl2_common::{DecodedMessage, SpotFields, SpotStation};
 use num_complex::Complex32;
 use rustfft::FftPlanner;
@@ -128,7 +129,14 @@ impl DecodedMessage for VaraMessage {
     }
 
     fn mode(&self) -> &'static str {
-        "VARA"
+        match &self.event {
+            VaraEvent::Cq(_)
+            | VaraEvent::Data {
+                kind: PayloadKind::VaracBeacon(_),
+                ..
+            } => "VARAC",
+            _ => "VARA",
+        }
     }
 
     fn display(&self) -> &str {
@@ -139,9 +147,37 @@ impl DecodedMessage for VaraMessage {
         self.msg_id
     }
 
-    fn spot_fields(&self, _st: &SpotStation) -> Option<SpotFields> {
-        // Passive decode/log only — keep PSK Reporter posting off for VARA.
-        None
+    fn spot_fields(&self, st: &SpotStation) -> Option<SpotFields> {
+        let (raw_call, raw_grid): (&str, &str) = match &self.event {
+            VaraEvent::Data {
+                kind: PayloadKind::VaracBeacon(b),
+                ..
+            } => (&b.callsign, &b.grid),
+            VaraEvent::Cq(cq) => (&cq.callsign, ""),
+            _ => return None,
+        };
+        // Strip optional VARA/AX.25 `-SSID` suffix (e.g. `VE3XYZ-2` -> `VE3XYZ`)
+        // before validation and PSK Reporter submission.
+        let call = raw_call.split('-').next().unwrap_or(raw_call).trim();
+        if !callsign_is_valid(call) {
+            return None;
+        }
+        let my_raw = st.callsign.split('-').next().unwrap_or(&st.callsign);
+        let my_base = base_callsign(my_raw);
+        let caller_base = base_callsign(call);
+        if !my_base.is_empty() && caller_base.eq_ignore_ascii_case(my_base) {
+            return None;
+        }
+        let grid = raw_grid.trim();
+        let locator = if grid_is_square(grid) {
+            grid.to_ascii_uppercase()
+        } else {
+            String::new()
+        };
+        Some(SpotFields {
+            caller: call.to_ascii_uppercase(),
+            locator,
+        })
     }
 }
 
@@ -1166,5 +1202,96 @@ mod tests {
                 .any(|m| matches!(&m.event, VaraEvent::Cq(cq) if cq.callsign == "VE3XYZ-2" && cq.bandwidth == Some(Bandwidth::Bw2300))),
             "expected VE3XYZ-2 CQ via 12 kHz live tap, got {all_msgs:?}"
         );
+    }
+
+    #[test]
+    fn varac_beacon_and_cq_spot_fields_and_mode() {
+        use crate::receiver::vara::payload::VaracBeacon;
+
+        let st = SpotStation::new("K9ABC", "FN31");
+        let mk = |event: VaraEvent| VaraMessage {
+            event,
+            text: String::new(),
+            msg_id: None,
+            freq_hz: 1_500.0,
+            cfo_hz: 0.0,
+            snr_db: -4.0,
+            slot_ms: 1_700_000_000_000,
+            sample_3k: 0,
+        };
+        let dummy_data = |kind: PayloadKind| {
+            mk(VaraEvent::Data {
+                bw: Bandwidth::Bw500,
+                level: 1,
+                iterations: 1,
+                frame: ParsedDataFrame {
+                    control: ControlByte::from_byte(0),
+                    next_level: None,
+                    payload: Vec::new(),
+                    marker: None,
+                },
+                kind,
+            })
+        };
+
+        // VarAC Advanced Beacon spots call + 6-char grid under "VARAC" (SSID stripped).
+        let beacon = dummy_data(PayloadKind::VaracBeacon(VaracBeacon {
+            callsign: "KD6HWZ-1".into(),
+            grid: "CN86QV".into(),
+            tag: "20G".into(),
+        }));
+        assert_eq!(beacon.mode(), "VARAC");
+        assert_eq!(
+            beacon.spot_fields(&st),
+            Some(SpotFields {
+                caller: "KD6HWZ".into(),
+                locator: "CN86QV".into(),
+            })
+        );
+
+        // Record-15 CQ spots call with empty locator under "VARAC" (SSID stripped).
+        let cq = mk(VaraEvent::Cq(CqPayload {
+            callsign: "VE3XYZ-2".into(),
+            bandwidth: Some(Bandwidth::Bw500),
+        }));
+        assert_eq!(cq.mode(), "VARAC");
+        assert_eq!(
+            cq.spot_fields(&st),
+            Some(SpotFields {
+                caller: "VE3XYZ".into(),
+                locator: String::new(),
+            })
+        );
+
+        // Self-spots are suppressed (direct, SSID, and portable prefix).
+        for self_call in ["K9ABC", "K9ABC-1", "W1AW/K9ABC-2"] {
+            let self_cq = mk(VaraEvent::Cq(CqPayload {
+                callsign: self_call.into(),
+                bandwidth: Some(Bandwidth::Bw500),
+            }));
+            assert_eq!(self_cq.spot_fields(&st), None, "self call {self_call}");
+        }
+
+        // Non-VarAC frames (Header, Control, ChatText, Bulk) do not spot and stay "VARA".
+        let hdr = mk(VaraEvent::Header {
+            bw: Bandwidth::Bw2300,
+            level: 4,
+            iterations: 1,
+            header: HeaderFrame {
+                callsign: "N0CALL".into(),
+                valid: true,
+                compression: CompressionMode::Off,
+                registered: true,
+                offer_level: 4,
+                reply_format: CtrlFormat::F0,
+                hint: 0,
+            },
+        });
+        assert_eq!(hdr.mode(), "VARA");
+        assert_eq!(hdr.spot_fields(&st), None);
+
+        let chat = dummy_data(PayloadKind::ChatText("Hello de K1ABC".into()));
+        assert_eq!(chat.mode(), "VARA");
+        assert_eq!(chat.spot_fields(&st), None);
     }
 }

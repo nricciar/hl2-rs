@@ -31,6 +31,7 @@ use tokio::sync::mpsc;
 use crate::kiss_tnc::KissTnc;
 use crate::skim::SkimTask;
 use crate::spectrum::display_mags_into;
+use crate::vara_tnc::VaraTnc;
 
 use hl2::protocol::{ADC_CLOCK_HZ, IQ_PAIRS_PER_BLOCK};
 use hl2::receiver::{
@@ -759,6 +760,8 @@ pub struct Radio {
     pskrep: crate::pskrep_hook::SharedPsk,
     /// Shared KISS-over-TCP TNC broadcast bus (no-op when `HL2_KISS_ADDR` unset).
     kiss_tnc: KissTnc,
+    /// Shared VARA HF TCP TNC bus (no-op when `HL2_VARA_TNC_ADDR` unset).
+    vara_tnc: VaraTnc,
     /// Per-receiver DDC rate in Hz (48k/96k/192k/384k) — the single source of
     /// truth for the radio's C1 SPEED, every demod's `source_rate_hz` (demod
     /// threads hold a clone and follow it, see `follow_speed`) and the EP6
@@ -783,6 +786,7 @@ impl Radio {
         state_rev: std::sync::Arc<std::sync::atomic::AtomicU64>,
         pskrep: crate::pskrep_hook::SharedPsk,
         kiss_tnc: KissTnc,
+        vara_tnc: VaraTnc,
     ) -> Self {
         let fanout = Fanout::new();
         Self {
@@ -797,6 +801,7 @@ impl Radio {
             viewers: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pskrep,
             kiss_tnc,
+            vara_tnc,
             speed_hz: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
                 SharedState::DEFAULT_SPEED_HZ as u64,
             )),
@@ -1688,6 +1693,7 @@ impl Radio {
                         c,
                         self.pskrep.clone(),
                         self.kiss_tnc.clone(),
+                        self.vara_tnc.clone(),
                         self.speed_hz.clone(),
                         self.slot_ncos.clone(),
                     )
@@ -1860,6 +1866,7 @@ impl Radio {
                 &cfg,
                 self.pskrep.clone(),
                 self.kiss_tnc.clone(),
+                self.vara_tnc.clone(),
                 self.speed_hz.clone(),
                 self.slot_ncos.clone(),
             )
@@ -1978,6 +1985,7 @@ impl Radio {
             &targets,
             self.pskrep.clone(),
             self.kiss_tnc.clone(),
+            self.vara_tnc.clone(),
             self.speed_hz.clone(),
         ) {
             Ok(b) => Some(b),
@@ -2127,6 +2135,7 @@ impl Radio {
                 &targets,
                 self.pskrep.clone(),
                 self.kiss_tnc.clone(),
+                self.vara_tnc.clone(),
                 self.speed_hz.clone(),
             ) {
                 Ok(new_bank) => {
@@ -2276,6 +2285,8 @@ pub struct RadioHub {
     pskrep: crate::pskrep_hook::SharedPsk,
     /// Shared KISS-over-TCP TNC broadcast bus (no-op when `HL2_KISS_ADDR` unset).
     kiss_tnc: KissTnc,
+    /// Shared VARA HF TCP TNC bus (no-op when `HL2_VARA_TNC_ADDR` unset).
+    vara_tnc: VaraTnc,
 }
 
 impl RadioHub {
@@ -2284,6 +2295,7 @@ impl RadioHub {
         hint: Option<IpAddr>,
         pskrep: crate::pskrep_hook::SharedPsk,
         kiss_tnc: KissTnc,
+        vara_tnc: VaraTnc,
     ) -> Self {
         Self {
             cfg,
@@ -2294,6 +2306,7 @@ impl RadioHub {
             state_rev: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             pskrep,
             kiss_tnc,
+            vara_tnc,
         }
     }
 
@@ -2315,6 +2328,7 @@ impl RadioHub {
                     self.state_rev.clone(),
                     self.pskrep.clone(),
                     self.kiss_tnc.clone(),
+                    self.vara_tnc.clone(),
                 ))
             })
             .clone()
@@ -2467,6 +2481,7 @@ async fn spawn_vrx(
     cfg: &VrxCfg,
     pskrep: crate::pskrep_hook::SharedPsk,
     kiss_tnc: KissTnc,
+    vara_tnc: VaraTnc,
     speed_hz: std::sync::Arc<std::sync::atomic::AtomicU64>,
     slot_ncos: std::sync::Arc<SlotNcos>,
 ) -> Result<VrxTask, String> {
@@ -2626,6 +2641,7 @@ async fn spawn_vrx(
                 Some(owner.clone()),
                 vrx_rf.clone(),
                 pskrep.clone(),
+                vara_tnc.clone(),
             );
             (Some(tap), Some(task))
         }
@@ -2815,6 +2831,7 @@ fn spawn_slot_auto_bank(
     targets: &[(AutoMode, u32)],
     pskrep: crate::pskrep_hook::SharedPsk,
     kiss_tnc: KissTnc,
+    vara_tnc: VaraTnc,
     speed_hz: std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<SlotAutoBank, String> {
     let source_rate_hz = speed_hz.load(std::sync::atomic::Ordering::Relaxed) as u32;
@@ -3023,6 +3040,7 @@ fn spawn_slot_auto_bank(
                         None,
                         rf.clone(),
                         pskrep.clone(),
+                        vara_tnc.clone(),
                     );
                     (tap, task)
                 }
@@ -3665,6 +3683,7 @@ fn append_vara_log(rf_hz: u32, msgs: &[hl2::receiver::VaraMessage]) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_vara_decode(
     shared: VaraSharedDecoder,
     fanout: std::sync::Arc<Fanout>,
@@ -3673,6 +3692,7 @@ fn spawn_vara_decode(
     owner: Option<ClientId>,
     rf: RfRef,
     pskrep: crate::pskrep_hook::SharedPsk,
+    vara_tnc: VaraTnc,
 ) -> DecodeTask {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop2 = stop.clone();
@@ -3681,9 +3701,24 @@ fn spawn_vara_decode(
         .name(format!("vrx-vara-decode-rx{slot_name}"))
         .stack_size(MODE_DECODE_THREAD_STACK)
         .spawn(move || {
+            let mut synced_watch_rev = 0u64;
+            let mut armed_tnc_calls: Vec<String> = Vec::new();
             loop {
                 if stop2.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
+                }
+                let rev = vara_tnc.watch_revision();
+                if rev != synced_watch_rev {
+                    synced_watch_rev = rev;
+                    let calls = vara_tnc.watched_calls();
+                    if let Ok(mut guard) = shared.lock() {
+                        for c in calls {
+                            if !armed_tnc_calls.contains(&c) {
+                                guard.watch_callsign(&c);
+                                armed_tnc_calls.push(c);
+                            }
+                        }
+                    }
                 }
                 for _ in 0..5 {
                     if stop2.load(std::sync::atomic::Ordering::Relaxed) {
@@ -3703,8 +3738,9 @@ fn spawn_vara_decode(
                         let mut vrx = vrx;
                         vrx.offset_hz = rf.offset_hz();
                         let rf_hz = rf.rf_hz();
-                        if std::env::var("HL2_DEBUG").is_ok() {
-                            for m in &msgs {
+                        for m in &msgs {
+                            vara_tnc.publish_vara(m);
+                            if std::env::var("HL2_DEBUG").is_ok() {
                                 eprintln!(
                                     "[HUB] vara {} Hz ({:+.1} dB): {}",
                                     rf_hz, m.snr_db, m.text
@@ -3712,7 +3748,10 @@ fn spawn_vara_decode(
                             }
                         }
                         append_vara_log(rf_hz, &msgs);
-                        let (log, _spotted) = on_decodes(&msgs, vrx, rf_hz, &pskrep);
+                        let (log, spotted) = on_decodes(&msgs, vrx, rf_hz, &pskrep);
+                        if spotted > 0 && std::env::var("HL2_DEBUG").is_ok() {
+                            eprintln!("[HUB] vara: {spotted} spot(s) queued");
+                        }
                         let _ = fanout.send(WsEvent::Log {
                             owner: owner.clone(),
                             log,
@@ -4029,6 +4068,7 @@ mod tests {
             Default::default(),
             std::sync::Arc::new(std::sync::Mutex::new(crate::pskrep_hook::Pskrep::from_env())),
             KissTnc::disabled(),
+            VaraTnc::disabled(),
         );
         let (st, _) = radio.snapshot().await;
         assert_eq!(st.rx_count, 12);
@@ -4053,6 +4093,7 @@ mod tests {
             Default::default(),
             std::sync::Arc::new(std::sync::Mutex::new(crate::pskrep_hook::Pskrep::from_env())),
             KissTnc::disabled(),
+            VaraTnc::disabled(),
         );
         let r = radio.set_transverter_offset_cmd(1, 116_000_000).await;
         assert!(r.ack);

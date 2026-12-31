@@ -9,6 +9,7 @@ mod meter;
 mod pskrep_hook;
 mod skim;
 mod spectrum;
+mod vara_tnc;
 mod ws;
 
 #[cfg(feature = "embed-ui")]
@@ -67,7 +68,27 @@ fn rocket() -> _ {
         None => kiss_tnc::KissTnc::disabled(),
     };
 
-    let hub = hub::RadioHub::new(hub::HubConfig::default(), hint, pskrep, kiss_tnc);
+    let vara_tnc = match vara_tnc::VaraTnc::addr_from_env() {
+        Some(addr) => {
+            let tnc = vara_tnc::VaraTnc::new_bus();
+            let tnc_srv = tnc.clone();
+            std::thread::Builder::new()
+                .name("vara-tnc".into())
+                .spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_time()
+                        .enable_io()
+                        .build()
+                        .unwrap();
+                    rt.block_on(vara_tnc::run_listener(addr, tnc_srv));
+                })
+                .expect("spawn vara-tnc thread");
+            tnc
+        }
+        None => vara_tnc::VaraTnc::disabled(),
+    };
+
+    let hub = hub::RadioHub::new(hub::HubConfig::default(), hint, pskrep, kiss_tnc, vara_tnc);
 
     let rocket = rocket::build().manage(std::sync::Arc::new(hub));
 
