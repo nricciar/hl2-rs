@@ -229,8 +229,10 @@ pub use q65::{
 };
 #[cfg(feature = "vara")]
 pub use vara::{
-    VARA_SAMPLE_RATE_HZ, VaraConfig, VaraDecoder, VaraEvent, VaraMessage, VaraSharedDecoder,
-    VaraTap, shared as vara_shared, vara_step,
+    TncCommandOutcome, VARA_SAMPLE_RATE_HZ, VARA_TNC_VERSION, VaraCompression, VaraConfig,
+    VaraDecoder, VaraEvent, VaraListenMode, VaraMessage, VaraSessionMode, VaraSharedDecoder,
+    VaraTap, VaraTncCommand, VaraTncState, fmt_tnc_line, parse_tnc_command, shared as vara_shared,
+    vara_step,
 };
 #[cfg(feature = "wspr")]
 pub use wspr::{
