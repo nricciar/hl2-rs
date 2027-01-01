@@ -235,13 +235,16 @@ impl View {
             return;
         };
         let bin_span = self.speed_hz as f64 / mags.len().max(1) as f64;
-        let width = if bin_span > 0.0 {
-            ((v.bw_hz as f64 / bin_span) as usize).max(1)
+        let (offset, width) = if bin_span > 0.0 {
+            (
+                (v.offset_hz as f64 / bin_span).round() as i64,
+                ((v.bw_hz as f64 / bin_span) as usize).max(1),
+            )
         } else {
-            1
+            (0, 1)
         };
         let shape = crate::meter::shape_for_mode(&v.mode);
-        let (lev, fl) = crate::meter::compute_s_meter(mags, width, shape, 25);
+        let (lev, fl) = crate::meter::compute_s_meter(mags, offset, width, shape, 25);
         self.level = Some((slot, lev, fl));
     }
 }
@@ -529,5 +532,48 @@ mod tests {
         assert_ne!(lane(&auto1), lane(&auto2));
         assert_eq!(lane(&ClientCmd::Stop), Lane::Radio);
         assert_eq!(lane(&ClientCmd::SetVrx { cfg: None }), Lane::Radio);
+    }
+
+    /// The meter reads the passband at the VFO (NCO + offset), not at the NCO.
+    #[test]
+    fn meter_follows_the_vfo_offset() {
+        const BINS: usize = 1024;
+        const SPEED_HZ: u32 = 192_000;
+        let bin = |hz: i32| (BINS as i32 / 2 + hz * BINS as i32 / SPEED_HZ as i32) as usize;
+        // One LSB signal filling the 3 kHz below `hz`, on a flat noise band.
+        let signal_below = |hz: i32| {
+            let mut m = vec![100u16; BINS];
+            m[bin(hz - 3_000)..bin(hz)].fill(20_000);
+            m
+        };
+        let margin = |offset_hz: i32, mags: &[u16]| {
+            let mut view = View::new(client_id(None));
+            view.speed_hz = SPEED_HZ;
+            view.my_vrx.insert(
+                1,
+                VrxState {
+                    slot: 1,
+                    offset_hz,
+                    mode: hl2_common::VrxMode::Lsb,
+                    bw_hz: 3_000,
+                    gain_db: 0.0,
+                    rate_hz: 48_000,
+                    muted: false,
+                },
+            );
+            view.meter(mags);
+            let (_, level, floor) = view.level.expect("a receiver on the slot has a level");
+            level - floor
+        };
+        for vfo in [-60_000, 0, 30_000] {
+            let on = margin(vfo, &signal_below(vfo));
+            assert!(on > 40.0, "signal at VFO {vfo:+} Hz reads only {on:.1} dB");
+        }
+        // Somebody else's signal at the NCO is not ours.
+        let off = margin(30_000, &signal_below(0));
+        assert!(
+            off < 1.0,
+            "a signal at the NCO leaks {off:.1} dB into the VFO"
+        );
     }
 }

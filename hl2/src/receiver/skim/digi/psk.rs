@@ -523,19 +523,34 @@ impl PskRx {
         self.word_conf *= p;
         if self.word & 3 == 0 {
             let code = self.word >> 2;
-            if let Ok(i) = self.map.binary_search_by_key(&code, |m| m.0)
-                && self.present()
-                && self.word_conf >= MIN_CONF
-            {
-                out.push(TimedChar {
-                    ch: self.map[i].1,
-                    start_ms: self.word_ms,
-                    end_ms: now_ms,
-                    conf: self.word_conf,
-                });
+            if self.present() {
+                if let Ok(i) = self.map.binary_search_by_key(&code, |m| m.0)
+                    && self.word_conf >= MIN_CONF
+                {
+                    out.push(TimedChar {
+                        ch: self.map[i].1,
+                        start_ms: self.word_ms,
+                        end_ms: now_ms,
+                        conf: self.word_conf,
+                    });
+                } else if code != 0 && !out.last().is_some_and(|c| c.ch == '\u{FFFD}') {
+                    out.push(TimedChar {
+                        ch: '\u{FFFD}',
+                        start_ms: self.word_ms,
+                        end_ms: now_ms,
+                        conf: 0.0,
+                    });
+                }
             }
         } else if self.word_len <= MAX_WORD {
             return;
+        } else if self.present() && !out.last().is_some_and(|c| c.ch == '\u{FFFD}') {
+            out.push(TimedChar {
+                ch: '\u{FFFD}',
+                start_ms: self.word_ms,
+                end_ms: now_ms,
+                conf: 0.0,
+            });
         }
         self.word = 0;
         self.word_len = 0;

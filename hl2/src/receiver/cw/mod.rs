@@ -847,7 +847,7 @@ impl CwSkimmer {
             None => {
                 self.channels.push(Channel {
                     bin,
-                    ev: CallEvidence::default(),
+                    ev: CallEvidence::new(SkimKind::Cw),
                 });
                 self.channels.len() - 1
             }

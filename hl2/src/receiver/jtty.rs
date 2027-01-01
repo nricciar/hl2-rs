@@ -46,6 +46,25 @@ const PENDING_CAP: usize = 30 * JTTY_SAMPLE_RATE_HZ as usize;
 /// headroom for strong signals while keeping quantisation noise 76 dB down).
 const TARGET_I16_RMS: f32 = 2_000.0;
 
+/// At or below this SNR a one-frame `CQ <call> CQ` is held until its call is
+/// heard again (see [`JttyMessage::held`]). `mfsk-core` floors reported SNR at
+/// −17 dB; false decodes of noise sit within about 1 dB of that floor.
+const WEAK_SNR_DB: f32 = -15.5;
+
+/// How close (Hz) two hearings of a call must be to count as the same station.
+const REHEARD_HZ: f32 = 50.0;
+
+/// How long (ms) a heard call can release a later weak one. A station calling
+/// CQ is easily heard twice in this time.
+const REHEARD_MS: u64 = 10 * 60 * 1_000;
+
+/// One JTTY frame (ms). Two decodes starting closer than this are the same
+/// transmission, not a second hearing.
+const FRAME_MS: u64 = 1_888;
+
+/// Cap on remembered call sightings per decoder (oldest dropped first).
+const MAX_SIGHTINGS: usize = 512;
+
 /// Standard amateur JTTY USB dial frequencies (Hz), from the WSJT-X 3.2/3.3
 /// preliminary working-frequency table.
 pub const KNOWN_FREQS: &[u32] = &[
@@ -94,6 +113,13 @@ pub struct JttyMessage {
     pub complete: bool,
     /// Structured callsigns carried by `Atom::Call` frames in arrival order.
     pub calls: Vec<String>,
+    /// A weak one-frame CQ whose call this decoder has not heard before:
+    /// shown in the log, but not spotted.
+    ///
+    /// The whole of `CQ <call> CQ` is one 32-bit word behind a CRC-12, so
+    /// noise that passes the CRC reads as a perfectly good CQ from a random
+    /// call. The same random call does not come up twice.
+    pub held: bool,
 }
 
 impl DecodedMessage for JttyMessage {
@@ -148,14 +174,85 @@ fn is_cq_tag(w: &str) -> bool {
         || (b.len() == 3 && b.iter().all(|c| c.is_ascii_digit()))
 }
 
+/// The caller of a one-frame CQ: `CQ <call> CQ` or `TU <call> CQ`.
+fn one_frame_cq_caller(words: &[&str]) -> Option<String> {
+    match words {
+        ["CQ" | "TU", call, "CQ"] if callsign_is_valid(call) => Some(call.to_string()),
+        _ => None,
+    }
+}
+
+/// One call read in one message.
+#[derive(Debug)]
+struct Sighting {
+    call: String,
+    message_id: u64,
+    slot_ms: u64,
+    freq_hz: f32,
+}
+
+/// The calls a decoder has read recently, for [`JttyMessage::held`].
+#[derive(Debug, Default)]
+struct HeardCalls {
+    sightings: Vec<Sighting>,
+}
+
+impl HeardCalls {
+    /// Remember every call in `msg`, and return whether `msg` must be held.
+    fn observe(&mut self, msg: &JttyMessage) -> bool {
+        self.sightings
+            .retain(|s| msg.slot_ms.saturating_sub(s.slot_ms) <= REHEARD_MS);
+
+        let upper = msg.text.to_ascii_uppercase();
+        let words: Vec<&str> = upper.split_whitespace().collect();
+        let held = msg.snr_db <= WEAK_SNR_DB
+            && one_frame_cq_caller(&words).is_some_and(|call| {
+                !self.sightings.iter().any(|s| {
+                    s.call == call
+                        && s.message_id != msg.message_id
+                        && s.slot_ms.abs_diff(msg.slot_ms) >= FRAME_MS
+                        && (s.freq_hz - msg.freq_hz).abs() <= REHEARD_HZ
+                })
+            });
+
+        for call in words.into_iter().filter(|w| callsign_is_valid(w)) {
+            // A growing message repeats its text: one sighting per message.
+            let known = |s: &Sighting| s.message_id == msg.message_id && s.call == call;
+            if !self.sightings.iter().any(known) {
+                self.sightings.push(Sighting {
+                    call: call.to_string(),
+                    message_id: msg.message_id,
+                    slot_ms: msg.slot_ms,
+                    freq_hz: msg.freq_hz,
+                });
+            }
+        }
+        let excess = self.sightings.len().saturating_sub(MAX_SIGHTINGS);
+        self.sightings.drain(..excess);
+        held
+    }
+}
+
+/// The grid that follows a caller, past any repeats of the call and `CQ`s
+/// (`KD2TT KD2TT CQ FN20`); empty if the next word is anything else.
+fn locator_after(rest: &[&str], caller: &str) -> String {
+    rest.iter()
+        .copied()
+        .find(|&w| w != caller && w != "CQ")
+        .filter(|w| grid_is_square(w))
+        .map(str::to_string)
+        .unwrap_or_default()
+}
+
 /// Extract PSK Reporter [`SpotFields`] from a completed JTTY message.
 ///
 /// Only completed messages (`complete == true`) are spotted so multi-frame
 /// CQs wait for any trailing grid locator and partial/corrupted fragments are
 /// never posted. Addressee-only contest actions (`<call> TU`, `<call> AGN?`,
-/// `TU NOW <call>`, `<call> 599 001`) return `None`.
+/// `TU NOW <call>`, `<call> 599 001`) return `None`, as do messages the decoder
+/// [holds](JttyMessage::held).
 pub fn jtty_spot_fields(msg: &JttyMessage, st: &SpotStation) -> Option<SpotFields> {
-    if !msg.complete {
+    if !msg.complete || msg.held {
         return None;
     }
     let upper = msg.text.to_ascii_uppercase();
@@ -186,50 +283,43 @@ pub fn jtty_spot_fields(msg: &JttyMessage, st: &SpotStation) -> Option<SpotField
         });
     }
 
-    // 2. `[<to>] DE <call> [grid ...]` (classic RTTY/JTTY exchange)
+    // 2. `[<to>] DE <call> [<call> ...] [grid ...]` (classic RTTY/JTTY exchange)
     if let Some(de_pos) = words.iter().position(|&w| w == "DE") {
         if let Some(&caller) = words.get(de_pos + 1) {
             if callsign_is_valid(caller) {
                 if is_self_spot(caller, &upper, st) {
                     return None;
                 }
-                let locator = words
-                    .get(de_pos + 2)
-                    .copied()
-                    .filter(|w| grid_is_square(w))
-                    .map(str::to_string)
-                    .unwrap_or_default();
                 return Some(SpotFields {
                     caller: caller.to_string(),
-                    locator,
+                    locator: locator_after(&words[de_pos + 2..], caller),
                 });
             }
         }
     }
 
-    // 3. `CQ [<tag>] <call> [CQ] [grid ...]` or `QRZ <call> [grid ...]`
-    //    (covers JTTY's `CallAction::Cq` → `CQ <call> CQ` as well as standard
-    //    WSJT-style CQs with optional trailing grid after the second `CQ`).
+    // 3. `CQ [<tag>] [CQ ...] <call> [<call> ...] [CQ] [grid ...]` or
+    //    `QRZ <call> [grid ...]`. Covers JTTY's `CallAction::Cq`
+    //    (`CQ <call> CQ`), WSJT-style CQs, and RTTY-style runs of CQs with a
+    //    repeated call. Each CQ may carry one tag (`CQ POTA CQ POTA <call>`).
     if matches!(words[0], "CQ" | "QRZ") {
-        let mut i = 1;
-        if i + 1 < words.len() && is_cq_tag(words[i]) && !callsign_is_valid(words[i]) {
+        let mut i = 0;
+        while i < words.len() && (i == 0 || words[i] == "CQ") {
             i += 1;
+            if i + 1 < words.len()
+                && words[i] != "CQ"
+                && is_cq_tag(words[i])
+                && !callsign_is_valid(words[i])
+            {
+                i += 1;
+            }
         }
         if let Some(&caller) = words.get(i) {
             if callsign_is_valid(caller) {
                 if is_self_spot(caller, &upper, st) {
                     return None;
                 }
-                let mut rest = &words[i + 1..];
-                if rest.first() == Some(&"CQ") {
-                    rest = &rest[1..];
-                }
-                let locator = rest
-                    .first()
-                    .copied()
-                    .filter(|w| grid_is_square(w))
-                    .map(str::to_string)
-                    .unwrap_or_default();
+                let locator = locator_after(&words[i + 1..], caller);
                 if !locator.is_empty() || words[0] == "CQ" {
                     return Some(SpotFields {
                         caller: caller.to_string(),
@@ -240,7 +330,27 @@ pub fn jtty_spot_fields(msg: &JttyMessage, st: &SpotStation) -> Option<SpotField
         }
     }
 
-    // 4. Fallback to the shared WSJT-77 selector (`<to> <from> <grid>`).
+    // 4. `<call> [<call> ...] CQ [grid]`: the sender's call first. Nothing else
+    //    may follow, since `<call> CQ ZONE?` is addressed *to* that call.
+    let caller = words[0];
+    if callsign_is_valid(caller) {
+        let rest = &words[1..];
+        let is_cq = rest.iter().find(|&&w| w != caller) == Some(&"CQ");
+        let only_cq_words = rest
+            .iter()
+            .all(|&w| w == caller || matches!(w, "CQ" | "TEST" | "K") || grid_is_square(w));
+        if is_cq && only_cq_words {
+            if is_self_spot(caller, &upper, st) {
+                return None;
+            }
+            return Some(SpotFields {
+                caller: caller.to_string(),
+                locator: locator_after(rest, caller),
+            });
+        }
+    }
+
+    // 5. Fallback to the shared WSJT-77 selector (`<to> <from> <grid>`).
     let f = super::spot::wsjt_spot_fields(&upper, st)?;
     if is_self_spot(&f.caller, &upper, st) {
         return None;
@@ -304,6 +414,7 @@ struct JttyStreamState {
     stream: Stream,
     scaler: StreamingRmsScaler,
     pcm_scratch: Vec<i16>,
+    heard: HeardCalls,
 }
 
 /// Stateful JTTY streaming decoder.
@@ -339,6 +450,7 @@ impl JttyDecoder {
                 stream,
                 scaler: StreamingRmsScaler::default(),
                 pcm_scratch: Vec::new(),
+                heard: HeardCalls::default(),
             })),
         }
     }
@@ -444,6 +556,7 @@ pub fn jtty_step(
         stream,
         scaler,
         pcm_scratch,
+        heard,
     } = &mut *st;
     scaler.scale_into(&chunk, pcm_scratch);
 
@@ -465,7 +578,7 @@ pub fn jtty_step(
         .map(|u| {
             let age_ms = ((stream_now_s - u.start_s).max(0.0) * 1000.0).round() as u64;
             let slot_ms = now_ms.saturating_sub(age_ms);
-            JttyMessage {
+            let mut msg = JttyMessage {
                 text: u.text,
                 message_id: id_prefix | (u.id & 0xFFFF_FFFF),
                 freq_hz: u.f1_hz,
@@ -473,7 +586,10 @@ pub fn jtty_step(
                 slot_ms,
                 complete: u.complete,
                 calls: u.calls,
-            }
+                held: false,
+            };
+            msg.held = heard.observe(&msg);
+            msg
         })
         .collect();
     Ok(msgs)
@@ -580,6 +696,7 @@ mod tests {
             slot_ms: 1_700_000_000_000,
             complete,
             calls: Vec::new(),
+            held: false,
         };
 
         // Incomplete messages never spot (wait for EOM + trailing grid).
@@ -609,8 +726,115 @@ mod tests {
         assert!(mk("TU NOW W1AW", true).spot_fields(&st).is_none());
         assert!(mk("W1AW 599 001", true).spot_fields(&st).is_none());
 
+        // CQs as sent on the air: runs of CQs, repeated calls, call first.
+        for (text, caller, grid) in [
+            ("CQ KD2TT CQ", "KD2TT", ""),
+            ("CQ K4RWM EM71", "K4RWM", "EM71"),
+            ("CQ CQ CQ DE KD2TT KD2TT K", "KD2TT", ""),
+            ("CQ CQ CQ KD2TT", "KD2TT", ""),
+            ("CQ CQ CQ CQ KD2TT KD2TT K", "KD2TT", ""),
+            ("CQ CQ CQ KD2TT KD2TT FN20 K", "KD2TT", "FN20"),
+            ("CQ CQ DE KD2TT KD2TT FN20", "KD2TT", "FN20"),
+            ("CQ KD2TT KD2TT CQ FN20", "KD2TT", "FN20"),
+            ("CQ POTA CQ POTA KD2TT", "KD2TT", ""),
+            ("CQ DX KD2TT CQ", "KD2TT", ""),
+            ("KD2TT CQ", "KD2TT", ""),
+            ("KD2TT KD2TT CQ FN20", "KD2TT", "FN20"),
+            ("KD2TT CQ TEST", "KD2TT", ""),
+        ] {
+            let s = mk(text, true).spot_fields(&st);
+            let s = s.unwrap_or_else(|| panic!("{text:?} should spot"));
+            assert_eq!(
+                (s.caller.as_str(), s.locator.as_str()),
+                (caller, grid),
+                "{text:?}"
+            );
+        }
+
+        // No sender, or a call that is being asked something.
+        for text in [
+            "CQ CQ CQ",
+            "CQ CQ CQ TEST",
+            "W1AW CQ ZONE?",
+            "W1AW CQ ZONE 5",
+        ] {
+            assert!(mk(text, true).spot_fields(&st).is_none(), "{text:?}");
+        }
+        assert!(mk("K9ABC CQ", true).spot_fields(&st).is_none());
+        assert!(mk("CQ CQ CQ K9ABC K", true).spot_fields(&st).is_none());
+
         // Self-spot suppression.
         assert!(mk("CQ K9ABC CQ", true).spot_fields(&st).is_none());
         assert!(mk("W1AW DE K9ABC 599 CT", true).spot_fields(&st).is_none());
+    }
+
+    /// A complete message as [`jtty_step`] would build it, run through `heard`.
+    fn hear(
+        heard: &mut HeardCalls,
+        id: u64,
+        at_s: u64,
+        text: &str,
+        snr_db: f32,
+        freq_hz: f32,
+    ) -> Option<String> {
+        let mut m = JttyMessage {
+            text: text.into(),
+            message_id: id,
+            freq_hz,
+            snr_db,
+            slot_ms: 1_700_000_000_000 + at_s * 1_000,
+            complete: true,
+            calls: Vec::new(),
+            held: false,
+        };
+        m.held = heard.observe(&m);
+        m.spot_fields(&SpotStation::new("K9ABC", "FN31"))
+            .map(|f| f.caller)
+    }
+
+    #[test]
+    fn a_weak_one_frame_cq_waits_for_a_second_hearing() {
+        let h = &mut HeardCalls::default();
+        // Two different calls at the floor vouch for neither.
+        assert_eq!(hear(h, 1, 0, "CQ FE8IFP CQ", -17.0, 1_462.9), None);
+        assert_eq!(hear(h, 2, 573, "CQ JY1VJD CQ", -17.0, 1_463.1), None);
+        // The same transmission decoded twice is still one hearing.
+        assert_eq!(hear(h, 3, 573, "CQ JY1VJD CQ", -17.0, 1_463.1), None);
+        // Nor is another update of the same message (its start does not move).
+        assert_eq!(hear(h, 2, 573, "CQ JY1VJD CQ", -17.0, 1_463.1), None);
+        // Far away in frequency is another signal.
+        assert_eq!(hear(h, 4, 600, "CQ FE8IFP CQ", -17.0, 2_000.0), None);
+        // Heard again nearby: spotted.
+        let again = hear(h, 5, 620, "CQ JY1VJD CQ", -17.0, 1_470.0);
+        assert_eq!(again.as_deref(), Some("JY1VJD"));
+        // `TU <call> CQ` is one frame too.
+        assert_eq!(hear(h, 6, 700, "TU ED3QOJ CQ", -17.0, 1_500.0), None);
+    }
+
+    #[test]
+    fn the_hold_leaves_strong_and_longer_messages_alone() {
+        let h = &mut HeardCalls::default();
+        for (id, text, snr, call) in [
+            (1, "CQ KD2TT CQ", -7.6, "KD2TT"),
+            (2, "CQ W1AW CQ", -13.8, "W1AW"),
+            (3, "CQ K4RWM EM71", -17.0, "K4RWM"),
+            (4, "CQ CQ CQ DE JA1ABC JA1ABC K", -17.0, "JA1ABC"),
+        ] {
+            let got = hear(h, id, id * 60, text, snr, 1_460.0);
+            assert_eq!(got.as_deref(), Some(call), "{text:?}");
+        }
+        // A strong hearing releases a later weak one, until it expires.
+        let weak = hear(h, 5, 600, "CQ KD2TT CQ", -17.0, 1_460.0);
+        assert_eq!(weak.as_deref(), Some("KD2TT"));
+        assert_eq!(hear(h, 6, 1_201, "CQ KD2TT CQ", -17.0, 1_460.0), None);
+    }
+
+    #[test]
+    fn remembered_calls_stay_bounded() {
+        let h = &mut HeardCalls::default();
+        for i in 0..2 * MAX_SIGHTINGS as u64 {
+            hear(h, i, i, "W1AW DE K1ABC", 0.0, 1_500.0);
+        }
+        assert_eq!(h.sightings.len(), MAX_SIGHTINGS);
     }
 }

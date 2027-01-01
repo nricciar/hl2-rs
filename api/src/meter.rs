@@ -34,6 +34,9 @@
 //!   * **Lower** (LSB) → `[centre − bw, centre]`
 //!   * **Centered** (AM, FM, NFM — both sidebands) → `[centre − bw, centre + bw]`
 //!
+//! `centre` is the receiver's own frequency, **NCO + `offset_hz`**, not the
+//! display centre: a VFO can sit anywhere in the slot's window.
+//!
 //! Passing the wrong orientation is what used to make USB and LSB read
 //! identically (the meter latched onto the *other* sideband's carrier, which
 //! the receiver never passes); the [`PassbandShape`] selects the window.
@@ -123,10 +126,12 @@ pub fn shape_for_mode(mode: &hl2_common::VrxMode) -> PassbandShape {
 ///
 /// * `mags` — the *displayed* band magnitudes (centered: DC at `len/2`).
 ///   Length is `cfg.wideband_bins`, values scaled `0..=65_535`.
+/// * `offset_bins` — the receiver's offset from the NCO (= the display
+///   centre), **in bins**, positive above it. The passband is placed around
+///   `len/2 + offset_bins`.
 /// * `passband_width_bins` — the passband window width, **in bins**, on the
-///   passband side(s) of the display centre (= the tuned frequency). The
-///   caller computes this from the running RX's channel-select bandwidth +
-///   offset, the FFT size, and the bin count: see `hub.rs::run_spectral`.
+///   passband side(s) of the receiver's frequency. The caller computes both
+///   from the receiver's state and the bin width: see `ws.rs::View::meter`.
 ///   For [`PassbandShape::Upper`] / [`PassbandShape::Lower`] this is the
 ///   one-sided width `[0, w]` / `[-w, 0]`; for [`PassbandShape::Centered`]
 ///   it is the half-width, window `[−w, +w]`.
@@ -137,7 +142,8 @@ pub fn shape_for_mode(mode: &hl2_common::VrxMode) -> PassbandShape {
 ///
 /// Returns `(level_db, floor_db)` both in dB relative to full scale
 /// (65_535 = 0 dB). The UI reads the signal-over-floor margin as
-/// `level_db − floor_db`.
+/// `level_db − floor_db`. A passband wholly outside the display reads
+/// `(−120, −120)`: no margin.
 ///
 /// `level` is the **RMS** (root-mean-square) magnitude over the passband
 /// window — the window's *average spectral power*, not a single peak bin.
@@ -146,6 +152,7 @@ pub fn shape_for_mode(mode: &hl2_common::VrxMode) -> PassbandShape {
 /// rather than latching onto the carrier.
 pub fn compute_s_meter(
     mags: &[u16],
+    offset_bins: i64,
     passband_width_bins: usize,
     shape: PassbandShape,
     floor_percentile: usize,
@@ -154,17 +161,18 @@ pub fn compute_s_meter(
         return (-120.0, -120.0);
     }
     let n = mags.len();
-    let c = n / 2;
-    let w = passband_width_bins.min(n);
+    let c = (n / 2) as i64 + offset_bins;
+    let w = passband_width_bins.min(n) as i64;
     // Window bounds depend on which sideband the receiver actually passes.
     let (lo, hi) = match shape {
-        PassbandShape::Lower => (c.saturating_sub(w), c),
-        PassbandShape::Upper => (c, (c + w).min(n - 1)),
-        PassbandShape::Centered => (c.saturating_sub(w), (c + w).min(n - 1)),
+        PassbandShape::Lower => (c - w, c),
+        PassbandShape::Upper => (c, c + w),
+        PassbandShape::Centered => (c - w, c + w),
     };
-    if hi < lo {
+    if hi < 0 || lo >= n as i64 {
         return (-120.0, -120.0);
     }
+    let (lo, hi) = (lo.max(0) as usize, hi.min(n as i64 - 1) as usize);
 
     // Level: RMS magnitude over the passband window (its average power).
     // Sum the *squared* magnitudes then take the root, so the dB conversion
@@ -237,7 +245,7 @@ mod tests {
         // A uniform-weak display: the whole display is the same magnitude,
         // so level = floor exactly (S margin = 0, the "S1" resting read).
         let mags = quiet_band(1024, 200);
-        let (lev, fl) = compute_s_meter(&mags, 64, PassbandShape::Centered, 25);
+        let (lev, fl) = compute_s_meter(&mags, 0, 64, PassbandShape::Centered, 25);
         assert!(
             (lev as f64 - fl as f64).abs() < 1e-9,
             "quiet band: level ({lev}) ≈ floor ({fl})"
@@ -252,7 +260,7 @@ mod tests {
         // be well above the floor (25th percentile of the whole display,
         // which is noise).
         let mags = carrier_at_dc(1024, 3, 100, 60_000);
-        let (lev, fl) = compute_s_meter(&mags, 64, PassbandShape::Centered, 25);
+        let (lev, fl) = compute_s_meter(&mags, 0, 64, PassbandShape::Centered, 25);
         assert!(
             lev > fl + 20.0,
             "carrier-in-band: level {lev} dB must be >20 dB over floor {fl} dB (S-margin)"
@@ -283,7 +291,7 @@ mod tests {
             m[(c + d) % n_bins] = 60_000;
             m[(c - d + n_bins) % n_bins] = 60_000;
         }
-        let (lev, fl) = compute_s_meter(&m, 64, PassbandShape::Centered, 25);
+        let (lev, fl) = compute_s_meter(&m, 0, 64, PassbandShape::Centered, 25);
         // The passband window [c-64, c+64] does NOT include the [c-90, c+90]
         // carrier, so the level is the noise. But the floor is the 25th
         // percentile of the whole display — still noise.
@@ -315,8 +323,8 @@ mod tests {
         //   USB → `[c, c+w]` (which contains the `[c+1, c+w]` line).
         //   LSB → `[c−w, c]` (which does NOT — bin `c` is the carrier,
         //         which SSB suppresses = noise).
-        let (u_lev, u_fl) = compute_s_meter(&usb, w, PassbandShape::Upper, 25);
-        let (l_lev, l_fl) = compute_s_meter(&usb, w, PassbandShape::Lower, 25);
+        let (u_lev, u_fl) = compute_s_meter(&usb, 0, w, PassbandShape::Upper, 25);
+        let (l_lev, l_fl) = compute_s_meter(&usb, 0, w, PassbandShape::Lower, 25);
 
         // USB: the line is in `[c+1, c+w]` ⊂ USB window, so level >> floor.
         assert!(
@@ -353,8 +361,8 @@ mod tests {
         for d in 1..=w {
             lsb[c - d] = sig;
         }
-        let (l_lev, l_fl) = compute_s_meter(&lsb, w, PassbandShape::Lower, 25);
-        let (u_lev, u_fl) = compute_s_meter(&lsb, w, PassbandShape::Upper, 25);
+        let (l_lev, l_fl) = compute_s_meter(&lsb, 0, w, PassbandShape::Lower, 25);
+        let (u_lev, u_fl) = compute_s_meter(&lsb, 0, w, PassbandShape::Upper, 25);
         assert!(
             l_lev > l_fl + 20.0,
             "LSB should read the lower-side line: level {l_lev} > floor {l_fl} + 20"
@@ -392,8 +400,8 @@ mod tests {
 
         let quiet = am_frame(side_quiet);
         let loud = am_frame(side_loud);
-        let (q_lev, q_fl) = compute_s_meter(&quiet, span, PassbandShape::Centered, 25);
-        let (l_lev, l_fl) = compute_s_meter(&loud, span, PassbandShape::Centered, 25);
+        let (q_lev, q_fl) = compute_s_meter(&quiet, 0, span, PassbandShape::Centered, 25);
+        let (l_lev, l_fl) = compute_s_meter(&loud, 0, span, PassbandShape::Centered, 25);
 
         // Both frames sit above their floor (there is a real signal present).
         assert!(q_lev > q_fl, "quiet AM: level {q_lev} above floor {q_fl}");
@@ -422,7 +430,7 @@ mod tests {
         let sig = 60_000u16;
         let mut tone = vec![noise; n_bins];
         tone[c] = sig; // one line at the carrier bin (upper-side window start)
-        let (lev, _fl) = compute_s_meter(&tone, w, PassbandShape::Upper, 25);
+        let (lev, _fl) = compute_s_meter(&tone, 0, w, PassbandShape::Upper, 25);
         // level is `20·log10(sig / sqrt(w) / full)` roughly; peak was sig.
         let expected_damping = 10.0 * (w as f64).log10();
         let sig_peak_db = 20.0 * ((sig as f64 / 65_535.0).log10());
@@ -431,5 +439,19 @@ mod tests {
             "one-line RMS level {lev} dB ≈ peak {sig_peak_dB:.1} − {expected_damping:.1} dB",
             sig_peak_dB = sig_peak_db
         );
+    }
+
+    #[test]
+    fn offset_window_is_clipped_to_the_display() {
+        // A receiver near the edge is measured over the part still shown;
+        // one wholly past it has nothing to measure.
+        let mut m = vec![100u16; 1024];
+        m[1014..].fill(20_000);
+        let (lev, fl) = compute_s_meter(&m, 502, 64, PassbandShape::Upper, 25);
+        assert!(lev > fl + 40.0, "edge signal: level {lev} floor {fl}");
+        for off in [-600, 600] {
+            let r = compute_s_meter(&m, off, 64, PassbandShape::Centered, 25);
+            assert_eq!(r, (-120.0, -120.0));
+        }
     }
 }
