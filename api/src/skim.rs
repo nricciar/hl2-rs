@@ -281,7 +281,8 @@ fn post_kinds(list: Option<&str>, cw_spot: Option<&str>) -> Vec<SkimKind> {
 }
 
 /// Turns a slot's spottable stations into shadow-log rows and (opt-in) PSK
-/// Reporter spots, once per `(call, band, mode)` per [`Spotter::DEDUP_SECS`].
+/// Reporter spots, after a short settle hold ([`Spotter::HOLD_SECS`]) and
+/// once per `(call, band, mode)` per [`Spotter::DEDUP_SECS`].
 struct Spotter {
     slot: u8,
     pskrep: SharedPsk,
@@ -291,6 +292,10 @@ struct Spotter {
     cw_log_path: Option<PathBuf>,
     /// Kinds to post as well as log.
     post: Vec<SkimKind>,
+    /// `(call, band, mode)` → when it first became `spottable` (must stay
+    /// spottable for [`Self::HOLD_SECS`] before posting/logging, so a follow-up
+    /// `599` or competing variant can veto an early mistake).
+    pending: std::collections::HashMap<(String, u32, &'static str), Instant>,
     /// `(call, band, mode)` → epoch seconds it was last spotted.
     recent: std::collections::HashMap<(String, u32, &'static str), u64>,
 }
@@ -300,6 +305,11 @@ impl Spotter {
     /// slotted digital modes' 5 min: a contest run sits on one frequency for
     /// hours.
     const DEDUP_SECS: u64 = 600;
+    /// Settle hold before posting or shadow-logging a newly spottable call.
+    const HOLD_SECS: u64 = 5;
+    /// Convert 47 Hz skimmer-bin SNR to 2500 Hz PSK Reporter reference
+    /// bandwidth (`10 * log10(47 / 2500) ≈ -17.3 dB`).
+    const PSKREP_SNR_OFFSET_DB: i16 = 17;
 
     fn from_env(slot: u8, pskrep: SharedPsk) -> Self {
         let path = |name: &str| {
@@ -317,20 +327,38 @@ impl Spotter {
                 var("HL2_SKIM_SPOT").as_deref(),
                 var("HL2_CW_SPOT").as_deref(),
             ),
+            pending: Default::default(),
             recent: Default::default(),
         }
     }
 
     fn offer(&mut self, spots: &[(SkimSpot, SpotInfo)]) {
-        if self.log_path.is_none() && self.cw_log_path.is_none() && self.post.is_empty() {
-            return;
-        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        self.offer_at(spots, now, Instant::now());
+    }
+
+    fn offer_at(&mut self, spots: &[(SkimSpot, SpotInfo)], now: u64, mono: Instant) {
+        if self.log_path.is_none() && self.cw_log_path.is_none() && self.post.is_empty() {
+            return;
+        }
         self.recent
             .retain(|_, &mut t| now.saturating_sub(t) < Self::DEDUP_SECS);
+
+        let hold = Duration::from_secs(Self::HOLD_SECS);
+        let live_keys: std::collections::HashSet<(String, u32, &'static str)> = spots
+            .iter()
+            .filter_map(|(s, _)| {
+                let call = s.callsign.as_deref().filter(|_| s.spottable)?;
+                Some((call.to_string(), pskrep::band_of(s.freq_hz), report_mode(s)))
+            })
+            .collect();
+        // Cancel any pending spot whose station is no longer spottable (e.g.
+        // a following `599` flipped it to Addressee or a rival lowered Conf).
+        self.pending.retain(|k, _| live_keys.contains(k));
+
         for (s, info) in spots {
             let Some(call) = s.callsign.as_deref() else {
                 continue;
@@ -343,8 +371,15 @@ impl Spotter {
             if self.recent.contains_key(&key) {
                 continue;
             }
+            let first = *self.pending.entry(key.clone()).or_insert(mono);
+            if mono.duration_since(first) < hold {
+                continue;
+            }
+            self.pending.remove(&key);
             self.recent.insert(key, now);
 
+            let snr_2500 =
+                (s.snr_db - Self::PSKREP_SNR_OFFSET_DB).clamp(i8::MIN as i16, i8::MAX as i16) as i8;
             let posted = self.post.contains(&s.mode.kind())
                 && self
                     .pskrep
@@ -354,7 +389,7 @@ impl Spotter {
                         caller: call.to_string(),
                         locator: String::new(),
                         freq_hz: s.freq_hz,
-                        snr: s.snr_db.clamp(i8::MIN as i16, i8::MAX as i16) as i8,
+                        snr: snr_2500,
                         time_epoch: now as u32,
                         mode: mode.into(),
                     });
@@ -509,6 +544,84 @@ mod tests {
             let counts: Vec<usize> = text.lines().map(|l| l.split(',').count()).collect();
             assert_eq!(counts, vec![columns; 2], "{text}");
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn spotter_holds_for_five_seconds_and_converts_snr_to_2500hz() {
+        use super::*;
+        let mut psk = crate::pskrep_hook::Pskrep::from_env();
+        psk.station.callsign = "K9ABC".into();
+        psk.enabled = true;
+        let psk = Arc::new(StdMutex::new(psk));
+        let path = std::env::temp_dir().join(format!("hl2-skim-hold-{}.csv", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        let mut sp = Spotter {
+            slot: 0,
+            pskrep: psk.clone(),
+            log_path: Some(path.clone()),
+            cw_log_path: None,
+            post: vec![SkimKind::Cw],
+            pending: Default::default(),
+            recent: Default::default(),
+        };
+        let mk = |call: &str, spottable: bool| {
+            (
+                SkimSpot {
+                    id: 1,
+                    slot: 0,
+                    mode: hl2_common::SkimMode::Cw,
+                    freq_hz: 14_025_000,
+                    callsign: Some(call.into()),
+                    text: format!("CQ DE {call} {call} K"),
+                    snr_db: 22,
+                    wpm: 25,
+                    active: true,
+                    confidence: if spottable { 92 } else { 70 },
+                    spottable,
+                },
+                SpotInfo {
+                    sightings: 2,
+                    freq_std_hz: 3.0,
+                    reason: if spottable { "" } else { "close variant" },
+                },
+            )
+        };
+
+        let t0 = Instant::now();
+        // First seen at t=0: held (neither posted nor shadow-logged).
+        sp.offer_at(&[mk("K1ABC", true)], 1_700_000_000, t0);
+        assert!(psk.lock().unwrap().reporter.is_empty());
+        assert!(!path.exists());
+
+        // Vetoed at t=3s: cancelled!
+        sp.offer_at(
+            &[mk("K1ABC", false)],
+            1_700_000_003,
+            t0 + Duration::from_secs(3),
+        );
+        sp.offer_at(
+            &[mk("K1ABC", true)],
+            1_700_000_006,
+            t0 + Duration::from_secs(6),
+        );
+        assert!(
+            psk.lock().unwrap().reporter.is_empty(),
+            "hold must restart after veto"
+        );
+
+        // Still spottable 5s later (t=11s): posts with 2500 Hz SNR (22 - 17 = 5 dB) and logs.
+        sp.offer_at(
+            &[mk("K1ABC", true)],
+            1_700_000_011,
+            t0 + Duration::from_secs(11),
+        );
+        let queued = psk.lock().unwrap().reporter.drain();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].caller, "K1ABC");
+        assert_eq!(queued[0].snr, 5);
+        assert!(path.exists());
         let _ = std::fs::remove_file(&path);
     }
 

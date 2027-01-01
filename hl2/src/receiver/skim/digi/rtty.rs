@@ -402,6 +402,10 @@ impl Framer {
         // Nobody sends the blank (all space); inverted diddles look like it.
         if level(at(6)) <= 0.0 || level(hold) <= 0.0 || value == 0 {
             self.note(false);
+            if self.locked() {
+                let end_ms = now_ms - (r.head - at(6)) as f64 / TAP_RATE * 1000.0;
+                self.push_drop(spb, end_ms);
+            }
             return None;
         }
         self.note(true);
@@ -415,6 +419,24 @@ impl Framer {
         Some((0..7).map(|b| r.at(at(b)).loser).sum::<f32>() / 7.0)
     }
 
+    /// Emit a dropped-character sentinel (`'\u{FFFD}'`) so callsign evidence
+    /// marks any adjacent word as clipped (prevents `VE6AV` → `VE6A`).
+    fn push_drop(&mut self, spb: f32, end_ms: f64) {
+        if self.pending.last().is_some_and(|c| c.ch == '\u{FFFD}') {
+            return;
+        }
+        if self.pending.len() >= PENDING_CAP {
+            self.pending.remove(0);
+        }
+        let bit_ms = spb as f64 / TAP_RATE * 1000.0;
+        self.pending.push(TimedChar {
+            ch: '\u{FFFD}',
+            start_ms: end_ms - 7.0 * bit_ms,
+            end_ms,
+            conf: 0.0,
+        });
+    }
+
     /// Turn the framed value into text.
     fn character(&mut self, value: u8, conf: f32, spb: f32, end_ms: f64) {
         match value {
@@ -426,7 +448,11 @@ impl Framer {
                 if v == SPACE {
                     self.figs = false;
                 }
-                if ch == '\0' || conf < MIN_CONF {
+                if ch == '\0' {
+                    return;
+                }
+                if conf < MIN_CONF {
+                    self.push_drop(spb, end_ms);
                     return;
                 }
                 if self.pending.len() >= PENDING_CAP {

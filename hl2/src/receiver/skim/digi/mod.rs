@@ -201,6 +201,10 @@ impl Track {
     /// Take in freshly decoded characters.
     fn add_text(&mut self, chars: &[TimedChar]) {
         for c in chars {
+            // Dropped-character markers inform callsign evidence only, not display text.
+            if c.ch == '\u{FFFD}' {
+                continue;
+            }
             // One line, so runs of space and line breaks are one space.
             if !(c.ch == ' ' && (self.text.is_empty() || self.text.ends_with(' '))) {
                 self.text.push(c.ch);
