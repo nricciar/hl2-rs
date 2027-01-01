@@ -459,6 +459,7 @@ mod tests {
             slot_ms: 1_700_000_015_000,
             complete,
             calls: Vec::new(),
+            held: false,
         };
         let s = spot(&mk("CQ R7IW CQ LN35", true), 14_090_000).expect("JTTY CQ spots");
         assert_eq!(s.caller, "R7IW");
@@ -466,6 +467,11 @@ mod tests {
         assert_eq!(s.freq_hz, 14_091_500);
         assert_eq!(s.mode, "JTTY");
         assert!(spot(&mk("CQ R7IW CQ LN35", false), 14_090_000).is_none());
+        let held = JttyMessage {
+            held: true,
+            ..mk("CQ R7IW CQ", true)
+        };
+        assert!(spot(&held, 14_090_000).is_none());
         assert!(spot(&mk("CQ K9ABC CQ", true), 14_090_000).is_none());
     }
 

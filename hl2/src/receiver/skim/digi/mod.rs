@@ -644,7 +644,7 @@ impl DigiSkimmer {
             id,
             kind,
             hz,
-            ev: CallEvidence::default(),
+            ev: CallEvidence::new(kind),
         });
         id
     }
