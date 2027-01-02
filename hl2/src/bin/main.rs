@@ -354,7 +354,7 @@ async fn main() {
                         rate_hz: 4_800,
                         gain_db: 0.0,
                     },
-                    tap: None,
+                    ..Default::default()
                 };
                 VirtualReceiver::new(cfg, sink).expect("build virtual receiver")
             };
@@ -569,6 +569,7 @@ async fn main() {
                     gain_db: 0.0,
                 },
                 tap,
+                ..Default::default()
             };
             let rx = VirtualReceiver::new(cfg, Box::new(DropSink::new()))
                 .expect("build ft8 virtual receiver");

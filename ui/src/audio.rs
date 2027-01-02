@@ -1,6 +1,6 @@
 //! Web Audio playback for the virtual receiver (the `CH_AUDIO` stream).
 //!
-//! The server emits mono `i16` frames at a fixed sample rate (4 800 Hz). Rather
+//! The server emits mono `i16` frames at a fixed sample rate per mode (4.8, 12 or 16 kHz). Rather
 //! than a single long-lived `AudioBufferSourceNode` (which has to be
 //! re-created whenever the stream rate changes), this module keeps a
 //! `GainNode` master and, per incoming frame, appends a fresh

@@ -295,6 +295,9 @@ pub enum VrxMode {
     /// FM AX.25 / APRS (1200-baud Bell 202 AFSK over 12 kHz NFM).
     #[serde(alias = "aprs_fm")]
     AprsFm,
+    /// FreeDV RADE V2 digital voice (USB): the audio is the decoded 16 kHz
+    /// speech, and the decode log gets one row per over.
+    Rade,
 }
 
 /// A client's request to create (or update) the single virtual receiver

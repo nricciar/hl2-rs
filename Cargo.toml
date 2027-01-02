@@ -5,7 +5,8 @@ members = [
     "api",
     "ui",
     "pskrep",
-    "deepcw"
+    "deepcw",
+    "rade"
 ]
 # The Teensy firmware is a standalone `no_std` crate that compiles for
 # `thumbv7em-none-eabihf`, so it stays out of the x86 workspace.
@@ -36,6 +37,10 @@ features = ["derive"]
 version = "1"
 features = ["full"]
 
+# RADE V2 digital-voice receiver (GPL / BSD; part of the default `digital`).
+[workspace.dependencies.hl2-rade]
+path = "rade"
+
 # AGPL-3.0-only neural CW decoder; reachable only via the opt-in `cw` feature.
 [workspace.dependencies.hl2-deepcw]
 path = "deepcw"
@@ -45,6 +50,9 @@ path = "deepcw"
 # skimmer and times out the deepcw tests under a plain `cargo test`. Build just
 # the model stack optimized in dev/test; everything else keeps the default.
 [profile.dev.package.hl2-deepcw]
+opt-level = 3
+# Likewise the RADE voice decoder, which has to keep up with real time.
+[profile.dev.package.hl2-rade]
 opt-level = 3
 [profile.dev.package.rustfft]
 opt-level = 3

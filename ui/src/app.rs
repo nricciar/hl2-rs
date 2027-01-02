@@ -49,6 +49,7 @@ enum VrxModeChoice {
     Vara,
     AprsHf,
     AprsFm,
+    Rade,
 }
 
 /// Each tick on the S-meter bar: `(label, position)` where `position` is
@@ -128,6 +129,7 @@ impl VrxModeChoice {
             VrxModeChoice::Vara => "vara",
             VrxModeChoice::AprsHf => "aprshf",
             VrxModeChoice::AprsFm => "aprsfm",
+            VrxModeChoice::Rade => "rade",
         }
     }
     fn parse(s: &str) -> Self {
@@ -148,6 +150,7 @@ impl VrxModeChoice {
             "vara" => VrxModeChoice::Vara,
             "aprshf" | "aprs_hf" => VrxModeChoice::AprsHf,
             "aprsfm" | "aprs_fm" => VrxModeChoice::AprsFm,
+            "rade" => VrxModeChoice::Rade,
             _ => VrxModeChoice::Usb,
         }
     }
@@ -167,7 +170,8 @@ impl VrxModeChoice {
             | VrxModeChoice::Q65
             | VrxModeChoice::Jtty
             | VrxModeChoice::Vara
-            | VrxModeChoice::AprsHf => 3_000,
+            | VrxModeChoice::AprsHf
+            | VrxModeChoice::Rade => 3_000,
             VrxModeChoice::Usb | VrxModeChoice::Lsb => 2_600,
         }
     }
@@ -234,7 +238,7 @@ impl Vfo {
 const DECODE_LOG_CAP: usize = 200;
 
 /// Modes that write to the decode log, in filter order.
-const LOG_MODES: [hl2_common::VrxMode; 10] = [
+const LOG_MODES: [hl2_common::VrxMode; 11] = [
     hl2_common::VrxMode::Ft8,
     hl2_common::VrxMode::Ft4,
     hl2_common::VrxMode::Js8,
@@ -245,6 +249,7 @@ const LOG_MODES: [hl2_common::VrxMode; 10] = [
     hl2_common::VrxMode::Vara,
     hl2_common::VrxMode::AprsHf,
     hl2_common::VrxMode::AprsFm,
+    hl2_common::VrxMode::Rade,
 ];
 
 /// Add decoded rows to the log, latest activity last. A row continuing a
@@ -1113,6 +1118,7 @@ impl Shared {
                 hl2_common::VrxMode::Vara => VrxModeChoice::Vara,
                 hl2_common::VrxMode::AprsHf => VrxModeChoice::AprsHf,
                 hl2_common::VrxMode::AprsFm => VrxModeChoice::AprsFm,
+                hl2_common::VrxMode::Rade => VrxModeChoice::Rade,
             };
             cfg.insert(
                 slot,
@@ -1429,6 +1435,7 @@ impl Shared {
                 VrxModeChoice::Vara => hl2_common::VrxMode::Vara,
                 VrxModeChoice::AprsHf => hl2_common::VrxMode::AprsHf,
                 VrxModeChoice::AprsFm => hl2_common::VrxMode::AprsFm,
+                VrxModeChoice::Rade => hl2_common::VrxMode::Rade,
                 VrxModeChoice::Usb => hl2_common::VrxMode::Usb,
             },
             bw_hz: c.bw_hz,
@@ -1840,6 +1847,7 @@ fn vrx_cmd_msg(slot: u8, offset_hz: i32, mode: &str, bw_hz: u32, gain_db: f32) -
         "vara" => hl2_common::VrxMode::Vara,
         "aprshf" | "aprs_hf" => hl2_common::VrxMode::AprsHf,
         "aprsfm" | "aprs_fm" => hl2_common::VrxMode::AprsFm,
+        "rade" => hl2_common::VrxMode::Rade,
         _ => hl2_common::VrxMode::Usb,
     };
     let cfg = hl2_common::VrxCfg {
@@ -2744,6 +2752,7 @@ fn vrx_mode_label(m: &hl2_common::VrxMode) -> String {
         hl2_common::VrxMode::Vara => "VARA".to_string(),
         hl2_common::VrxMode::AprsHf => "APRS HF".to_string(),
         hl2_common::VrxMode::AprsFm => "APRS FM".to_string(),
+        hl2_common::VrxMode::Rade => "RADE".to_string(),
         hl2_common::VrxMode::Am => "AM".to_string(),
         hl2_common::VrxMode::Fm => "FM".to_string(),
         hl2_common::VrxMode::FmNarrow => "NFM".to_string(),
@@ -3027,6 +3036,7 @@ pub fn app() -> Html {
                 | hl2_common::VrxMode::Vara
                 | hl2_common::VrxMode::AprsHf
                 | hl2_common::VrxMode::AprsFm
+                | hl2_common::VrxMode::Rade
         )
     };
     let digital_on: bool = sh13.vrx.borrow().values().any(|v| is_digital(v.mode))
@@ -3507,6 +3517,7 @@ pub fn app() -> Html {
                               <option value="vara">{"VARA"}</option>
                               <option value="aprshf">{"APRS HF"}</option>
                               <option value="aprsfm">{"APRS FM"}</option>
+                              <option value="rade">{"RADE"}</option>
                           </select>
                      </div>
                      <div class="cfg-block">
