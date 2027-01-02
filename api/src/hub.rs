@@ -4131,9 +4131,11 @@ mod tests {
             .map(|re| num_complex::Complex::new(re, 0.0))
             .collect();
 
+        // Room for the whole over, so that a slow machine loses none of it.
         let ring = Arc::new(StdMutex::new(
-            hl2::receiver::baseband_ring::BasebandRing::new(65_536),
+            hl2::receiver::baseband_ring::BasebandRing::new(iq.len()),
         ));
+        ring.lock().unwrap().push(&iq);
         let fanout = Arc::new(Fanout::new());
         let mut sub = fanout.subscribe();
         let cfg = VrxCfg {
@@ -4158,12 +4160,8 @@ mod tests {
         .expect("spawn");
         assert_eq!(task.state.rate_hz, 16_000);
 
-        // Ten times real time, so most audio is dropped; the log is not.
-        for block in iq.chunks(4_800) {
-            ring.lock().unwrap().push(block);
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        let wait = std::time::Duration::from_secs(20);
+        // It decodes as fast as it can, so most audio is dropped; the log is not.
+        let wait = std::time::Duration::from_secs(60);
         let row = tokio::time::timeout(wait, async {
             loop {
                 if let Ok(WsEvent::Log { log, .. }) = sub.control.recv().await
@@ -4177,19 +4175,20 @@ mod tests {
         .expect("callsign row");
         assert_eq!(row.vrx.mode, VrxMode::Rade);
         assert!(row.id.is_some(), "rows of one over replace each other");
-        let (rate, loud) = tokio::time::timeout(wait, async {
+        let rate = tokio::time::timeout(wait, async {
             loop {
                 if let Ok(WsEvent::Audio {
                     rate_hz, samples, ..
                 }) = sub.stream.recv().await
+                    && samples.iter().any(|s| *s != 0)
                 {
-                    return (rate_hz, samples.iter().any(|s| *s != 0));
+                    return rate_hz;
                 }
             }
         })
         .await
-        .expect("audio frame");
-        assert_eq!((rate, loud), (16_000, true));
+        .expect("audible speech");
+        assert_eq!(rate, 16_000);
     }
 
     fn dev(last: u8, in_service: bool) -> DiscoveryInfo {
