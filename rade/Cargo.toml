@@ -1,0 +1,16 @@
+[package]
+name = "hl2-rade"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later AND BSD-2-Clause AND BSD-3-Clause"
+description = "Pure-Rust FreeDV RADE V2 receiver (modem, neural decoder, FARGAN vocoder, callsign channel)"
+
+# No C, no Python, no build script. See README.md for where the code and the
+# weights in `assets/` come from, and `licenses/` for the notices that must
+# travel with binaries.
+
+[dependencies]
+num-complex = "0.4"
+
+[lints.rust]
+unsafe_code = "forbid"

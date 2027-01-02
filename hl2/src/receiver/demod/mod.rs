@@ -22,8 +22,8 @@
 //! * **`AudioEngine`** — the mode-agnostic tail (DC-block + RMS AGC +
 //!   pre-AGC [`RawSampleTap`] + `i16` sink write). See [`engine`].
 //! * **`StandardDemod<C>`** — composes the two into a full [`Demodulator`].
-//!   This is the only `Demodulator` impl in the crate; a new mode does not
-//!   need one.
+//!   A new mode does not need its own `Demodulator` impl; the one exception is
+//!   [`rade`], whose output is decoded speech in blocks.
 //! * **[`make_demod`] / [`make_demod_tap`]** (above) — the per-`Mode` dispatch
 //!   that builds a mode's core, sanity-checks the rate, and hands it to the
 //!   shared audio tail via [`DemodCore::demodulator`]. A new mode adds a
@@ -50,6 +50,9 @@ pub mod digital;
 pub mod dsp;
 pub mod engine;
 pub mod fm;
+/// FreeDV RADE V2 digital voice. `rade` feature.
+#[cfg(feature = "rade")]
+pub mod rade;
 pub mod ssb;
 
 use ::core::fmt;
@@ -193,8 +196,16 @@ pub fn make_demod_tap(
     audio: AudioConfig,
     tap: Option<Arc<dyn RawSampleTap>>,
 ) -> Result<Box<dyn Demodulator>, DemodError> {
+    // RADE's decimation is to its modem rate, which it checks itself.
+    #[cfg(feature = "rade")]
+    if mode == Mode::Rade {
+        let demod = rade::RadeDemod::new(source_rate_hz, source_center_hz, audio, None)?;
+        return Ok(Box::new(demod));
+    }
     ensure_decimable(source_rate_hz, audio)?;
     Ok(match mode {
+        #[cfg(feature = "rade")]
+        Mode::Rade => unreachable!("handled above"),
         #[cfg(feature = "ft8")]
         Mode::Ft8 => digital::DigitalCore::new(source_rate_hz, source_center_hz, audio, "ft8")
             .demodulator(audio, tap),

@@ -106,6 +106,9 @@ pub mod jtty;
 /// Q65 slot decoder (`mfsk-core`). `q65` feature.
 #[cfg(feature = "q65")]
 pub mod q65;
+/// What a RADE V2 voice receiver reports (`hl2-rade`). `rade` feature.
+#[cfg(feature = "rade")]
+pub mod rade;
 pub mod sink;
 /// Wideband RTTY / PSK skimmer, and the callsign and noise-floor code it
 /// shares with the CW one. `skim` feature (part of `digital`; GPL only).
@@ -227,6 +230,8 @@ pub use q65::{
     SharedDecoder as Q65SharedDecoder, closed_slot_for as q65_closed_slot_for,
     decode_closed_slot as q65_decode_closed_slot, shared as q65_shared,
 };
+#[cfg(feature = "rade")]
+pub use rade::{RADE_AUDIO_RATE_HZ, RadeLog, RadeMessage, RadeMonitor};
 #[cfg(feature = "vara")]
 pub use vara::{
     TncCommandOutcome, VARA_SAMPLE_RATE_HZ, VARA_TNC_VERSION, VaraCompression, VaraConfig,
@@ -329,6 +334,10 @@ pub enum Mode {
     /// FM AX.25 / APRS: 1200-baud Bell 202 AFSK over 12 kHz NFM. Requires `ax25`.
     #[cfg(feature = "ax25")]
     AprsFm,
+    /// FreeDV RADE V2 digital voice (USB on every band): decoded to 16 kHz
+    /// speech by the demodulator itself ([`demod::rade`]). Requires `rade`.
+    #[cfg(feature = "rade")]
+    Rade,
 }
 
 impl Mode {
@@ -363,6 +372,8 @@ impl Mode {
             Mode::AprsHf => 3_000,
             #[cfg(feature = "ax25")]
             Mode::AprsFm => 5_000,
+            #[cfg(feature = "rade")]
+            Mode::Rade => 3_000,
         }
     }
 
@@ -395,6 +406,8 @@ impl Mode {
             Mode::AprsHf => Some(Sideband::Usb),
             #[cfg(feature = "ax25")]
             Mode::AprsFm => None,
+            #[cfg(feature = "rade")]
+            Mode::Rade => Some(Sideband::Usb),
         }
     }
 }
@@ -436,6 +449,10 @@ pub struct ReceiverConfig {
     /// Optional pre-AGC raw-sample tap for FT8/JS8/FT4 decode (see
     /// [`RawSampleTap`]). `None` for plain SSB / AM / FM.
     pub tap: Option<Arc<dyn RawSampleTap>>,
+    /// Where a [`Mode::Rade`] receiver reports what it hears. Other modes
+    /// ignore it.
+    #[cfg(feature = "rade")]
+    pub rade: Option<RadeMonitor>,
 }
 
 impl Default for ReceiverConfig {
@@ -450,6 +467,8 @@ impl Default for ReceiverConfig {
             bandwidth_hz: None,
             audio: AudioConfig::default(),
             tap: None,
+            #[cfg(feature = "rade")]
+            rade: None,
         }
     }
 }
@@ -461,6 +480,27 @@ impl ReceiverConfig {
     pub fn bandwidth(&self) -> u32 {
         self.bandwidth_hz
             .unwrap_or_else(|| self.mode.default_bandwidth_hz())
+    }
+
+    /// Build the demodulator this configuration describes.
+    fn demodulator(&self) -> Result<Box<dyn Demodulator>, ReceiverError> {
+        #[cfg(feature = "rade")]
+        if self.mode == Mode::Rade {
+            return Ok(Box::new(demod::rade::RadeDemod::new(
+                self.source_rate_hz,
+                self.source_center_hz,
+                self.audio,
+                self.rade.clone(),
+            )?));
+        }
+        make_demod_tap(
+            self.mode,
+            self.source_rate_hz,
+            self.source_center_hz,
+            self.bandwidth(),
+            self.audio,
+            self.tap.clone(),
+        )
     }
 }
 
@@ -478,16 +518,7 @@ pub struct VirtualReceiver {
 impl VirtualReceiver {
     /// Create a receiver with the given config and sink.
     pub fn new(cfg: ReceiverConfig, sink: Box<dyn AudioSink>) -> Result<Self, ReceiverError> {
-        let mode = cfg.mode;
-        let tap = cfg.tap.clone();
-        let demod = make_demod_tap(
-            mode,
-            cfg.source_rate_hz,
-            cfg.source_center_hz,
-            cfg.bandwidth(),
-            cfg.audio,
-            tap,
-        )?;
+        let demod = cfg.demodulator()?;
         Ok(Self {
             cfg,
             demod,
@@ -562,20 +593,12 @@ impl VirtualReceiver {
     /// An explicit bandwidth override is retained; `None` uses each mode's default.
     /// Success discards old DSP state and buffered audio; errors leave it unchanged.
     pub fn set_mode(&mut self, mode: Mode) -> Result<(), ReceiverError> {
-        let bw = self
-            .cfg
-            .bandwidth_hz
-            .unwrap_or_else(|| mode.default_bandwidth_hz());
-        let new_demod = make_demod_tap(
+        let cfg = ReceiverConfig {
             mode,
-            self.cfg.source_rate_hz,
-            self.cfg.source_center_hz,
-            bw,
-            self.cfg.audio,
-            self.cfg.tap.clone(),
-        )?;
-        self.demod = new_demod;
-        self.cfg.mode = mode;
+            ..self.cfg.clone()
+        };
+        self.demod = cfg.demodulator()?;
+        self.cfg = cfg;
         Ok(())
     }
 
@@ -587,16 +610,12 @@ impl VirtualReceiver {
         if source_rate_hz == self.cfg.source_rate_hz {
             return Ok(());
         }
-        let new_demod = make_demod_tap(
-            self.cfg.mode,
+        let cfg = ReceiverConfig {
             source_rate_hz,
-            self.cfg.source_center_hz,
-            self.cfg.bandwidth(),
-            self.cfg.audio,
-            self.cfg.tap.clone(),
-        )?;
-        self.demod = new_demod;
-        self.cfg.source_rate_hz = source_rate_hz;
+            ..self.cfg.clone()
+        };
+        self.demod = cfg.demodulator()?;
+        self.cfg = cfg;
         Ok(())
     }
 

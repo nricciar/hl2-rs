@@ -2503,6 +2503,7 @@ async fn spawn_vrx(
         VrxMode::Vara => (Mode::Vara, VRX_FT8_RATE_HZ),
         VrxMode::AprsHf => (Mode::AprsHf, VRX_FT8_RATE_HZ),
         VrxMode::AprsFm => (Mode::AprsFm, VRX_FT8_RATE_HZ),
+        VrxMode::Rade => (Mode::Rade, hl2::receiver::RADE_AUDIO_RATE_HZ),
     };
     let state = VrxState {
         slot: cfg.slot,
@@ -2519,6 +2520,8 @@ async fn spawn_vrx(
         slot: cfg.slot,
         offset: offset.clone(),
     };
+    // RADE decodes in the demodulator itself, which reports through this.
+    let rade = (cfg.mode == VrxMode::Rade).then(hl2::receiver::RadeMonitor::default);
     let (tap, decode_task): (
         Option<std::sync::Arc<dyn hl2::receiver::RawSampleTap>>,
         Option<DecodeTask>,
@@ -2677,6 +2680,18 @@ async fn spawn_vrx(
             );
             (Some(tap), Some(task))
         }
+        VrxMode::Rade => {
+            let task = rade.clone().map(|monitor| {
+                spawn_rade_log(
+                    monitor,
+                    fanout.clone(),
+                    state,
+                    owner.clone(),
+                    vrx_rf.clone(),
+                )
+            });
+            (None, task)
+        }
         _ => (None, None),
     };
     let rx_cfg = ReceiverConfig {
@@ -2699,8 +2714,12 @@ async fn spawn_vrx(
             gain_db: cfg.gain_db,
         },
         tap,
+        rade,
     };
-    let (sink, buf) = BufSink::pair(hl2::receiver::BUF_SINK_DEFAULT_CAP);
+    // At least 250 ms: RADE speech comes in 640-sample blocks, two of which
+    // would already overflow the default.
+    let sink_cap = hl2::receiver::BUF_SINK_DEFAULT_CAP.max(rate_hz as usize / 4);
+    let (sink, buf) = BufSink::pair(sink_cap);
     let rx = VirtualReceiver::new(rx_cfg, Box::new(sink))
         .map_err(|e| format!("vrx build failed: {e}"))?;
 
@@ -2774,6 +2793,8 @@ async fn spawn_vrx(
     let slot = cfg.slot;
     let rate_u16 = state.rate_hz as u16;
     let audio_owner = owner.clone();
+    // 40 ms per 24 ms tick, so a late tick can be caught up.
+    let max_frame = (state.rate_hz as usize / 25).max(480);
     let fanout_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(tokio::time::Duration::from_millis(24));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2788,7 +2809,7 @@ async fn spawn_vrx(
                 let _ = buf2.drain(n);
                 continue;
             }
-            let max = n.min(480);
+            let max = n.min(max_frame);
             let samples = buf2.drain(max);
             if samples.is_empty() {
                 continue;
@@ -2875,6 +2896,7 @@ fn spawn_slot_auto_bank(
                     gain_db: 0.0,
                 },
                 tap: Some(tap),
+                rade: None,
             };
             let mut rx = VirtualReceiver::new(rx_cfg, Box::new(DropSink))
                 .map_err(|e| format!("auto fm build failed: {e}"))?;
@@ -3773,6 +3795,58 @@ fn spawn_vara_decode(
     }
 }
 
+/// Forward what a RADE receiver hears to the decode log: one row per over,
+/// updated as it develops. The decoding itself happens on the demod thread.
+///
+/// Nothing here goes near PSK Reporter: RADE stations are only logged.
+fn spawn_rade_log(
+    monitor: hl2::receiver::RadeMonitor,
+    fanout: std::sync::Arc<Fanout>,
+    vrx: VrxState,
+    owner: ClientId,
+    rf: RfRef,
+) -> DecodeTask {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let th = std::thread::Builder::new()
+        .name(format!("vrx-rade-log-rx{}", vrx.slot))
+        .spawn(move || {
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let msgs = match monitor.lock() {
+                    Ok(mut log) => log.drain(),
+                    Err(_) => return,
+                };
+                if msgs.is_empty() {
+                    continue;
+                }
+                let mut vrx = vrx;
+                vrx.offset_hz = rf.offset_hz();
+                if std::env::var("HL2_DEBUG").is_ok() {
+                    for m in &msgs {
+                        eprintln!(
+                            "[HUB] rade {} Hz ({:+.1} dB): {}",
+                            rf.rf_hz(),
+                            m.snr_db,
+                            m.text
+                        );
+                    }
+                }
+                let _ = fanout.send(WsEvent::Log {
+                    owner: Some(owner.clone()),
+                    log: hl2_common::DecodeLog {
+                        decodes: msgs.iter().map(|m| decode_row(m, vrx)).collect(),
+                    },
+                });
+            }
+        })
+        .expect("spawn rade log thread");
+    DecodeTask {
+        stop,
+        thread: Some(th),
+    }
+}
+
 fn append_aprs_log(rf_hz: u32, msgs: &[hl2::receiver::Ax25Message]) {
     let Ok(path) = std::env::var("HL2_APRS_LOG") else {
         return;
@@ -4040,6 +4114,82 @@ async fn run_spectral(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A RADE receiver end to end: the `hl2-rade` test over (callsign K1ABC) as
+    /// slot baseband in, 16 kHz speech frames and one developing log row out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rade_receiver_streams_speech_and_logs_the_callsign() {
+        use std::sync::{Arc, Mutex as StdMutex, atomic::AtomicU64};
+        // Real audio has the signal on both sidebands; the receiver takes one.
+        let audio: Vec<f32> = include_bytes!("../../rade/tests/data/signal.i16")
+            .chunks_exact(2)
+            .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32_768.0 * 1e-4)
+            .collect();
+        let iq: Vec<num_complex::Complex<f32>> = audio
+            .windows(2)
+            .flat_map(|w| (0..6).map(|k| w[0] + (w[1] - w[0]) * k as f32 / 6.0))
+            .map(|re| num_complex::Complex::new(re, 0.0))
+            .collect();
+
+        // Room for the whole over, so that a slow machine loses none of it.
+        let ring = Arc::new(StdMutex::new(
+            hl2::receiver::baseband_ring::BasebandRing::new(iq.len()),
+        ));
+        ring.lock().unwrap().push(&iq);
+        let fanout = Arc::new(Fanout::new());
+        let mut sub = fanout.subscribe();
+        let cfg = VrxCfg {
+            slot: 1,
+            offset_hz: 0,
+            mode: VrxMode::Rade,
+            bw_hz: 3_000,
+            gain_db: 0.0,
+        };
+        let task = spawn_vrx(
+            ring.clone(),
+            fanout.clone(),
+            ClientId::default(),
+            &cfg,
+            Arc::new(StdMutex::new(crate::pskrep_hook::Pskrep::from_env())),
+            KissTnc::disabled(),
+            VaraTnc::disabled(),
+            Arc::new(AtomicU64::new(48_000)),
+            Default::default(),
+        )
+        .await
+        .expect("spawn");
+        assert_eq!(task.state.rate_hz, 16_000);
+
+        // It decodes as fast as it can, so most audio is dropped; the log is not.
+        let wait = std::time::Duration::from_secs(60);
+        let row = tokio::time::timeout(wait, async {
+            loop {
+                if let Ok(WsEvent::Log { log, .. }) = sub.control.recv().await
+                    && let Some(r) = log.decodes.iter().find(|r| r.text.contains("K1ABC"))
+                {
+                    return r.clone();
+                }
+            }
+        })
+        .await
+        .expect("callsign row");
+        assert_eq!(row.vrx.mode, VrxMode::Rade);
+        assert!(row.id.is_some(), "rows of one over replace each other");
+        let rate = tokio::time::timeout(wait, async {
+            loop {
+                if let Ok(WsEvent::Audio {
+                    rate_hz, samples, ..
+                }) = sub.stream.recv().await
+                    && samples.iter().any(|s| *s != 0)
+                {
+                    return rate_hz;
+                }
+            }
+        })
+        .await
+        .expect("audible speech");
+        assert_eq!(rate, 16_000);
+    }
 
     fn dev(last: u8, in_service: bool) -> DiscoveryInfo {
         DiscoveryInfo {

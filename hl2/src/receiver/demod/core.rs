@@ -99,8 +99,8 @@ pub trait DemodCore: Send + 'static {
     }
 }
 
-/// The "core + shared audio tail → full [`Demodulator`]" wrapper. This is
-/// the only `Demodulator` impl in the crate — new modes add a `DemodCore`
+/// The "core + shared audio tail → full [`Demodulator`]" wrapper: every mode's
+/// `Demodulator` but RADE's ([`super::rade`]) — new modes add a `DemodCore`
 /// impl and a single dispatch arm, not a new `Demodulator` impl.
 pub struct StandardDemod<C: DemodCore> {
     /// The mode-specific DSP.

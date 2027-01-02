@@ -65,6 +65,9 @@ jobs:
           cp README.md "$staging/"
           cp LICENSE "$staging/LICENSE"
           cp deepcw/LICENSE "$staging/LICENSE-deepcw-AGPL-3.0"
+          # RADE decoder: rade_c (BSD-2) and Opus / FARGAN (BSD-3) notices.
+          cp rade/licenses/rade_c.txt "$staging/LICENSE-rade_c-BSD-2"
+          cp rade/licenses/opus.txt "$staging/LICENSE-opus-BSD-3"
           tar czf "hl2-api-${version}-${arch}.tar.gz" -C dist "$(basename "$staging")"
           ls -lh "hl2-api-${version}-${arch}.tar.gz"
           tar tzf "hl2-api-${version}-${arch}.tar.gz"

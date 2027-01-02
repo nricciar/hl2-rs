@@ -44,6 +44,11 @@ optional = true
 workspace = true
 optional = true
 
+# RADE V2 voice decoder: pure Rust, with its weights built in.
+[dependencies.hl2-rade]
+workspace = true
+optional = true
+
 # CW skimmer's model (AGPL-3.0-only; only pulled in by the opt-in `cw`
 # feature) and its result channels.
 [dependencies.hl2-deepcw]
@@ -102,6 +107,10 @@ vara = ["std", "dsp", "dep:rustfft", "dep:hl2-common"]
 # AX.25 / APRS AFSK decoder (300-baud HF USB + 1200-baud NFM) and KISS framing.
 ax25 = ["std", "dsp", "dep:hl2-common"]
 
+# FreeDV RADE V2 digital voice, receive only (`Mode::Rade`). Adds 2.7 MB of
+# model weights. GPL / BSD: no AGPL code.
+rade = ["std", "dsp", "dep:hl2-rade", "dep:hl2-common"]
+
 # Wideband RTTY / PSK skimmer (`receiver::skim`), plus the callsign and
 # noise-floor code the CW skimmer shares with it. GPL only: no model.
 skim = ["std", "dsp", "dep:rustfft", "dep:hl2-common"]
@@ -114,7 +123,7 @@ cw = ["skim", "dep:hl2-deepcw", "dep:crossbeam-channel"]
 
 # Sugar: every digital mode at once. Drop a single mode with
 # `default-features = false, features = ["std", "client", "ft8", "ft4"]`.
-digital = ["ft8", "ft4", "js8", "wspr", "fst4", "q65", "jtty", "skim", "vara", "ax25"]
+digital = ["ft8", "ft4", "js8", "wspr", "fst4", "q65", "jtty", "skim", "vara", "ax25", "rade"]
 
 # ALSA sink via `cpal`.
 alsa = ["std", "dsp", "dep:cpal"]

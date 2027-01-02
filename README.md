@@ -13,6 +13,7 @@ Hermes Lite 2 SDR client implemented in Rust. Project is a work in progress with
 | `hl2-api`| `api/`  | Rocket + WebSocket server; Provides API access to hl2 radio |
 | `hl2-ui` | `ui/`   | Yew/WASM UI.            |
 | `pskrep` | `pskrep/` | PSK Reporter client + spot queue/dedup.  |
+| `hl2-rade` | `rade/` | Pure-Rust FreeDV RADE V2 digital voice receiver. |
 | `hl2-deepcw` | `deepcw/` | Neural CW decoder (vendored DeepCW + model) for the CW skimmer. **AGPL-3.0-only**, opt-in `cw` feature. |
 | `teensy` | `teensy/` | Teensy hl2 client/ui |
 
@@ -31,6 +32,7 @@ Hermes Lite 2 SDR client implemented in Rust. Project is a work in progress with
 * JS8Call - `hl2/src/receiver/js8` decoder based on js8call
 * RTTY / PSK31 / PSK63 / PSK125 Skimmer - wideband multi-station decoding, modems based on sdroxide
 * CW Skimmer (`cw` feature) - wideband multi-station CW decoding
+* RADE V2 - FreeDV digital voice with callsign decoding, ported from rade_c (receive only)
 * VARA HF Modem - based on speedbird.io docs
 
 ## Usage

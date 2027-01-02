@@ -900,6 +900,7 @@ dependencies = [
  "crossbeam-channel",
  "hl2-common",
  "hl2-deepcw",
+ "hl2-rade",
  "mfsk-core",
  "num-complex",
  "num-traits",
@@ -943,6 +944,13 @@ dependencies = [
  "rten",
  "rten-tensor",
  "rustfft",
+]
+
+[[package]]
+name = "hl2-rade"
+version = "0.3.0"
+dependencies = [
+ "num-complex",
 ]
 
 [[package]]
