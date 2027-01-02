@@ -107,7 +107,7 @@ vara = ["std", "dsp", "dep:rustfft", "dep:hl2-common"]
 # AX.25 / APRS AFSK decoder (300-baud HF USB + 1200-baud NFM) and KISS framing.
 ax25 = ["std", "dsp", "dep:hl2-common"]
 
-# FreeDV RADE V2 digital voice, receive only (`Mode::Rade`). Adds 2.8 MB of
+# FreeDV RADE V2 digital voice, receive only (`Mode::Rade`). Adds 2.7 MB of
 # model weights. GPL / BSD: no AGPL code.
 rade = ["std", "dsp", "dep:hl2-rade", "dep:hl2-common"]
 

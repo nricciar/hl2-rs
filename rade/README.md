@@ -26,12 +26,13 @@ Binaries that include this crate must carry the notices in `licenses/`.
 ## Weights
 
 Both files are Opus `DNNw` blobs. `rade_v2.bin` leaves out the float copies of
-the int8 layers, which makes it 1.9 MB instead of 7.4 MB. rade_c uses those
+the int8 layers, and arrays this crate has no use for (`_subias`, and sparse
+indices that list every column), which makes it 1.8 MB instead of 7.4 MB. rade_c uses those
 float copies when they are present; on the test over, int8 raises the error
 against the transmitted features from 0.229 to 0.233 RMS.
 
 ```
-35f3a4c6742931a1342634813e3c7054b11517cea36822ed7e6b9d0c0100ed04  assets/rade_v2.bin
+7d6ce948557644d6b5d6f9bc73d7d37d2229b85e2b9333771da0a6f9152c8b5e  assets/rade_v2.bin
 90714f0b993b40795d4c687d97dd08be9c75c8e3ae519c70bfb3fccebd93e907  assets/fargan.bin
 ```
 

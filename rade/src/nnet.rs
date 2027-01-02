@@ -4,7 +4,8 @@
 //! Derived from `opus-wave` 3.0.1 (<https://github.com/chastabor/opus-wave>,
 //! BSD-3-Clause), a Rust port of `dnn/nnet.c`, `dnn/vec.h` and
 //! `dnn/parse_lpcnet_weights.c` in libopus. Trimmed to the layer kinds RADE and
-//! FARGAN use, with the int8 products accumulated as integers.
+//! FARGAN use, all dense, with the int8 weights unpacked to rows of `i16`: the
+//! form LLVM turns into fast dot products without any `unsafe`.
 //!
 //! Quantised layers use the signed-input form on every CPU (input
 //! `round(127 x)`, plain `bias`). libopus on x86 uses an unsigned input and a
@@ -65,7 +66,7 @@ impl<'a> Blob<'a> {
     }
 
     /// Load the layer `name` (`n_in` → `n_out`): int8 if the blob has int8
-    /// weights for it, sparse if it has an index, float otherwise.
+    /// weights for it, float otherwise.
     pub fn linear(&self, name: &str, n_in: usize, n_out: usize) -> Result<Linear, WeightError> {
         let bias_name = format!("{name}_bias");
         let bias = match self.find(&bias_name) {
@@ -80,17 +81,20 @@ impl<'a> Blob<'a> {
                 if !n_in.is_multiple_of(4) || !n_out.is_multiple_of(8) {
                     return Err(err());
                 }
-                let index = match self.find(&format!("{name}_weights_idx")) {
-                    Some(d) => parse_index(d, n_in, n_out).ok_or_else(err)?,
-                    // Dense is sparse with every column block present.
-                    None => vec![(0..n_in).step_by(4).collect(); n_out / 8],
-                };
-                if q.len() != 32 * index.iter().map(Vec::len).sum::<usize>() {
+                // A sparse layer would be smaller. None of these models has one.
+                if q.len() != n_in * n_out {
                     return Err(err());
                 }
+                // Stored as 8-row × 4-column tiles, along each group of rows.
+                let mut w = vec![0i16; n_in * n_out];
+                for (i, &b) in q.iter().enumerate() {
+                    let (group, i) = (i / (8 * n_in), i % (8 * n_in));
+                    let row = group * 8 + i % 32 / 4;
+                    let col = i / 32 * 4 + i % 4;
+                    w[row * n_in + col] = i16::from(b as i8);
+                }
                 Weights::Int8 {
-                    w: q.iter().map(|&b| b as i8).collect(),
-                    index,
+                    w,
                     scale: self.floats(&format!("{name}_scale"), n_out)?,
                 }
             }
@@ -104,37 +108,12 @@ impl<'a> Blob<'a> {
     }
 }
 
-/// Column positions of each 8-row block's 8×4 weight blocks.
-fn parse_index(data: &[u8], n_in: usize, n_out: usize) -> Option<Vec<Vec<usize>>> {
-    let mut ints = data
-        .chunks_exact(4)
-        .map(|c| i32::from_le_bytes(c.try_into().unwrap()));
-    let mut rows = Vec::with_capacity(n_out / 8);
-    for _ in 0..n_out / 8 {
-        let n = usize::try_from(ints.next()?).ok()?;
-        let mut cols = Vec::new();
-        for _ in 0..n {
-            let at = usize::try_from(ints.next()?).ok()?;
-            if at % 4 != 0 || at + 4 > n_in {
-                return None;
-            }
-            cols.push(at);
-        }
-        rows.push(cols);
-    }
-    ints.next().is_none().then_some(rows)
-}
-
 #[derive(Debug, Clone)]
 enum Weights {
     /// Column-major.
     Float(Vec<f32>),
-    /// 8×4 blocks, row group by row group.
-    Int8 {
-        w: Vec<i8>,
-        index: Vec<Vec<usize>>,
-        scale: Vec<f32>,
-    },
+    /// Row-major, int8 values.
+    Int8 { w: Vec<i16>, scale: Vec<f32> },
 }
 
 /// An affine layer, `y = W x + b`.
@@ -170,30 +149,16 @@ impl Linear {
                     }
                 }
             }
-            Weights::Int8 { w, index, scale } => {
+            Weights::Int8 { w, scale } => {
                 let mut q = [0i16; MAX_INPUTS];
+                let q = &mut q[..self.n_in];
                 for (q, &v) in q.iter_mut().zip(x) {
-                    *q = (0.5 + 127.0 * v).floor().clamp(-128.0, 127.0) as i16;
+                    *q = quantize(v);
                 }
-                let mut blocks = w.chunks_exact(32);
-                for ((out, scale), cols) in out
-                    .chunks_exact_mut(8)
-                    .zip(scale.chunks_exact(8))
-                    .zip(index)
-                {
-                    let mut acc = [0i32; 8];
-                    for (&at, b) in cols.iter().zip(&mut blocks) {
-                        let q: &[i16; 4] = q[at..at + 4].try_into().unwrap();
-                        let b: &[i8; 32] = b.try_into().unwrap();
-                        for (r, a) in acc.iter_mut().enumerate() {
-                            for k in 0..4 {
-                                *a += i32::from(b[r * 4 + k]) * i32::from(q[k]);
-                            }
-                        }
-                    }
-                    for ((o, &a), &s) in out.iter_mut().zip(&acc).zip(scale) {
-                        *o = a as f32 * s;
-                    }
+                for ((o, row), &s) in out.iter_mut().zip(w.chunks_exact(self.n_in)).zip(scale) {
+                    let products = row.iter().zip(&*q);
+                    let sum: i32 = products.map(|(&w, &q)| i32::from(w) * i32::from(q)).sum();
+                    *o = sum as f32 * s;
                 }
             }
         }
@@ -270,6 +235,15 @@ impl Gru {
     }
 }
 
+/// `floor(127 v + ½)`, limited to int8. `f32::floor` is a library call on
+/// baseline x86-64, and this runs over a million times a second.
+#[inline(always)]
+fn quantize(v: f32) -> i16 {
+    let x = (0.5 + 127.0 * v).clamp(-128.0, 127.0);
+    let truncated = x as i32;
+    (truncated - i32::from(truncated as f32 > x)) as i16
+}
+
 /// libopus's rational tanh approximation, which the models were tuned with.
 fn tanh(x: f32) -> f32 {
     let x2 = x * x;
@@ -325,15 +299,38 @@ mod tests {
         assert!(Blob::parse(&wrong).is_err());
     }
 
-    /// A sparse index must cover exactly the layer's rows and stay inside its
-    /// inputs.
+    /// Blobs store int8 weights as 8×4 tiles; `apply` must see the same matrix.
     #[test]
-    fn bad_sparse_indices_are_rejected() {
-        let idx = |v: &[i32]| v.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>();
-        assert_eq!(parse_index(&idx(&[2, 0, 4]), 8, 8), Some(vec![vec![0, 4]]));
-        assert_eq!(parse_index(&idx(&[1, 8]), 8, 8), None);
-        assert_eq!(parse_index(&idx(&[1, 2]), 8, 8), None);
-        assert_eq!(parse_index(&idx(&[0, 0]), 8, 8), None);
-        assert_eq!(parse_index(&idx(&[-1]), 8, 8), None);
+    fn int8_tiles_are_unpacked_to_rows() {
+        let at = |r: usize, c: usize| ((r * 12 + c) as i32 - 90) as i8;
+        let tiles: Vec<u8> = (0..16 * 12)
+            .map(|i| at(i / 96 * 8 + i % 32 / 4, i % 96 / 32 * 4 + i % 4) as u8)
+            .collect();
+        let scale: Vec<u8> = [1.0f32; 16].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut data = record("l_weights_int8", &tiles);
+        data.extend(record("l_scale", &scale));
+        let layer = Blob::parse(&data).unwrap().linear("l", 12, 16).unwrap();
+        for c in 0..12 {
+            let (mut x, mut y) = ([0.0; 12], [0.0; 16]);
+            x[c] = 1.0;
+            layer.apply(&mut y, &x);
+            for (r, y) in y.iter().enumerate() {
+                assert_eq!(*y, 127.0 * f32::from(at(r, c)), "row {r} column {c}");
+            }
+        }
+        assert!(Blob::parse(&data).unwrap().linear("l", 8, 16).is_err());
+    }
+
+    /// The branch-free rounding is exactly `floor(127 v + ½)`, ties included.
+    #[test]
+    fn quantiser_is_an_exact_floor() {
+        for bits in (0..0x4000_0000u32).step_by(997) {
+            for v in [f32::from_bits(bits), -f32::from_bits(bits)] {
+                let want = (0.5 + 127.0 * v).floor().clamp(-128.0, 127.0) as i16;
+                assert_eq!(quantize(v), want, "{v:e}");
+            }
+        }
+        // Adding an offset first to make a cast round down gets this one wrong.
+        assert_eq!(quantize(0.003_936_949), 0);
     }
 }

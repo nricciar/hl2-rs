@@ -48,6 +48,7 @@ int main(int c,char**v){
   } else if(!strcmp(v[1],"blob")){ /* DNNw blob: int8 layers without their float copies unless 'float' */
     int keep=c>3&&!strcmp(v[3],"float");FILE*f=fopen(v[2],"wb");const WeightArray*L[2]={radedecv2_arrays,radesync_arrays};
     for(int j=0;j<2;j++)for(const WeightArray*a=L[j];a->name;a++){int L2=strlen(a->name);char t[128];strcpy(t,a->name);
+      if(!keep&&(strstr(t,"_subias")||strstr(t,"_weights_idx")))continue; /* unused; every index is fully dense */
       if(!keep&&L2>6&&!strcmp(t+L2-6,"_float")){strcpy(t+L2-6,"_int8");int has=0;for(const WeightArray*q=L[j];q->name;q++)has|=!strcmp(q->name,t);if(has)continue;}
       unsigned char h[64]={0};int ver=0,bs=(a->size+63)/64*64;memcpy(h,"DNNw",4);memcpy(h+4,&ver,4);memcpy(h+8,&a->type,4);memcpy(h+12,&a->size,4);memcpy(h+16,&bs,4);strncpy((char*)h+20,a->name,43);
       fwrite(h,1,64,f);fwrite(a->data,1,a->size,f);unsigned char z[64]={0};fwrite(z,1,bs-a->size,f);}

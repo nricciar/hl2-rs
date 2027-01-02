@@ -36,6 +36,8 @@ pub const SPEECH_BLOCK: usize = decoder::FRAMES_PER_STEP * fargan::FRAME;
 struct Models {
     rade: decoder::Model,
     fargan: fargan::Model,
+    /// Primed with silence, to start each over from.
+    vocoder: fargan::Vocoder,
 }
 
 /// The built-in weights, unpacked once and shared by every receiver.
@@ -43,15 +45,23 @@ fn models() -> Arc<Models> {
     static MODELS: OnceLock<Arc<Models>> = OnceLock::new();
     MODELS
         .get_or_init(|| {
+            let fargan = fargan::Model::load(include_bytes!("../assets/fargan.bin"))
+                .expect("built-in FARGAN weights");
             Arc::new(Models {
+                vocoder: fargan::Vocoder::new(&fargan),
                 rade: decoder::Model::load(include_bytes!("../assets/rade_v2.bin"))
                     .expect("built-in RADE weights"),
-                fargan: fargan::Model::load(include_bytes!("../assets/fargan.bin"))
-                    .expect("built-in FARGAN weights"),
+                fargan,
             })
         })
         .clone()
 }
+
+/// Length of the fade that ends an over (5 ms).
+const FADE: usize = 80;
+/// Text symbols after sync during which a change of frame alignment starts the
+/// text over (1 s). Later ones are the text decoder's to follow.
+const TEXT_SETTLING: u32 = 25;
 
 /// Something that happened in the received signal.
 #[derive(Debug, Clone, PartialEq)]
@@ -86,6 +96,11 @@ pub struct RadeReceiver {
     vocoder: fargan::Vocoder,
     text: text::TextRx,
     pending: Vec<Complex32>,
+    /// Modem symbols since the last frame, and frames since sync.
+    since_frame: u32,
+    frames: u32,
+    /// The last speech sample, for the fade.
+    last_sample: f32,
 }
 
 impl Default for RadeReceiver {
@@ -98,10 +113,13 @@ impl RadeReceiver {
     pub fn new() -> Self {
         let models = models();
         RadeReceiver {
-            vocoder: fargan::Vocoder::new(&models.fargan),
+            vocoder: models.vocoder.clone(),
             modem: Box::new(modem::Modem::new().with_wide_agc()),
             text: text::TextRx::new(),
             pending: Vec::with_capacity(2 * modem::NIN_MAX),
+            since_frame: 0,
+            frames: 0,
+            last_sample: 0.0,
             models,
         }
     }
@@ -122,7 +140,8 @@ impl RadeReceiver {
     }
 
     /// Feed any number of samples. Decoded speech (nominally ±1) is appended to
-    /// `speech` in [`SPEECH_BLOCK`]s; nothing is appended while unsynced. The
+    /// `speech` in [`SPEECH_BLOCK`]s, with a short fade when the over ends;
+    /// nothing is appended while unsynced. The
     /// input can be at any level: an AGC follows the signal's own passband.
     pub fn push(&mut self, iq: &[Complex32], speech: &mut Vec<f32>) -> Vec<RadeEvent> {
         let mut events = Vec::new();
@@ -136,11 +155,23 @@ impl RadeReceiver {
                 .process(&self.models.rade, &mut self.pending[used..used + n]);
             used += n;
 
+            self.since_frame += 1;
+
             if let Some(frame) = out.frame {
+                // Frames come every second symbol. One or three apart means
+                // the modem has changed its mind about which symbol starts
+                // one, which it may do soon after sync, and then the text
+                // symbols so far were read from the wrong place.
+                if self.since_frame != 2 && self.frames < TEXT_SETTLING {
+                    self.text.reset();
+                }
+                self.since_frame = 0;
+                self.frames += 1;
                 for f in frame.chunks_exact(decoder::NUM_OUTPUTS) {
                     let f = f[..decoder::NUM_FEATURES].try_into().unwrap();
                     speech.extend_from_slice(&self.vocoder.synthesize(&self.models.fargan, f));
                 }
+                self.last_sample = speech.last().copied().unwrap_or(0.0);
                 // The text symbol rides in the first vocoder frame.
                 if let Some(t) = self.text.push(frame[decoder::NUM_FEATURES])
                     && !t.is_empty()
@@ -151,12 +182,22 @@ impl RadeReceiver {
             match (was_synced, self.modem.synced()) {
                 (false, true) => {
                     self.text.reset();
-                    self.vocoder = fargan::Vocoder::new(&self.models.fargan);
+                    self.vocoder = self.models.vocoder.clone();
+                    self.since_frame = 0;
+                    self.frames = 0;
                     events.push(RadeEvent::Synced);
                 }
-                (true, false) => events.push(RadeEvent::Ended {
-                    end_of_over: out.end_of_over,
-                }),
+                (true, false) => {
+                    // The vocoder stops mid-waveform, which would click.
+                    let last = std::mem::take(&mut self.last_sample);
+                    if last != 0.0 {
+                        let fade = (1..=FADE).map(|i| last * (1.0 - i as f32 / FADE as f32));
+                        speech.extend(fade);
+                    }
+                    events.push(RadeEvent::Ended {
+                        end_of_over: out.end_of_over,
+                    });
+                }
                 _ => {}
             }
         }

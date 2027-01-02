@@ -19,6 +19,9 @@ use web_sys::{AudioBuffer, AudioBufferSourceNode, AudioContext, GainNode};
 /// How far ahead of `current_time()` the next buffer is scheduled. Absorbs
 /// underruns as a tiny silent lead instead of a past-time burst.
 const LOOKAHEAD: f64 = 0.05; // 50 ms
+/// A buffer due sooner than this is as good as late: start again a full
+/// [`LOOKAHEAD`] ahead.
+const MIN_LEAD: f64 = 0.005; // 5 ms
 // Duration of master-gain ramps (Off/On, volume, param-change dips).
 const RAMP_SEC: f64 = 0.02; // 20 ms
 
@@ -52,9 +55,16 @@ impl Audio {
         Self::default()
     }
 
-    /// Re-anchor a scheduled start so it is never in the Web Audio "past"
+    /// When to start the next buffer: right after the last one, unless playback
+    /// has (all but) caught up, which re-anchors it a [`LOOKAHEAD`] ahead. The
+    /// lead is there to be used up by late frames: topping it up on every frame
+    /// would put a gap into audio that is still continuous.
     fn clamp_next_start(next_start: f64, current_time: f64) -> f64 {
-        next_start.max(current_time + LOOKAHEAD)
+        if next_start < current_time + MIN_LEAD {
+            current_time + LOOKAHEAD
+        } else {
+            next_start
+        }
     }
 
     fn ramp_to(ctx: &AudioContext, gain: &GainNode, value: f32) {
@@ -211,6 +221,21 @@ mod tests {
         let next = 99.5; // stale, behind the clock
         let now = 100.0;
         assert_eq!(Audio::clamp_next_start(next, now), now + LOOKAHEAD);
+    }
+
+    /// RADE speech comes in 40 ms blocks on a 24 ms server tick, so blocks are
+    /// 24 or 48 ms apart. Played back to back, with some network jitter.
+    #[test]
+    fn uneven_blocks_play_without_gaps() {
+        let (mut next, mut gaps) = (0.0, 0);
+        for i in 0..1_000 {
+            let tick = (i as f64 * 40.0 / 24.0).ceil() * 0.024;
+            let now = 10.0 + tick + [0.0, 0.004, 0.001, 0.008][i % 4];
+            let start = Audio::clamp_next_start(next, now);
+            gaps += usize::from(i > 0 && start != next);
+            next = start + 0.040;
+        }
+        assert_eq!(gaps, 0);
     }
 
     #[test]

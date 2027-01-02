@@ -129,7 +129,11 @@ fn receiver_recovers_speech_and_callsign() {
     for block in signal().chunks(333) {
         events.extend(rx.push(block, &mut speech));
     }
-    assert_eq!(speech.len(), 240 * hl2_rade::SPEECH_BLOCK);
+    let (voice, fade) = speech.split_at(240 * hl2_rade::SPEECH_BLOCK);
+    assert_eq!(fade.len(), 80);
+    // No step at the end of the over larger than speech itself makes.
+    assert!((voice[voice.len() - 1] - fade[0]).abs() < 0.05);
+    assert_eq!(fade[79], 0.0);
     assert_eq!(events.first(), Some(&RadeEvent::Synced));
     assert_eq!(events.last(), Some(&RadeEvent::Ended { end_of_over: true }));
     assert!(

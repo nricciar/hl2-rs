@@ -76,12 +76,15 @@ struct Graph {
     var_edges: Vec<Vec<usize>>,
 }
 
+/// Edges in the graph: three per row of `H_a`, and the bidiagonal `H_b`.
+const EDGES: usize = 3 * K + 2 * K - 1;
+
 /// Built once and shared: only this immutable structure is common to every
 /// decode; the per-decode messages live on the stack of [`decode`] (the
 /// reference keeps them per instance, which comes to the same thing).
 static GRAPH: LazyLock<Graph> = LazyLock::new(|| {
     let mut g = Graph {
-        edge_var: Vec::with_capacity(279),
+        edge_var: Vec::with_capacity(EDGES),
         check_edges: vec![Vec::new(); K],
         var_edges: vec![Vec::new(); N],
     };
@@ -160,10 +163,9 @@ pub(crate) fn decode(syms: &[f32; N], amps: &[f32; N], noise_var: f32, max_iter:
     }
 
     let g = &*GRAPH;
-    let n_edges = g.edge_var.len();
     // Variable-to-check and check-to-variable messages, one per edge.
-    let mut m_vc: Vec<f32> = g.edge_var.iter().map(|&j| llr_ch[j]).collect();
-    let mut m_cv: Vec<f32> = vec![0.0; n_edges];
+    let mut m_vc: [f32; EDGES] = std::array::from_fn(|e| llr_ch[g.edge_var[e]]);
+    let mut m_cv = [0.0f32; EDGES];
     let mut phi_v = [0.0f32; N];
 
     for _ in 0..max_iter {

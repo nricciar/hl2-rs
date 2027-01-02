@@ -191,6 +191,43 @@ fn survives_bad_samples_and_wild_levels() {
     }
 }
 
+/// Tuning onto an over already in progress must sound the same at any level.
+/// Under-levelled input to the frame-sync network shows up as extra frames.
+#[test]
+fn starts_cleanly_at_any_level() {
+    let over = &signal()[6_400..];
+    let want = receive(over).frames();
+    for gain in [1e-6, 1e-5, 1e-3, 100.0] {
+        let x: Vec<Complex32> = over.iter().map(|v| v * gain).collect();
+        assert_eq!(receive(&x).frames(), want, "gain {gain}");
+
+        // The same after a second of something 50 dB louder.
+        let mut noise = Noise(6);
+        let mut x: Vec<Complex32> = (0..8_000)
+            .map(|_| Complex32::new(300.0 * gain * noise.next(), 0.0))
+            .collect();
+        x.extend(over.iter().map(|v| v * gain));
+        let got = receive(&x).frames();
+        assert!(
+            got.abs_diff(want) <= 2,
+            "gain {gain}: {got} frames, not {want}"
+        );
+    }
+}
+
+/// A clean callsign takes one 4.5 s pass, not two.
+#[test]
+fn reads_the_callsign_on_the_first_pass() {
+    let mut rx = RadeReceiver::new();
+    let mut speech = Vec::new();
+    let text = signal().chunks(160).position(|b| {
+        let events = rx.push(b, &mut speech);
+        events.iter().any(|e| matches!(e, RadeEvent::Text(_)))
+    });
+    let secs = text.expect("a callsign") as f32 * 0.02;
+    assert!(secs < 6.5, "{secs} s");
+}
+
 /// Two overs back to back, as in a QSO: each is its own over with its own text.
 #[test]
 fn resynchronises_for_the_next_over() {

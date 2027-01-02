@@ -76,6 +76,7 @@ impl Model {
 }
 
 /// One vocoder: features in, speech out, 10 ms at a time.
+#[derive(Clone)]
 pub struct Vocoder {
     deemph: f32,
     pitch_buf: [f32; PITCH_MAX],

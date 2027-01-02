@@ -83,8 +83,8 @@ pub struct Modem {
     nin: usize,
 
     agc_power: f32,
-    /// Smallest and largest AGC gain.
-    agc_range: (f32, f32),
+    /// Accept any input level, not just the reference's ±20 dB.
+    wide_agc: bool,
 
     /// Tracked timing and its drift per symbol, and this symbol's raw timing.
     delta_hat: f32,
@@ -157,7 +157,7 @@ impl Modem {
             symbol: 0,
             nin: SYM,
             agc_power: agc_target() * agc_target(),
-            agc_range: (0.1, 10.0),
+            wide_agc: false,
             delta_hat: 0.0,
             delta_rate: 0.0,
             delta_g: 0,
@@ -185,7 +185,7 @@ impl Modem {
     /// Accept a signal of any level. The reference's AGC covers ±20 dB around
     /// unit level and expects its caller to get within that.
     pub fn with_wide_agc(mut self) -> Self {
-        self.agc_range = (1e-6, 1e9);
+        self.wide_agc = true;
         self
     }
 
@@ -254,10 +254,24 @@ impl Modem {
     }
 
     fn agc(&mut self, x: &[Complex32]) -> f32 {
+        if self.wide_agc && !self.synced {
+            // The average falls by only 43 dB/s, and detection ignores level:
+            // coming from a louder signal, or from the initial guess, the
+            // receiver would sync seconds before the decoder's input was up to
+            // level. Rising is fast, and while synced this stays out of it.
+            let block = x.iter().map(|v| v.norm_sqr()).sum::<f32>() / x.len() as f32;
+            if block < 0.1 * self.agc_power {
+                self.agc_power = block;
+            }
+        }
         for v in x {
             self.agc_power = AGC_ALPHA * self.agc_power + (1.0 - AGC_ALPHA) * v.norm_sqr();
         }
-        let (min, max) = self.agc_range;
+        let (min, max) = if self.wide_agc {
+            (1e-6, 1e9)
+        } else {
+            (0.1, 10.0)
+        };
         (agc_target() / self.agc_power.sqrt().max(1e-12)).clamp(min, max)
     }
 
